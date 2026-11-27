@@ -1,0 +1,129 @@
+use std::{path::Path, time::Duration};
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use codex_codes::{
+    AppServerBuilder, ApprovalsReviewer, AskForApproval, AsyncClient,
+    CommandExecutionApprovalDecision, CommandExecutionRequestApprovalResponse,
+    FileChangeApprovalDecision, FileChangeRequestApprovalResponse, RequestId, SandboxMode,
+    ServerMessage, ThreadStartParams, TurnInterruptParams, TurnStartParams, UserInput,
+};
+use tokio::time::timeout;
+
+use super::events::ApprovalKind;
+use crate::harness::ApprovalDecision;
+
+pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) async fn connect(directory: &Path) -> Result<AsyncClient> {
+    let builder = AppServerBuilder::new().working_directory(directory);
+    timeout(STARTUP_TIMEOUT, AsyncClient::start_with(builder))
+        .await
+        .context("Codex startup timed out")?
+        .context("could not connect to Codex; check that the CLI is installed and logged in")
+}
+
+pub(super) fn thread_params(directory: &Path) -> Result<ThreadStartParams> {
+    Ok(ThreadStartParams {
+        cwd: Some(
+            directory
+                .to_str()
+                .context("Codex requires a UTF-8 working directory")?
+                .to_owned(),
+        ),
+        ephemeral: Some(true),
+        sandbox: Some(SandboxMode::Workspace_write),
+        approval_policy: Some(AskForApproval::OnRequest),
+        approvals_reviewer: Some(ApprovalsReviewer::User),
+        ..Default::default()
+    })
+}
+
+#[async_trait]
+pub(super) trait CodexSession: Send {
+    async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String>;
+    async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String>;
+    async fn next_message(&mut self) -> Result<Option<ServerMessage>>;
+    async fn approve(
+        &mut self,
+        id: RequestId,
+        kind: ApprovalKind,
+        decision: ApprovalDecision,
+    ) -> Result<()>;
+    async fn reject_request(&mut self, id: RequestId, code: i64, message: &str) -> Result<()>;
+    async fn interrupt(&mut self, turn: &TurnInterruptParams) -> Result<()>;
+}
+
+#[async_trait]
+impl CodexSession for AsyncClient {
+    async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String> {
+        Ok(AsyncClient::thread_start(self, &params).await?.thread.id)
+    }
+
+    async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {
+        let turn = AsyncClient::turn_start(
+            self,
+            &TurnStartParams {
+                thread_id,
+                input: vec![UserInput::Text {
+                    text: prompt,
+                    text_elements: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(turn.turn.id)
+    }
+
+    async fn next_message(&mut self) -> Result<Option<ServerMessage>> {
+        Ok(AsyncClient::next_message(self).await?)
+    }
+
+    async fn approve(
+        &mut self,
+        id: RequestId,
+        kind: ApprovalKind,
+        decision: ApprovalDecision,
+    ) -> Result<()> {
+        match kind {
+            ApprovalKind::Command => {
+                AsyncClient::respond(
+                    self,
+                    id,
+                    &CommandExecutionRequestApprovalResponse {
+                        decision: match decision {
+                            ApprovalDecision::Allow => CommandExecutionApprovalDecision::Accept,
+                            ApprovalDecision::Deny => CommandExecutionApprovalDecision::Decline,
+                        },
+                    },
+                )
+                .await?;
+            }
+            ApprovalKind::FileChange => {
+                AsyncClient::respond(
+                    self,
+                    id,
+                    &FileChangeRequestApprovalResponse {
+                        decision: match decision {
+                            ApprovalDecision::Allow => FileChangeApprovalDecision::Accept,
+                            ApprovalDecision::Deny => FileChangeApprovalDecision::Decline,
+                        },
+                    },
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn reject_request(&mut self, id: RequestId, code: i64, message: &str) -> Result<()> {
+        AsyncClient::respond_error(self, id, code, message).await?;
+        Ok(())
+    }
+
+    async fn interrupt(&mut self, turn: &TurnInterruptParams) -> Result<()> {
+        AsyncClient::turn_interrupt(self, turn).await?;
+        Ok(())
+    }
+}

@@ -1,0 +1,148 @@
+use codex_codes::{Notification, ServerRequest, ThreadItem, ThreadItemPayload};
+
+use crate::harness::RunEvent;
+
+#[derive(Clone, Copy)]
+pub(super) enum ApprovalKind {
+    Command,
+    FileChange,
+}
+
+pub(super) fn normalize_notification(notification: Notification) -> Option<RunEvent> {
+    match notification {
+        Notification::TurnStarted(_) => Some(RunEvent::Status("Codex is working".to_owned())),
+        Notification::AgentMessageDelta(delta) => Some(RunEvent::AssistantTextDelta {
+            item_id: delta.item_id,
+            delta: delta.delta,
+        }),
+        Notification::ItemStarted(event) => normalize_item(event.item, false),
+        Notification::ItemCompleted(event) => normalize_item(event.item, true),
+        Notification::Error(error) => Some(RunEvent::Diagnostic(error.error.message)),
+        _ => None,
+    }
+}
+
+fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
+    match item.payload {
+        ThreadItemPayload::AgentMessage { id, text, .. } if completed => {
+            Some(RunEvent::AssistantMessage { item_id: id, text })
+        }
+        ThreadItemPayload::CommandExecution {
+            id,
+            command,
+            aggregated_output,
+            exit_code,
+            ..
+        } => {
+            let mut description = command;
+            if let Some(output) = aggregated_output.filter(|output| !output.is_empty()) {
+                description.push('\n');
+                description.push_str(&output);
+            }
+            if let Some(code) = exit_code.filter(|code| *code != 0) {
+                description.push_str(&format!("\nExit code: {code}"));
+            }
+            Some(RunEvent::ToolActivity {
+                item_id: id,
+                description,
+                completed,
+            })
+        }
+        ThreadItemPayload::FileChange { id, changes, .. } => {
+            let paths = changes
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(RunEvent::ToolActivity {
+                item_id: id,
+                description: format!("File changes: {paths}"),
+                completed,
+            })
+        }
+        ThreadItemPayload::McpToolCall {
+            id, server, tool, ..
+        } => Some(RunEvent::ToolActivity {
+            item_id: id,
+            description: format!("{server}.{tool}"),
+            completed,
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKind, String)> {
+    let (kind, action, reason, root) = match request {
+        ServerRequest::CmdExecApproval(params) => (
+            ApprovalKind::Command,
+            params
+                .command
+                .as_deref()
+                .unwrap_or("Run the displayed command"),
+            params.reason.as_deref(),
+            None,
+        ),
+        ServerRequest::FileChangeApproval(params) => (
+            ApprovalKind::FileChange,
+            "Apply the displayed file changes",
+            params.reason.as_deref(),
+            params.grant_root.as_deref(),
+        ),
+        _ => return None,
+    };
+    let mut description = action.to_owned();
+    if let Some(reason) = reason {
+        description.push('\n');
+        description.push_str(reason);
+    }
+    if let Some(root) = root {
+        description.push_str(&format!("\nRequested write access: {root}"));
+    }
+    Some((kind, description))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn notification(method: &str, params: serde_json::Value) -> Notification {
+        Notification::from_envelope(method, Some(params)).unwrap()
+    }
+
+    #[test]
+    fn normalizes_incremental_and_final_assistant_text_separately() {
+        let delta = normalize_notification(notification(
+            "item/agentMessage/delta",
+            json!({"itemId": "1", "delta": "hello"}),
+        ));
+        assert!(
+            matches!(delta, Some(RunEvent::AssistantTextDelta { item_id, delta })
+            if item_id == "1" && delta == "hello")
+        );
+
+        let message = normalize_notification(notification(
+            "item/completed",
+            json!({"item": {"id": "1", "type": "agentMessage", "text": "hello!"}}),
+        ));
+        assert!(
+            matches!(message, Some(RunEvent::AssistantMessage { item_id, text })
+            if item_id == "1" && text == "hello!")
+        );
+    }
+
+    #[test]
+    fn preserves_the_command_and_reason_for_human_approval() {
+        let request = ServerRequest::from_envelope(
+            "item/commandExecution/requestApproval",
+            Some(json!({
+                "command": "cargo test", "reason": "Needs network access"
+            })),
+        )
+        .unwrap();
+        let (kind, description) = normalize_approval(&request).unwrap();
+        assert!(matches!(kind, ApprovalKind::Command));
+        assert!(description.contains("cargo test"));
+        assert!(description.contains("Needs network access"));
+    }
+}
