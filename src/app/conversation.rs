@@ -4,7 +4,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Style;
 use tui_textarea::TextArea;
 
-use super::App;
+use super::{App, status::StatusMessage};
 use crate::harness::{
     ApprovalDecision, ApprovalRequest, Harness, HarnessThread, RunEvent, RunHandle, RunOutcome,
     RunRequest, ThreadMessage, ThreadMessageRole,
@@ -30,7 +30,7 @@ pub(crate) struct ConversationScreen {
     pub(crate) transcript: Vec<TranscriptEntry>,
     pub(crate) input: TextArea<'static>,
     pub(crate) active_run: Option<RunHandle>,
-    pub(crate) status: Option<String>,
+    pub(crate) status: Option<StatusMessage>,
     pub(crate) history_scroll: u16,
     pub(crate) approvals: VecDeque<ApprovalRequest>,
 }
@@ -92,7 +92,7 @@ impl ConversationScreen {
 
     fn apply_run_event(&mut self, event: RunEvent) {
         match event {
-            RunEvent::Status(status) => self.status = Some(status),
+            RunEvent::Status(status) => self.status = Some(StatusMessage::info(status)),
             RunEvent::ThreadIdChanged(id) => {
                 if let Some(thread) = &mut self.current_thread {
                     thread.id = id;
@@ -117,12 +117,7 @@ impl ConversationScreen {
                 self.push_entry(item_id, EntryKind::Tool, text);
             }
             RunEvent::Diagnostic(message) => {
-                self.status = None;
-                self.transcript.push(TranscriptEntry {
-                    id: format!("diagnostic-{}", self.transcript.len()),
-                    kind: EntryKind::System,
-                    text: message,
-                });
+                self.status = Some(StatusMessage::error(message));
             }
             RunEvent::ApprovalRequired(request) => {
                 self.status = None;
@@ -137,19 +132,11 @@ impl ConversationScreen {
                 self.approvals.retain(|request| request.id != id);
             }
             RunEvent::Finished(outcome) => {
-                self.status = None;
-                let message = match outcome {
+                self.status = match outcome {
                     RunOutcome::Succeeded => None,
-                    RunOutcome::Failed(message) => Some(message),
-                    RunOutcome::Cancelled => Some("Cancelled".to_owned()),
+                    RunOutcome::Failed(message) => Some(StatusMessage::error(message)),
+                    RunOutcome::Cancelled => Some(StatusMessage::info("Cancelled")),
                 };
-                if let Some(message) = message {
-                    self.transcript.push(TranscriptEntry {
-                        id: "run-error".to_owned(),
-                        kind: EntryKind::System,
-                        text: message,
-                    });
-                }
                 self.active_run = None;
                 self.approvals.clear();
             }
@@ -159,12 +146,9 @@ impl ConversationScreen {
     fn run_disconnected(&mut self) {
         self.active_run = None;
         self.approvals.clear();
-        self.status = None;
-        self.transcript.push(TranscriptEntry {
-            id: "disconnected".to_owned(),
-            kind: EntryKind::System,
-            text: "Agent disconnected without reporting a result".to_owned(),
-        });
+        self.status = Some(StatusMessage::error(
+            "Agent disconnected without reporting a result",
+        ));
     }
 
     fn scroll_history(&mut self, key: KeyCode) -> bool {
@@ -191,13 +175,9 @@ impl ConversationScreen {
             match run.respond(approval.id.clone(), decision).await {
                 Ok(()) => {
                     self.approvals.pop_front();
-                    self.status = Some("Approval response sent".to_owned());
+                    self.status = Some(StatusMessage::info("Approval response sent"));
                 }
-                Err(error) => self.transcript.push(TranscriptEntry {
-                    id: "approval-error".to_owned(),
-                    kind: EntryKind::System,
-                    text: error.to_string(),
-                }),
+                Err(error) => self.status = Some(StatusMessage::error(error.to_string())),
             }
         }
     }
@@ -236,7 +216,7 @@ impl ConversationScreen {
         });
         self.input = prompt_editor();
         self.history_scroll = 0;
-        self.status = Some(format!("Starting {}", harness.id()));
+        self.status = Some(StatusMessage::info(format!("Starting {}", harness.id())));
         let thread_id = self
             .current_thread
             .as_ref()
@@ -253,14 +233,7 @@ impl ConversationScreen {
             .await
         {
             Ok(run) => self.active_run = Some(run),
-            Err(error) => {
-                self.status = None;
-                self.transcript.push(TranscriptEntry {
-                    id: format!("error-{}", self.transcript.len()),
-                    kind: EntryKind::System,
-                    text: error.to_string(),
-                });
-            }
+            Err(error) => self.status = Some(StatusMessage::error(error.to_string())),
         }
     }
 }
@@ -278,7 +251,7 @@ impl App {
         if key.code == KeyCode::Esc {
             if let Some(run) = &self.conversation.active_run {
                 run.cancel();
-                self.conversation.status = Some("Cancelling run".to_owned());
+                self.conversation.status = Some(StatusMessage::info("Cancelling run"));
             } else {
                 self.show_threads(harness).await;
             }

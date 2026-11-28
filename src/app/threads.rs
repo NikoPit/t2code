@@ -1,20 +1,20 @@
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode};
 
-use super::{App, Screen};
+use super::{App, Screen, status::StatusMessage};
 use crate::harness::{Harness, HarnessThread};
 
 #[derive(Default)]
 pub(crate) struct ThreadsScreen {
     pub(crate) items: Vec<HarnessThread>,
     pub(crate) selected: usize,
-    pub(crate) status: Option<String>,
+    pub(crate) status: Option<StatusMessage>,
 }
 
 impl ThreadsScreen {
     pub(super) fn new() -> Self {
         Self {
-            status: Some("Loading threads".to_owned()),
+            status: Some(StatusMessage::info("Loading threads")),
             ..Self::default()
         }
     }
@@ -39,7 +39,7 @@ impl ThreadsScreen {
         selected_id: Option<String>,
         harness: &impl Harness,
     ) {
-        self.status = Some("Loading threads".to_owned());
+        self.status = Some(StatusMessage::info("Loading threads"));
         match harness.list_threads(working_dir).await {
             Ok(items) => {
                 self.items = items;
@@ -48,7 +48,11 @@ impl ThreadsScreen {
                     .unwrap_or_else(|| self.selected.min(self.items.len().saturating_sub(1)));
                 self.status = None;
             }
-            Err(error) => self.status = Some(format!("Could not load threads: {error:#}")),
+            Err(error) => {
+                self.status = Some(StatusMessage::error(format!(
+                    "Could not load threads: {error:#}"
+                )))
+            }
         }
     }
 }
@@ -72,7 +76,7 @@ impl App {
             _ => Ok(()),
         };
         if let Err(error) = result {
-            self.threads.status = Some(error.to_string());
+            self.threads.status = Some(StatusMessage::error(error.to_string()));
         }
     }
 
@@ -93,7 +97,7 @@ impl App {
     }
 
     pub(super) async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
-        self.threads.status = Some("Creating thread".to_owned());
+        self.threads.status = Some(StatusMessage::info("Creating thread"));
         let thread = harness.create_thread(&self.working_dir).await?;
         self.conversation.open(thread, Vec::new());
         self.screen = Screen::Conversation;
@@ -105,7 +109,7 @@ impl App {
         let Some(thread) = self.threads.selected_thread().cloned() else {
             return Ok(());
         };
-        self.threads.status = Some("Loading conversation".to_owned());
+        self.threads.status = Some(StatusMessage::info("Loading conversation"));
         let messages = harness.load_thread(&self.working_dir, &thread.id).await?;
         self.conversation.open(thread, messages);
         self.screen = Screen::Conversation;

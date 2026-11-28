@@ -10,7 +10,11 @@ use crate::app::App;
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let areas = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(if app.threads.status.is_some() { 1 } else { 0 }),
+        ])
         .split(frame.area());
 
     frame.render_widget(
@@ -45,14 +49,8 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         ]));
     }
     if app.threads.items.is_empty() {
-        let message = app.threads.status.as_deref().unwrap_or("No threads");
         lines.push(Line::from(Span::styled(
-            message.to_owned(),
-            Style::default().fg(Color::DarkGray),
-        )));
-    } else if let Some(status) = &app.threads.status {
-        lines.push(Line::from(Span::styled(
-            status.clone(),
+            "No threads",
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -68,4 +66,7 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             .wrap(Wrap { trim: false }),
         areas[1],
     );
+    if let Some(status) = &app.threads.status {
+        super::status::draw(frame, areas[2], status);
+    }
 }

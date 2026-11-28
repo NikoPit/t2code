@@ -18,12 +18,16 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(1),
+            Constraint::Length(if conversation.status.is_some() { 1 } else { 0 }),
             Constraint::Length(composer_height),
             Constraint::Length(1),
         ])
         .split(frame.area());
 
     draw_transcript(frame, areas[0], app);
+    if let Some(status) = &conversation.status {
+        super::status::draw(frame, areas[1], status);
+    }
     if let Some(approval) = conversation.approvals.front() {
         frame.render_widget(
             Paragraph::new(format!("Allow once? y / n\n{}", approval.description))
@@ -33,7 +37,7 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(Color::Yellow)),
                 ),
-            areas[1],
+            areas[2],
         );
     } else {
         frame.render_widget(
@@ -43,25 +47,25 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ),
             Rect::new(
-                areas[1].x,
-                areas[1].y,
-                2.min(areas[1].width),
-                areas[1].height,
+                areas[2].x,
+                areas[2].y,
+                2.min(areas[2].width),
+                areas[2].height,
             ),
         );
         frame.render_widget(
             &conversation.input,
             Rect::new(
-                areas[1].x.saturating_add(2),
-                areas[1].y,
-                areas[1].width.saturating_sub(2),
-                areas[1].height,
+                areas[2].x.saturating_add(2),
+                areas[2].y,
+                areas[2].width.saturating_sub(2),
+                areas[2].height,
             ),
         );
     }
     draw_footer(
         frame,
-        areas[2],
+        areas[3],
         &app.working_dir,
         conversation.current_thread.as_ref(),
     );
@@ -130,13 +134,6 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
         }
         lines.push(Line::default());
     }
-    if let Some(status) = &app.conversation.status {
-        lines.push(Line::from(Span::styled(
-            status.clone(),
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-
     let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
     let total_lines = paragraph.line_count(area.width);
     let max_scroll = total_lines.saturating_sub(area.height as usize);

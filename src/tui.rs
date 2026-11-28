@@ -1,4 +1,5 @@
 mod conversation;
+mod status;
 mod threads;
 
 use crate::app::{App, Screen};

@@ -1,4 +1,5 @@
 pub(crate) mod conversation;
+pub(crate) mod status;
 pub(crate) mod threads;
 
 use std::{ops::ControlFlow, path::PathBuf};
@@ -282,7 +283,9 @@ mod tests {
         dispatch(&mut app, key(KeyCode::Esc), &harness).await;
         assert!(cancel.is_cancelled());
         assert_eq!(app.screen, Screen::Conversation);
-        assert_eq!(app.conversation.status.as_deref(), Some("Cancelling run"));
+        let status = app.conversation.status.as_ref().unwrap();
+        assert_eq!(status.text, "Cancelling run");
+        assert_eq!(status.kind, status::StatusKind::Info);
 
         app.apply_run_update(Some(RunEvent::Finished(RunOutcome::Cancelled)));
         dispatch(&mut app, key(KeyCode::Esc), &harness).await;
@@ -361,12 +364,61 @@ mod tests {
         app.apply_run_update(event);
         assert!(app.conversation.active_run.is_none());
         assert!(app.conversation.approvals.is_empty());
-        assert!(app.conversation.status.is_none());
-        assert_eq!(
-            app.conversation.transcript.last().unwrap().text,
-            "Agent disconnected without reporting a result"
-        );
+        let status = app.conversation.status.as_ref().unwrap();
+        assert_eq!(status.text, "Agent disconnected without reporting a result");
+        assert_eq!(status.kind, status::StatusKind::Error);
         assert!(futures_util::FutureExt::now_or_never(app.next_run_event()).is_none());
+    }
+
+    #[test]
+    fn run_status_appears_above_composer_and_errors_are_red() {
+        use ratatui::style::Color;
+
+        let mut app = conversation_app();
+        app.apply_run_event(RunEvent::Status("Codex is working".to_owned()));
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+
+        let status_y = 10 - 1 - 3 - 1;
+        let status_text = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
+            .collect::<String>();
+        assert!(status_text.starts_with("Codex is working"));
+        assert_eq!(
+            terminal.backend().buffer()[(0, status_y)].fg,
+            Color::DarkGray
+        );
+        assert!(
+            !app.conversation
+                .transcript
+                .iter()
+                .any(|entry| entry.text == "Codex is working")
+        );
+
+        app.apply_run_event(RunEvent::Diagnostic("Codex failed".to_owned()));
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let status_text = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
+            .collect::<String>();
+        assert!(status_text.starts_with("Codex failed"));
+        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Red);
+    }
+
+    #[test]
+    fn failed_run_is_shown_as_a_red_status() {
+        let mut app = conversation_app();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Failed(
+            "Codex could not resume the thread".to_owned(),
+        )));
+
+        let status = app.conversation.status.as_ref().unwrap();
+        assert_eq!(status.text, "Codex could not resume the thread");
+        assert_eq!(status.kind, status::StatusKind::Error);
+        assert!(app.conversation.transcript.is_empty());
     }
 
     #[tokio::test]
@@ -427,6 +479,29 @@ mod tests {
         assert!(!text.contains("ctrl+c quit"));
         assert!(!text.contains("Ask Codex"));
         assert!(!text.contains("shift+enter"));
+    }
+
+    #[test]
+    fn thread_status_is_separate_from_the_list_and_errors_are_red() {
+        use ratatui::style::Color;
+
+        let mut app = App::new(std::env::temp_dir());
+        app.threads.status = Some(status::StatusMessage::error("Could not load threads"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let status_y = 7;
+        let status_text = (0..80)
+            .map(|x| buffer[(x, status_y)].symbol())
+            .collect::<String>();
+        assert!(status_text.starts_with("Could not load threads"));
+        assert_eq!(buffer[(0, status_y)].fg, Color::Red);
+        let list_text = (0..80).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
+        assert!(list_text.starts_with("No threads"));
+        assert!(!list_text.contains("Could not load threads"));
     }
 
     #[test]
