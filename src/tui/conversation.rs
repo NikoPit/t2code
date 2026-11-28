@@ -1,10 +1,15 @@
-use std::path::Path;
+use std::{path::Path, sync::LazyLock};
 
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Wrap},
+};
+use syntect::{
+    easy::HighlightLines,
+    highlighting::{FontStyle, ThemeSet},
+    parsing::SyntaxSet,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -13,7 +18,7 @@ use crate::harness::{
     ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind, HarnessThread,
 };
 
-use super::wrapping::wrap_with_indent;
+use super::wrapping::{wrap_styled_line, wrap_with_indent};
 
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let conversation = &app.conversation;
@@ -286,7 +291,15 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
     } else {
         format!("{status}{label} {input}")
     };
-    let mut lines = if show_full {
+    let mut lines = if matches!(activity.kind, AgentActivityKind::CommandExecution { .. }) {
+        render_command_input(
+            &input,
+            &format!("{status}{label}"),
+            width,
+            show_full,
+            marker_style,
+        )
+    } else if show_full {
         render_full_input(&heading, width, marker_style)
     } else {
         render_compact_input(&heading, width, marker_style)
@@ -358,13 +371,114 @@ fn format_activity_input(input: &serde_json::Value, show_full: bool) -> String {
 }
 
 fn render_compact_input(input: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
-    let marker = "• ";
+    render_compact_styled_input(&Line::raw(input), width, marker_style, false)
+}
+
+fn render_compact_styled_input(
+    input: &Line<'_>,
+    width: u16,
+    marker_style: Style,
+    has_more_lines: bool,
+) -> Vec<Line<'static>> {
     let available_width = width.saturating_sub(2);
-    let input = truncate_with_ellipsis(input, available_width);
-    vec![Line::from(vec![
-        Span::styled(marker, marker_style),
-        Span::raw(input),
-    ])]
+    let text = input.to_string();
+    let truncated = has_more_lines || input.width() > usize::from(available_width);
+    let visible = if has_more_lines {
+        ellipsis_line(&text, available_width)
+    } else {
+        truncate_with_ellipsis(&text, available_width)
+    };
+    let ellipsis_length = if truncated {
+        usize::from(available_width.min(3))
+    } else {
+        0
+    };
+    let content_length = visible.len() - ellipsis_length;
+    let mut remaining = content_length;
+    let mut spans = vec![Span::styled("• ", marker_style)];
+    for span in &input.spans {
+        let length = remaining.min(span.content.len());
+        if length > 0 {
+            spans.push(Span::styled(
+                span.content[..length].to_owned(),
+                input.style.patch(span.style),
+            ));
+            remaining -= length;
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    if truncated {
+        spans.push(Span::raw(visible[content_length..].to_owned()));
+    }
+    vec![Line::from(spans)]
+}
+
+fn render_command_input(
+    command: &str,
+    prefix: &str,
+    width: u16,
+    show_full: bool,
+    marker_style: Style,
+) -> Vec<Line<'static>> {
+    let mut source_lines = highlight_shell(command);
+    if source_lines.is_empty() {
+        source_lines.push(Line::default());
+    }
+    let separator = if command.is_empty() { "" } else { " " };
+    source_lines[0]
+        .spans
+        .insert(0, Span::raw(format!("{prefix}{separator}")));
+
+    if !show_full {
+        return render_compact_styled_input(
+            &source_lines[0],
+            width,
+            marker_style,
+            source_lines.len() > 1,
+        );
+    }
+    source_lines
+        .iter()
+        .enumerate()
+        .flat_map(|(index, line)| wrap_styled_line(line, width, index == 0, marker_style))
+        .collect()
+}
+
+fn highlight_shell(command: &str) -> Vec<Line<'static>> {
+    static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+    static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+
+    let syntax = SYNTAXES
+        .find_syntax_by_token("sh")
+        .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+    let mut highlighter = HighlightLines::new(syntax, &THEMES.themes["base16-ocean.dark"]);
+    command
+        .split_inclusive('\n')
+        .map(|line| match highlighter.highlight_line(line, &SYNTAXES) {
+            Ok(tokens) => Line::from(
+                tokens
+                    .into_iter()
+                    .map(|(syntax_style, text)| {
+                        let color = syntax_style.foreground;
+                        let mut style = Style::default().fg(Color::Rgb(color.r, color.g, color.b));
+                        for (font_style, modifier) in [
+                            (FontStyle::BOLD, Modifier::BOLD),
+                            (FontStyle::ITALIC, Modifier::ITALIC),
+                            (FontStyle::UNDERLINE, Modifier::UNDERLINED),
+                        ] {
+                            if syntax_style.font_style.contains(font_style) {
+                                style = style.add_modifier(modifier);
+                            }
+                        }
+                        Span::styled(text.trim_end_matches(['\r', '\n']).to_owned(), style)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Err(_) => Line::raw(line.trim_end_matches(['\r', '\n']).to_owned()),
+        })
+        .collect()
 }
 
 fn render_full_input(input: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
@@ -422,6 +536,132 @@ fn ellipsis_line(text: &str, width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn command_activity(command: &str) -> AgentActivity {
+        AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::CommandExecution {
+                command: command.to_owned(),
+                output: None,
+                exit_code: Some(0),
+            },
+        }
+    }
+
+    #[test]
+    fn commands_have_shell_syntax_colors_without_styling_the_status() {
+        let command = "printf '%s' \"$HOME\" | cat";
+        let lines = render_activity(&command_activity(command), 80, false);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].to_string(), format!("• Finished: shell {command}"));
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Yellow));
+        assert_eq!(lines[0].spans[1].content, "Finished: shell ");
+        assert_eq!(lines[0].spans[1].style, Style::default());
+
+        let colors = lines[0].spans[2..]
+            .iter()
+            .filter_map(|span| span.style.fg)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(colors.len() > 1);
+        assert!(lines[0].spans.iter().all(|span| span.style.bg.is_none()));
+    }
+
+    #[test]
+    fn commands_and_markdown_code_use_the_default_theme() {
+        let command = "printf 'hello'";
+        let activity = render_activity(&command_activity(command), 80, false);
+        let markdown =
+            crate::tui::markdown::render(&format!("```sh\n{command}\n```"), 80, Style::default());
+        for lines in [activity, markdown] {
+            let string = lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains("hello"))
+                .unwrap();
+            assert_eq!(string.style.fg, Some(Color::Rgb(163, 190, 140)));
+            assert!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .all(|span| { matches!(span.style.bg, None | Some(Color::Reset)) })
+            );
+        }
+    }
+
+    #[test]
+    fn compact_command_highlighting_survives_truncation() {
+        let command = "printf 'hello' && echo a-very-long-argument-that-does-not-fit";
+        let lines = render_activity(&command_activity(command), 40, false);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].to_string().ends_with("..."));
+        assert!(lines[0].width() <= 40);
+        assert!(lines[0].spans.iter().any(|span| {
+            span.content.contains("hello") && matches!(span.style.fg, Some(Color::Rgb(..)))
+        }));
+        assert_eq!(lines[0].spans.last().unwrap().content, "...");
+        assert_eq!(lines[0].spans.last().unwrap().style, Style::default());
+    }
+
+    #[test]
+    fn full_commands_keep_colors_across_wrapped_lines() {
+        let command = "printf 'first second third fourth fifth sixth seventh'";
+        let lines = render_activity(&command_activity(command), 30, true);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| line.width() <= 30));
+        assert!(lines[1..].iter().all(|line| line.spans[0].content == "  "));
+        assert!(lines[1..].iter().all(|line| {
+            line.spans[1..]
+                .iter()
+                .all(|span| matches!(span.style.fg, Some(Color::Rgb(..))))
+        }));
+        let text = lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>().join(" "),
+            format!("• Finished: shell {command}")
+        );
+    }
+
+    #[test]
+    fn multiline_commands_expand_without_losing_their_text() {
+        let command = "printf '%s' \"first\nsecond\"\necho done";
+        let activity = command_activity(command);
+        let compact = render_activity(&activity, 80, false);
+        assert_eq!(compact.len(), 1);
+        assert_eq!(
+            compact[0].to_string(),
+            "• Finished: shell printf '%s' \"first..."
+        );
+
+        let full = render_activity(&activity, 80, true);
+        assert_eq!(
+            full.iter().map(Line::to_string).collect::<Vec<_>>(),
+            [
+                "• Finished: shell printf '%s' \"first",
+                "  second\"",
+                "  echo done"
+            ]
+        );
+        let quoted = full[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("first"))
+            .unwrap();
+        assert_eq!(full[1].spans[1].style, quoted.style);
+    }
+
+    #[test]
+    fn command_truncation_handles_unicode_and_narrow_terminals() {
+        let activity = command_activity("echo '你好🙂 world'");
+        for width in 0..45 {
+            let lines = render_activity(&activity, width, false);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].width() <= usize::from(width.max(2)));
+        }
+    }
 
     #[test]
     fn footer_uses_a_grey_dot_between_white_values() {

@@ -1238,6 +1238,7 @@ dependencies = [
  "ratatui-textarea",
  "serde_json",
  "strip-ansi-escapes",
+ "syntect",
  "tempfile",
  "textwrap",
  "tokio",
