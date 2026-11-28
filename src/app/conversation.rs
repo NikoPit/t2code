@@ -342,7 +342,6 @@ fn prompt_action(key: KeyEvent) -> Option<PromptAction> {
 pub(crate) fn prompt_editor() -> TextArea<'static> {
     let mut input = TextArea::default();
     input.set_cursor_line_style(Style::default());
-    input.set_placeholder_text("Ask Codex to do anything");
     input.set_block(ratatui::widgets::Block::default());
     input
 }

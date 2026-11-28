@@ -800,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_composer_shows_its_prompt_without_a_footer() {
+    fn idle_composer_has_no_placeholder_or_footer() {
         let app = conversation_app();
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
         terminal
@@ -814,7 +814,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
 
-        assert!(text.contains("Ask Codex to do anything"));
+        assert!(!text.contains("Ask Codex to do anything"));
         assert!(!text.contains("enter send"));
         assert!(!text.contains("shift+enter"));
         assert!(!text.contains("ctrl+c quit"));
@@ -831,7 +831,7 @@ mod tests {
         };
         assert!(row_text(16).is_empty(), "row 16: {:?}", row_text(16));
         assert!(
-            row_text(17).starts_with("›  Ask Codex to do anything"),
+            row_text(17).starts_with("›"),
             "row 17: {:?}, row 18: {:?}, row 19: {:?}",
             row_text(17),
             row_text(18),
