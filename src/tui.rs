@@ -1,4 +1,5 @@
 mod conversation;
+mod markdown;
 mod status;
 mod threads;
 mod wrapping;

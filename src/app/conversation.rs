@@ -2,7 +2,7 @@ use std::{collections::VecDeque, path::PathBuf};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::style::Style;
-use tui_textarea::TextArea;
+use ratatui_textarea::TextArea;
 
 use super::{App, status::StatusMessage};
 #[cfg(test)]

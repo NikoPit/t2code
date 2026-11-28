@@ -143,15 +143,17 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
                         .add_modifier(Modifier::BOLD),
                 )),
             ),
-            TranscriptContent::Assistant { text } => (
-                text.as_str(),
-                Some((
-                    "• ",
+            TranscriptContent::Assistant { text } => {
+                lines.extend(super::markdown::render(
+                    text,
+                    area.width,
                     Style::default()
                         .fg(Color::Green)
                         .add_modifier(Modifier::BOLD),
-                )),
-            ),
+                ));
+                lines.push(Line::default());
+                continue;
+            }
             TranscriptContent::System { text } => (text.as_str(), None),
             TranscriptContent::Activity(activity) => {
                 lines.extend(render_activity(
