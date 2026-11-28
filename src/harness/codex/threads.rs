@@ -1,4 +1,8 @@
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use codex_codes::{
@@ -46,7 +50,7 @@ async fn list_with_client(client: &mut AsyncClient) -> Result<Vec<HarnessThread>
             page.data
                 .into_iter()
                 .filter(|thread| !thread.ephemeral)
-                .map(to_summary),
+                .map(|thread| to_summary(thread, None)),
         );
 
         match page.next_cursor {
@@ -68,7 +72,7 @@ pub(super) async fn create(working_dir: &Path) -> Result<HarnessThread> {
         let response = timeout(STARTUP_TIMEOUT, client.thread_start(&params))
             .await
             .context("Codex thread creation timed out")??;
-        Ok(to_summary(response.thread))
+        Ok(to_summary(response.thread, Some(working_dir)))
     }
     .await;
     let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
@@ -132,11 +136,17 @@ async fn list_items(
     Ok(response)
 }
 
-fn to_summary(thread: Thread) -> HarnessThread {
+fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThread {
     HarnessThread {
         id: thread.id,
         name: thread.name,
         preview: thread.preview,
+        working_dir: thread
+            .cwd
+            .as_str()
+            .filter(|cwd| !cwd.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| fallback_working_dir.map(Path::to_path_buf)),
     }
 }
 
@@ -200,7 +210,26 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_codes::{ThreadItem, ThreadItemPayload, UserInput};
+    use codex_codes::{Thread, ThreadItem, ThreadItemPayload, UserInput};
+
+    #[test]
+    fn thread_summary_keeps_its_working_directory() {
+        let working_dir = Path::new("work").join("project");
+        let codex_thread = Thread {
+            cwd: serde_json::Value::String(working_dir.display().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            to_summary(codex_thread, None).working_dir,
+            Some(working_dir.clone())
+        );
+
+        let thread_without_cwd = Thread::default();
+        assert_eq!(
+            to_summary(thread_without_cwd, Some(&working_dir)).working_dir,
+            Some(working_dir)
+        );
+    }
 
     #[test]
     fn maps_saved_user_and_agent_messages_to_transcript_entries() {

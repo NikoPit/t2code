@@ -19,6 +19,7 @@ pub struct HarnessThread {
     pub id: String,
     pub name: Option<String>,
     pub preview: String,
+    pub working_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

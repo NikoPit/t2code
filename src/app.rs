@@ -141,6 +141,9 @@ mod tests {
     #[derive(Default)]
     struct TestHarness {
         started_threads: Mutex<Vec<String>>,
+        started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
+        loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+        listed_threads: Option<Vec<HarnessThread>>,
     }
 
     fn test_thread() -> HarnessThread {
@@ -148,6 +151,7 @@ mod tests {
             id: "thread-1".to_owned(),
             name: Some("Test thread".to_owned()),
             preview: "First prompt".to_owned(),
+            working_dir: Some(std::env::temp_dir()),
         }
     }
 
@@ -177,14 +181,25 @@ mod tests {
         }
 
         async fn list_threads(&self, _: &std::path::Path) -> Result<Vec<HarnessThread>> {
-            Ok(vec![test_thread()])
+            Ok(self
+                .listed_threads
+                .clone()
+                .unwrap_or_else(|| vec![test_thread()]))
         }
 
         async fn create_thread(&self, _: &std::path::Path) -> Result<HarnessThread> {
             Ok(test_thread())
         }
 
-        async fn load_thread(&self, _: &std::path::Path, _: &str) -> Result<Vec<ThreadMessage>> {
+        async fn load_thread(
+            &self,
+            working_dir: &std::path::Path,
+            thread_id: &str,
+        ) -> Result<Vec<ThreadMessage>> {
+            self.loaded_threads
+                .lock()
+                .unwrap()
+                .push((working_dir.to_owned(), thread_id.to_owned()));
             Ok(vec![ThreadMessage {
                 id: "saved-user-1".to_owned(),
                 role: ThreadMessageRole::User,
@@ -194,6 +209,10 @@ mod tests {
 
         async fn start(&self, request: RunRequest) -> Result<RunHandle> {
             self.started_threads.lock().unwrap().push(request.thread_id);
+            self.started_working_dirs
+                .lock()
+                .unwrap()
+                .push(request.working_dir);
             let (_, events) = mpsc::channel(1);
             let (approvals, _) = mpsc::channel(1);
             Ok(RunHandle::new(events, CancellationToken::new(), approvals))
@@ -229,6 +248,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompts_use_the_selected_threads_working_directory() {
+        let harness = TestHarness::default();
+        let app_working_dir = std::path::PathBuf::from("workspace/startup");
+        let thread_working_dir = std::path::PathBuf::from("workspace/thread");
+        let mut app = App::new(app_working_dir);
+        let mut thread = test_thread();
+        thread.working_dir = Some(thread_working_dir.clone());
+        app.conversation.open(thread, Vec::new());
+        app.screen = Screen::Conversation;
+        app.conversation.input.insert_str("hello");
+
+        app.send_prompt(&harness).await;
+
+        assert_eq!(
+            &*harness.started_working_dirs.lock().unwrap(),
+            &[thread_working_dir]
+        );
+    }
+
+    #[tokio::test]
     async fn thread_menu_is_the_default_and_opening_a_thread_loads_its_history() {
         let harness = TestHarness::default();
         let mut app = App::new(std::env::temp_dir());
@@ -252,6 +291,53 @@ mod tests {
         );
         assert_eq!(app.conversation.transcript.len(), 1);
         assert_eq!(app.conversation.transcript[0].text, "Saved prompt");
+    }
+
+    #[tokio::test]
+    async fn up_and_down_follow_the_grouped_thread_order() {
+        let first_dir = std::path::PathBuf::from("work/first");
+        let second_dir = std::path::PathBuf::from("work/second");
+        let first = HarnessThread {
+            id: "first-1".to_owned(),
+            name: Some("First one".to_owned()),
+            preview: String::new(),
+            working_dir: Some(first_dir.clone()),
+        };
+        let second = HarnessThread {
+            id: "second".to_owned(),
+            name: Some("Second directory".to_owned()),
+            preview: String::new(),
+            working_dir: Some(second_dir.clone()),
+        };
+        let first_again = HarnessThread {
+            id: "first-2".to_owned(),
+            name: Some("First two".to_owned()),
+            preview: String::new(),
+            working_dir: Some(first_dir),
+        };
+        let harness = TestHarness {
+            listed_threads: Some(vec![first, second, first_again]),
+            ..TestHarness::default()
+        };
+        let mut app = App::new(std::env::temp_dir());
+        app.refresh_threads(&harness).await;
+        assert_eq!(app.threads.items[0].id, "first-1");
+        assert_eq!(app.threads.items[1].id, "first-2");
+        assert_eq!(app.threads.items[2].id, "second");
+
+        dispatch(&mut app, key(KeyCode::Down), &harness).await;
+        assert_eq!(app.threads.selected_thread().unwrap().id, "first-2");
+        dispatch(&mut app, key(KeyCode::Down), &harness).await;
+        assert_eq!(app.threads.selected_thread().unwrap().id, "second");
+        dispatch(&mut app, key(KeyCode::Enter), &harness).await;
+        assert_eq!(
+            app.conversation.current_thread.as_ref().unwrap().id,
+            "second"
+        );
+        assert_eq!(
+            &*harness.loaded_threads.lock().unwrap(),
+            &[(second_dir, "second".to_owned())]
+        );
     }
 
     #[tokio::test]
@@ -482,6 +568,56 @@ mod tests {
     }
 
     #[test]
+    fn thread_list_groups_directories_with_a_blank_line_between_groups() {
+        use std::path::PathBuf;
+
+        let first_directory = PathBuf::from("work").join("first");
+        let second_directory = PathBuf::from("work").join("second");
+        let mut app = App::new(std::env::temp_dir());
+        app.threads.items = vec![
+            HarnessThread {
+                id: "first-1".to_owned(),
+                name: Some("First one".to_owned()),
+                preview: String::new(),
+                working_dir: Some(first_directory.clone()),
+            },
+            HarnessThread {
+                id: "second".to_owned(),
+                name: Some("Second directory".to_owned()),
+                preview: String::new(),
+                working_dir: Some(second_directory.clone()),
+            },
+            HarnessThread {
+                id: "first-2".to_owned(),
+                name: Some("First two".to_owned()),
+                preview: String::new(),
+                working_dir: Some(first_directory.clone()),
+            },
+        ];
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let rows = (0..12)
+            .map(|y| {
+                (0..80)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(rows[1], first_directory.display().to_string());
+        assert!(rows[2].contains("First one"));
+        assert!(rows[3].contains("First two"));
+        assert!(rows[4].is_empty());
+        assert_eq!(rows[5], second_directory.display().to_string());
+        assert!(rows[6].contains("Second directory"));
+    }
+
+    #[test]
     fn thread_status_is_separate_from_the_list_and_errors_are_red() {
         use ratatui::style::Color;
 
@@ -507,6 +643,12 @@ mod tests {
     #[test]
     fn conversation_footer_shows_thread_without_model() {
         let mut app = conversation_app();
+        let thread_working_dir = std::path::PathBuf::from("workspace/thread");
+        app.conversation
+            .current_thread
+            .as_mut()
+            .unwrap()
+            .working_dir = Some(thread_working_dir.clone());
         let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         terminal
             .draw(|frame| crate::tui::draw(frame, &app))
@@ -519,7 +661,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains(&app.working_dir.display().to_string()));
+        assert!(text.contains(&thread_working_dir.display().to_string()));
         assert!(text.contains(" · Test thread"));
         assert!(!text.contains("model"));
 

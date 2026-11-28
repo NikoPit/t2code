@@ -299,9 +299,13 @@ impl App {
     }
 
     pub(super) async fn send_prompt(&mut self, harness: &impl Harness) {
-        self.conversation
-            .send_prompt(self.working_dir.clone(), harness)
-            .await;
+        let working_dir = self
+            .conversation
+            .current_thread
+            .as_ref()
+            .and_then(|thread| thread.working_dir.clone())
+            .unwrap_or_else(|| self.working_dir.clone());
+        self.conversation.send_prompt(working_dir, harness).await;
     }
 }
 
@@ -342,6 +346,7 @@ mod tests {
                 id: "thread-1".to_owned(),
                 name: None,
                 preview: String::new(),
+                working_dir: None,
             },
             vec![ThreadMessage {
                 id: "message-1".to_owned(),

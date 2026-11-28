@@ -63,10 +63,15 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             ),
         );
     }
+    let working_dir = conversation
+        .current_thread
+        .as_ref()
+        .and_then(|thread| thread.working_dir.as_deref())
+        .unwrap_or(&app.working_dir);
     draw_footer(
         frame,
         areas[3],
-        &app.working_dir,
+        working_dir,
         conversation.current_thread.as_ref(),
     );
 }
@@ -156,6 +161,7 @@ mod tests {
             id: "thread-1".to_owned(),
             name: Some("New thread".to_owned()),
             preview: String::new(),
+            working_dir: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal

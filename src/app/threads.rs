@@ -1,5 +1,6 @@
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode};
+use std::path::PathBuf;
 
 use super::{App, Screen, status::StatusMessage};
 use crate::harness::{Harness, HarnessThread};
@@ -42,7 +43,7 @@ impl ThreadsScreen {
         self.status = Some(StatusMessage::info("Loading threads"));
         match harness.list_threads(working_dir).await {
             Ok(items) => {
-                self.items = items;
+                self.items = group_threads_by_directory(items);
                 self.selected = selected_id
                     .and_then(|id| self.items.iter().position(|thread| thread.id == id))
                     .unwrap_or_else(|| self.selected.min(self.items.len().saturating_sub(1)));
@@ -55,6 +56,22 @@ impl ThreadsScreen {
             }
         }
     }
+}
+
+fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread> {
+    let mut groups = Vec::<(Option<PathBuf>, Vec<HarnessThread>)>::new();
+    for thread in threads {
+        let directory = thread.working_dir.clone();
+        if let Some((_, group)) = groups.iter_mut().find(|(path, _)| *path == directory) {
+            group.push(thread);
+        } else {
+            groups.push((directory, vec![thread]));
+        }
+    }
+    groups
+        .into_iter()
+        .flat_map(|(_, threads)| threads)
+        .collect()
 }
 
 impl App {
@@ -110,7 +127,8 @@ impl App {
             return Ok(());
         };
         self.threads.status = Some(StatusMessage::info("Loading conversation"));
-        let messages = harness.load_thread(&self.working_dir, &thread.id).await?;
+        let working_dir = thread.working_dir.as_deref().unwrap_or(&self.working_dir);
+        let messages = harness.load_thread(working_dir, &thread.id).await?;
         self.conversation.open(thread, messages);
         self.screen = Screen::Conversation;
         self.threads.status = None;
@@ -120,5 +138,34 @@ impl App {
     pub(super) async fn show_threads(&mut self, harness: &impl Harness) {
         self.screen = Screen::Threads;
         self.refresh_threads(harness).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thread(id: &str, working_dir: &str) -> HarnessThread {
+        HarnessThread {
+            id: id.to_owned(),
+            name: None,
+            preview: String::new(),
+            working_dir: Some(PathBuf::from(working_dir)),
+        }
+    }
+
+    #[test]
+    fn groups_threads_without_changing_the_order_within_each_directory() {
+        let grouped = group_threads_by_directory(vec![
+            thread("first-1", "first"),
+            thread("second", "second"),
+            thread("first-2", "first"),
+        ]);
+
+        let ids = grouped
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["first-1", "first-2", "second"]);
     }
 }
