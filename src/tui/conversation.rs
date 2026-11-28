@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -6,6 +8,7 @@ use ratatui::{
 };
 
 use crate::app::{App, conversation::EntryKind};
+use crate::harness::HarnessThread;
 
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let conversation = &app.conversation;
@@ -13,7 +16,11 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let composer_height = if has_approval { 6 } else { 3 };
     let areas = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(composer_height)])
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(composer_height),
+            Constraint::Length(1),
+        ])
         .split(frame.area());
 
     draw_transcript(frame, areas[0], app);
@@ -52,6 +59,40 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             ),
         );
     }
+    draw_footer(
+        frame,
+        areas[2],
+        &app.working_dir,
+        conversation.current_thread.as_ref(),
+    );
+}
+
+fn draw_footer(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    working_dir: &Path,
+    thread: Option<&HarnessThread>,
+) {
+    let separator = Style::default().fg(Color::DarkGray);
+    let value = Style::default().fg(Color::White);
+    let thread_name = thread
+        .and_then(|thread| thread.name.as_deref())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            thread.and_then(|thread| {
+                (!thread.preview.trim().is_empty()).then_some(thread.preview.as_str())
+            })
+        })
+        .unwrap_or("New thread");
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(working_dir.display().to_string(), value),
+            Span::styled(" · ", separator),
+            Span::styled(thread_name.to_owned(), value),
+        ])),
+        area,
+    );
 }
 
 fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
@@ -103,4 +144,49 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
         .saturating_sub(app.conversation.history_scroll as usize)
         .min(u16::MAX as usize) as u16;
     frame.render_widget(paragraph.scroll((scroll, 0)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_uses_a_grey_dot_between_white_values() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let working_dir = Path::new("workspace").join("t2code");
+        let thread = HarnessThread {
+            id: "thread-1".to_owned(),
+            name: Some("New thread".to_owned()),
+            preview: String::new(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        terminal
+            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, Some(&thread)))
+            .unwrap();
+
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.starts_with("workspace/t2code · New thread"));
+
+        let path_width = working_dir.display().to_string().len() as u16;
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::White);
+        assert_eq!(
+            terminal.backend().buffer()[(path_width + 1, 0)].symbol(),
+            "·"
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(path_width + 1, 0)].fg,
+            Color::DarkGray
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(path_width + 3, 0)].fg,
+            Color::White
+        );
+    }
 }

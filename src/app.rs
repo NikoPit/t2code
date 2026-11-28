@@ -430,6 +430,41 @@ mod tests {
     }
 
     #[test]
+    fn conversation_footer_shows_thread_without_model() {
+        let mut app = conversation_app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains(&app.working_dir.display().to_string()));
+        assert!(text.contains(" · Test thread"));
+        assert!(!text.contains("model"));
+
+        let thread = app.conversation.current_thread.as_mut().unwrap();
+        thread.name = None;
+        thread.preview.clear();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains(" · New thread"));
+    }
+
+    #[test]
     fn assistant_deltas_append_and_final_message_replaces_the_streamed_text() {
         let mut app = conversation_app();
         app.apply_run_event(RunEvent::AssistantTextDelta {
