@@ -803,8 +803,8 @@ mod tests {
         assert!(row_text(0).ends_with("..."));
         assert!(row_text(1).contains("first output line"));
         assert!(row_text(2).contains("second output line"));
-        assert!(row_text(3).ends_with("..."));
-        assert!(!row_text(4).contains("fourth output line"));
+        assert_eq!(row_text(3), "  third output line");
+        assert_eq!(row_text(4), "  + 1 line (ctrl+t to expand)");
         assert_eq!(terminal.backend().buffer()[(2, 1)].fg, Color::DarkGray);
     }
 

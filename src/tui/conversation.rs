@@ -304,11 +304,13 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
                 output_lines.push(truncate_with_ellipsis(line, width.saturating_sub(2)));
             }
         }
-        if !show_full && output_lines.len() > 3 {
+        let hidden_line_count = if show_full {
+            0
+        } else {
+            output_lines.len().saturating_sub(3)
+        };
+        if hidden_line_count > 0 {
             output_lines.truncate(3);
-            if let Some(last) = output_lines.last_mut() {
-                *last = ellipsis_line(last, width);
-            }
         }
         lines.extend(output_lines.into_iter().map(|line| {
             Line::from(vec![
@@ -316,6 +318,20 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
                 Span::styled(line, output_style),
             ])
         }));
+        if hidden_line_count > 0 {
+            let line_label = if hidden_line_count == 1 {
+                "line"
+            } else {
+                "lines"
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  ", output_style),
+                Span::styled(
+                    format!("+ {hidden_line_count} {line_label} (ctrl+t to expand)"),
+                    output_style,
+                ),
+            ]));
+        }
     }
 
     lines
