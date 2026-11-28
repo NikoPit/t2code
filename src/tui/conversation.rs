@@ -118,6 +118,7 @@ fn draw_footer(
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
+            Span::raw(" "),
             Span::styled(working_dir.display().to_string(), value),
             Span::styled(" · ", separator),
             Span::styled(thread_name.to_owned(), value),
@@ -217,20 +218,20 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.starts_with("workspace/t2code · New thread"));
+        assert!(text.starts_with(" workspace/t2code · New thread"));
 
         let path_width = working_dir.display().to_string().len() as u16;
-        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::White);
+        assert_eq!(terminal.backend().buffer()[(1, 0)].fg, Color::White);
         assert_eq!(
-            terminal.backend().buffer()[(path_width + 1, 0)].symbol(),
+            terminal.backend().buffer()[(path_width + 2, 0)].symbol(),
             "·"
         );
         assert_eq!(
-            terminal.backend().buffer()[(path_width + 1, 0)].fg,
+            terminal.backend().buffer()[(path_width + 2, 0)].fg,
             Color::DarkGray
         );
         assert_eq!(
-            terminal.backend().buffer()[(path_width + 3, 0)].fg,
+            terminal.backend().buffer()[(path_width + 4, 0)].fg,
             Color::White
         );
     }
