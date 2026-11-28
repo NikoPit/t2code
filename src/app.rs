@@ -294,6 +294,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn left_returns_to_threads_when_the_composer_is_empty() {
+        let harness = TestHarness::default();
+        let mut app = conversation_app();
+
+        dispatch(&mut app, key(KeyCode::Left), &harness).await;
+
+        assert_eq!(app.screen, Screen::Threads);
+    }
+
+    #[tokio::test]
+    async fn left_stays_in_the_conversation_when_the_composer_has_text() {
+        let harness = TestHarness::default();
+        let mut app = conversation_app();
+        app.conversation.input.insert_str("draft");
+
+        dispatch(&mut app, key(KeyCode::Left), &harness).await;
+
+        assert_eq!(app.screen, Screen::Conversation);
+        assert_eq!(app.conversation.input.lines(), &["draft"]);
+    }
+
+    #[tokio::test]
     async fn up_and_down_follow_the_grouped_thread_order() {
         let first_dir = std::path::PathBuf::from("work/first");
         let second_dir = std::path::PathBuf::from("work/second");

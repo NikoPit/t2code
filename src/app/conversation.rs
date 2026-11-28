@@ -263,6 +263,19 @@ impl App {
             return;
         }
 
+        if key.code == KeyCode::Left
+            && key.modifiers.is_empty()
+            && self
+                .conversation
+                .input
+                .lines()
+                .iter()
+                .all(|line| line.is_empty())
+        {
+            self.show_threads(harness).await;
+            return;
+        }
+
         if let Some(action) = prompt_action(key) {
             match action {
                 PromptAction::Newline => self.conversation.input.insert_newline(),
