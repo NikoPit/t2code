@@ -6,7 +6,8 @@ use codex_codes::{
     AppServerBuilder, ApprovalsReviewer, AskForApproval, AsyncClient,
     CommandExecutionApprovalDecision, CommandExecutionRequestApprovalResponse,
     FileChangeApprovalDecision, FileChangeRequestApprovalResponse, RequestId, SandboxMode,
-    ServerMessage, ThreadStartParams, TurnInterruptParams, TurnStartParams, UserInput,
+    ServerMessage, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
+    UserInput,
 };
 use tokio::time::timeout;
 
@@ -14,6 +15,12 @@ use super::events::ApprovalKind;
 use crate::harness::ApprovalDecision;
 
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+pub(super) enum ResumeError {
+    NoSavedRollout,
+    Failed(anyhow::Error),
+}
 
 pub(super) async fn connect(directory: &Path) -> Result<AsyncClient> {
     let builder = AppServerBuilder::new().working_directory(directory);
@@ -31,7 +38,7 @@ pub(super) fn thread_params(directory: &Path) -> Result<ThreadStartParams> {
                 .context("Codex requires a UTF-8 working directory")?
                 .to_owned(),
         ),
-        ephemeral: Some(true),
+        ephemeral: Some(false),
         sandbox: Some(SandboxMode::Workspace_write),
         approval_policy: Some(AskForApproval::OnRequest),
         approvals_reviewer: Some(ApprovalsReviewer::User),
@@ -42,6 +49,7 @@ pub(super) fn thread_params(directory: &Path) -> Result<ThreadStartParams> {
 #[async_trait]
 pub(super) trait CodexSession: Send {
     async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String>;
+    async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError>;
     async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String>;
     async fn next_message(&mut self) -> Result<Option<ServerMessage>>;
     async fn approve(
@@ -58,6 +66,28 @@ pub(super) trait CodexSession: Send {
 impl CodexSession for AsyncClient {
     async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String> {
         Ok(AsyncClient::thread_start(self, &params).await?.thread.id)
+    }
+
+    async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError> {
+        let result = AsyncClient::thread_resume(
+            self,
+            &ThreadResumeParams {
+                thread_id,
+                ..Default::default()
+            },
+        )
+        .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(codex_codes::Error::JsonRpc {
+                code: -32600,
+                message,
+                ..
+            }) if message.starts_with("no rollout found for thread id ") => {
+                Err(ResumeError::NoSavedRollout)
+            }
+            Err(error) => Err(ResumeError::Failed(error.into())),
+        }
     }
 
     async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {

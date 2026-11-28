@@ -1,6 +1,6 @@
 pub mod codex;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -10,7 +10,29 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone)]
 pub struct RunRequest {
     pub working_dir: PathBuf,
+    pub thread_id: String,
     pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessThread {
+    pub id: String,
+    pub name: Option<String>,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadMessageRole {
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMessage {
+    pub id: String,
+    pub role: ThreadMessageRole,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +55,7 @@ pub(crate) struct ApprovalResponse {
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(String),
+    ThreadIdChanged(String),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {
         item_id: String,
@@ -107,6 +130,12 @@ impl Drop for RunHandle {
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn id(&self) -> &'static str;
+
+    async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>>;
+
+    async fn create_thread(&self, working_dir: &Path) -> Result<HarnessThread>;
+
+    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>>;
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle>;
 }

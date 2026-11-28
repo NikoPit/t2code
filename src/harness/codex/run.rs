@@ -6,10 +6,10 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    events::{ApprovalKind, normalize_approval, normalize_notification},
-    session::{CodexSession, STARTUP_TIMEOUT, connect, thread_params},
+    events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_notification},
+    session::{CodexSession, ResumeError, STARTUP_TIMEOUT, connect, thread_params},
 };
-use crate::harness::{ApprovalDecision, ApprovalRequest, ApprovalResponse, RunEvent, RunRequest};
+use crate::harness::{ApprovalRequest, ApprovalResponse, RunEvent, RunRequest};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -55,18 +55,37 @@ async fn drive<C: CodexSession>(
     mut approvals: mpsc::Receiver<ApprovalResponse>,
     active_turn: &mut Option<TurnInterruptParams>,
 ) -> Result<()> {
-    let thread_id = timeout(
+    let requested_thread_id = request.thread_id;
+    let thread_id = match timeout(
         STARTUP_TIMEOUT,
-        client.begin_thread(thread_params(&request.working_dir)?),
+        client.resume_thread(requested_thread_id.clone()),
     )
     .await
-    .context("Codex run setup timed out")??;
+    {
+        Ok(Ok(())) => requested_thread_id.clone(),
+        Ok(Err(ResumeError::NoSavedRollout)) => {
+            let params = thread_params(&request.working_dir)?;
+            timeout(STARTUP_TIMEOUT, client.begin_thread(params))
+                .await
+                .context("Codex thread creation timed out")??
+        }
+        Ok(Err(ResumeError::Failed(error))) => {
+            return Err(error).context("could not resume Codex thread");
+        }
+        Err(_) => bail!("Codex thread resume timed out"),
+    };
     let turn_id = timeout(
         STARTUP_TIMEOUT,
         client.begin_turn(thread_id.clone(), request.prompt),
     )
     .await
     .context("Codex did not start the run in time")??;
+    if thread_id != requested_thread_id {
+        events
+            .send(RunEvent::ThreadIdChanged(thread_id.clone()))
+            .await?;
+    }
+    let expected_turn_id = turn_id.clone();
     *active_turn = Some(TurnInterruptParams { thread_id, turn_id });
     let mut pending = HashMap::<String, PendingApproval>::new();
     let mut next_approval = 0_u64;
@@ -75,13 +94,15 @@ async fn drive<C: CodexSession>(
         tokio::select! {
             message = client.next_message() => {
                 match message?.context("Codex disconnected before the run completed")? {
-                    ServerMessage::Notification(Notification::TurnCompleted(event)) => {
+                    ServerMessage::Notification(Notification::TurnCompleted(event))
+                        if event.turn.id == expected_turn_id => {
                         return match event.turn.status {
                             TurnStatus::Completed => Ok(()),
                             status => Err(anyhow!("{}", event.turn.error
                                 .map(|error| error.message).unwrap_or_else(|| format!("Run {status:?}")))),
                         };
                     }
+                    ServerMessage::Notification(Notification::TurnCompleted(_)) => {}
                     ServerMessage::Notification(Notification::ServerRequestResolved(event)) => {
                         let request_id = match event.request_id {
                             codex_codes::protocol::RequestId::Variant0(id) => RequestId::String(id),
@@ -92,11 +113,13 @@ async fn drive<C: CodexSession>(
                             events.send(RunEvent::ApprovalResolved { id: key }).await?;
                         }
                     }
-                    ServerMessage::Notification(notification) => {
+                    ServerMessage::Notification(notification)
+                        if belongs_to_turn(&notification, &expected_turn_id) => {
                         if let Some(event) = normalize_notification(notification) {
                             events.send(event).await?;
                         }
                     }
+                    ServerMessage::Notification(_) => {}
                     ServerMessage::Request { id, request } => {
                         if let Some((kind, description)) = normalize_approval(&request) {
                             next_approval += 1;
@@ -123,12 +146,17 @@ async fn drive<C: CodexSession>(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use codex_codes::{ServerRequest, ThreadStartParams};
+    use codex_codes::ServerRequest;
     use serde_json::json;
+
+    use crate::harness::ApprovalDecision;
+    use crate::harness::codex::session::thread_params;
 
     struct FakeSession {
         messages: mpsc::UnboundedReceiver<ServerMessage>,
         approval_recorded: Option<tokio::sync::oneshot::Sender<()>>,
+        resume_without_rollout: bool,
+        resumed_thread: Option<String>,
         started_thread: bool,
         started_turn: Option<(String, String)>,
         approvals: Vec<(RequestId, ApprovalKind, ApprovalDecision)>,
@@ -136,10 +164,21 @@ mod tests {
 
     #[async_trait]
     impl CodexSession for FakeSession {
-        async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String> {
-            assert_eq!(params.ephemeral, Some(true));
+        async fn begin_thread(&mut self, params: codex_codes::ThreadStartParams) -> Result<String> {
+            assert_eq!(params.ephemeral, Some(false));
             self.started_thread = true;
-            Ok("thread-1".to_owned())
+            Ok("thread-created".to_owned())
+        }
+
+        async fn resume_thread(
+            &mut self,
+            thread_id: String,
+        ) -> std::result::Result<(), ResumeError> {
+            if self.resume_without_rollout {
+                return Err(ResumeError::NoSavedRollout);
+            }
+            self.resumed_thread = Some(thread_id);
+            Ok(())
         }
 
         async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {
@@ -185,8 +224,24 @@ mod tests {
         wire_tx
             .send(ServerMessage::Notification(
                 Notification::from_envelope(
+                    "turn/completed",
+                    Some(json!({
+                        "threadId": "thread-1",
+                        "turn": {"id": "old-turn", "status": "completed", "items": []}
+                    })),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        wire_tx
+            .send(ServerMessage::Notification(
+                Notification::from_envelope(
                     "item/agentMessage/delta",
-                    Some(json!({"itemId": "item-1", "delta": "Applying change."})),
+                    Some(json!({
+                        "itemId": "item-1",
+                        "turnId": "turn-1",
+                        "delta": "Applying change."
+                    })),
                 )
                 .unwrap(),
             ))
@@ -206,6 +261,8 @@ mod tests {
         let mut client = FakeSession {
             messages: wire_rx,
             approval_recorded: Some(approval_recorded),
+            resume_without_rollout: false,
+            resumed_thread: None,
             started_thread: false,
             started_turn: None,
             approvals: Vec::new(),
@@ -233,6 +290,7 @@ mod tests {
             &mut client,
             RunRequest {
                 working_dir: directory.path().to_owned(),
+                thread_id: "thread-1".to_owned(),
                 prompt: "Run the tests".to_owned(),
             },
             &event_tx,
@@ -260,7 +318,8 @@ mod tests {
         drop(event_tx);
         let events = consumer.await.unwrap();
 
-        assert!(client.started_thread);
+        assert_eq!(client.resumed_thread.as_deref(), Some("thread-1"));
+        assert!(!client.started_thread);
         assert_eq!(
             client.started_turn,
             Some(("thread-1".to_owned(), "Run the tests".to_owned()))
@@ -279,8 +338,63 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires an installed Codex CLI; does not send a model request"]
-    async fn installed_codex_accepts_an_ephemeral_run() {
+    async fn starts_a_new_thread_when_a_turnless_thread_has_no_saved_rollout() {
+        let directory = tempfile::tempdir().unwrap();
+        let (wire_tx, wire_rx) = mpsc::unbounded_channel();
+        wire_tx
+            .send(ServerMessage::Notification(
+                Notification::from_envelope(
+                    "turn/completed",
+                    Some(json!({
+                        "threadId": "thread-created",
+                        "turn": {"id": "turn-1", "status": "completed", "items": []}
+                    })),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        let mut client = FakeSession {
+            messages: wire_rx,
+            approval_recorded: None,
+            resume_without_rollout: true,
+            resumed_thread: None,
+            started_thread: false,
+            started_turn: None,
+            approvals: Vec::new(),
+        };
+        let (events, mut received_events) = mpsc::channel(8);
+        let (_approval_tx, approval_rx) = mpsc::channel(1);
+        let mut active_turn = None;
+
+        drive(
+            &mut client,
+            RunRequest {
+                working_dir: directory.path().to_owned(),
+                thread_id: "turnless-thread".to_owned(),
+                prompt: "hello".to_owned(),
+            },
+            &events,
+            approval_rx,
+            &mut active_turn,
+        )
+        .await
+        .unwrap();
+
+        assert!(client.started_thread);
+        assert_eq!(
+            client.started_turn,
+            Some(("thread-created".to_owned(), "hello".to_owned()))
+        );
+        assert!(matches!(
+            received_events.try_recv(),
+            Ok(RunEvent::ThreadIdChanged(id)) if id == "thread-created"
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Codex; creates a persistent test thread but sends no model request"]
+    async fn installed_codex_accepts_a_persistent_thread() {
         let directory = tempfile::tempdir().unwrap();
         let mut client = connect(directory.path()).await.unwrap();
         let thread = client
@@ -288,6 +402,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!thread.thread.id.is_empty());
+        assert!(!thread.thread.ephemeral);
         client.shutdown().await.unwrap();
     }
 }

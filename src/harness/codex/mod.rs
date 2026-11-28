@@ -1,13 +1,15 @@
 mod events;
 mod run;
 mod session;
+mod threads;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use std::path::Path;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{Harness, RunEvent, RunHandle, RunOutcome, RunRequest};
+use super::{Harness, HarnessThread, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage};
 
 #[derive(Debug, Default)]
 pub struct CodexHarness;
@@ -16,6 +18,18 @@ pub struct CodexHarness;
 impl Harness for CodexHarness {
     fn id(&self) -> &'static str {
         "codex"
+    }
+
+    async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
+        threads::list(working_dir).await
+    }
+
+    async fn create_thread(&self, working_dir: &Path) -> Result<HarnessThread> {
+        threads::create(working_dir).await
+    }
+
+    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
+        threads::load(working_dir, thread_id).await
     }
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle> {

@@ -22,6 +22,17 @@ pub(super) fn normalize_notification(notification: Notification) -> Option<RunEv
     }
 }
 
+pub(super) fn belongs_to_turn(notification: &Notification, turn_id: &str) -> bool {
+    let notification_turn_id = match notification {
+        Notification::TurnStarted(event) => Some(event.turn.id.as_str()),
+        Notification::AgentMessageDelta(event) => Some(event.turn_id.as_str()),
+        Notification::ItemStarted(event) => Some(event.turn_id.as_str()),
+        Notification::ItemCompleted(event) => Some(event.turn_id.as_str()),
+        _ => None,
+    };
+    notification_turn_id.is_none_or(|notification_turn_id| notification_turn_id == turn_id)
+}
+
 fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
     match item.payload {
         ThreadItemPayload::AgentMessage { id, text, .. } if completed => {
