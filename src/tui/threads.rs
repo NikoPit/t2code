@@ -2,11 +2,13 @@ use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Paragraph, Wrap},
+    widgets::Paragraph,
 };
 
 use crate::app::App;
 use crate::harness::HarnessThread;
+
+use super::wrapping::wrap_with_indent;
 
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let areas = Layout::default()
@@ -41,12 +43,12 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             .as_deref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "Unknown working directory".to_owned());
-        lines.push(Line::from(Span::styled(
-            heading,
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )));
+        let heading_style = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD);
+        for line in wrap_with_indent(&heading, areas[1].width, "", "") {
+            lines.push(Line::from(Span::styled(line, heading_style)));
+        }
 
         for index in thread_indices {
             let thread = &app.threads.items[index];
@@ -67,11 +69,41 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             } else {
                 Style::default()
             };
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(if selected { "› " } else { "  " }, marker_style),
-                Span::styled(title.to_owned(), title_style),
-            ]));
+            let marker = if selected { "› " } else { "  " };
+            let initial_indent = format!("  {marker}");
+            let continuation_indent = "    ";
+            let mut first_line = true;
+            for title_line in title.lines() {
+                let indent = if first_line {
+                    initial_indent.as_str()
+                } else {
+                    continuation_indent
+                };
+                for (wrapped_index, wrapped_line) in
+                    wrap_with_indent(title_line, areas[1].width, indent, continuation_indent)
+                        .into_iter()
+                        .enumerate()
+                {
+                    let line_indent = if wrapped_index == 0 {
+                        indent
+                    } else {
+                        continuation_indent
+                    };
+                    let content = wrapped_line
+                        .strip_prefix(line_indent)
+                        .unwrap_or(&wrapped_line);
+                    let mut spans = Vec::new();
+                    if first_line && wrapped_index == 0 {
+                        spans.push(Span::raw("  "));
+                        spans.push(Span::styled(marker, marker_style));
+                    } else {
+                        spans.push(Span::raw(line_indent.to_owned()));
+                    }
+                    spans.push(Span::styled(content.to_owned(), title_style));
+                    lines.push(Line::from(spans));
+                    first_line = false;
+                }
+            }
         }
         if group_index + 1 < group_count {
             lines.push(Line::default());
@@ -89,9 +121,7 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .saturating_add(1)
         .saturating_sub(areas[1].height as usize);
     frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .scroll((offset.min(u16::MAX as usize) as u16, 0))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(Text::from(lines)).scroll((offset.min(u16::MAX as usize) as u16, 0)),
         areas[1],
     );
     if let Some(status) = &app.threads.status {

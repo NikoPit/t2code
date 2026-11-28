@@ -10,6 +10,8 @@ use ratatui::{
 use crate::app::{App, conversation::EntryKind};
 use crate::harness::HarnessThread;
 
+use super::wrapping::wrap_with_indent;
+
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let conversation = &app.conversation;
     let has_approval = !conversation.approvals.is_empty();
@@ -145,21 +147,41 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
         };
 
         let text = strip_ansi_escapes::strip_str(&entry.text);
-        for (index, text) in text.lines().enumerate() {
-            let mut spans = Vec::new();
-            if index == 0 {
-                if let Some((marker, style)) = marker {
-                    spans.push(Span::styled(marker, style));
+        let continuation_indent = if marker.is_some() { "  " } else { "" };
+        let mut first_line = true;
+        for text_line in text.lines() {
+            let initial_indent = if first_line {
+                marker.map_or("", |(marker, _)| marker)
+            } else {
+                continuation_indent
+            };
+            for (wrapped_index, wrapped_line) in
+                wrap_with_indent(text_line, area.width, initial_indent, continuation_indent)
+                    .into_iter()
+                    .enumerate()
+            {
+                let indent = if wrapped_index == 0 {
+                    initial_indent
+                } else {
+                    continuation_indent
+                };
+                let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
+                let mut spans = Vec::new();
+                if first_line && wrapped_index == 0 {
+                    if let Some((marker, style)) = marker {
+                        spans.push(Span::styled(marker, style));
+                    }
+                } else if !indent.is_empty() {
+                    spans.push(Span::raw(indent));
                 }
-            } else if marker.is_some() {
-                spans.push(Span::raw("  "));
+                spans.push(Span::raw(content.to_owned()));
+                lines.push(Line::from(spans));
+                first_line = false;
             }
-            spans.push(Span::raw(text.to_owned()));
-            lines.push(Line::from(spans));
         }
         lines.push(Line::default());
     }
-    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let paragraph = Paragraph::new(Text::from(lines));
     let total_lines = paragraph.line_count(area.width);
     let max_scroll = total_lines.saturating_sub(area.height as usize);
     let scroll = max_scroll

@@ -640,6 +640,57 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_thread_titles_indent_under_their_text() {
+        let mut app = App::new(std::env::temp_dir());
+        app.threads.items.push(HarnessThread {
+            id: "thread-1".to_owned(),
+            name: Some("I traced Ghostty. named".to_owned()),
+            preview: String::new(),
+            working_dir: Some(std::path::PathBuf::from("x")),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(13, 8)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let row_text = |row| {
+            (0..13)
+                .map(|x| terminal.backend().buffer()[(x, row)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+
+        assert_eq!(row_text(2), "  › I traced");
+        assert_eq!(row_text(3), "    Ghostty.");
+        assert_eq!(row_text(4), "    named");
+    }
+
+    #[test]
+    fn wrapped_transcript_continuations_indent_under_the_marker() {
+        let mut app = conversation_app();
+        app.conversation.transcript.push(TranscriptEntry {
+            id: "message-1".to_owned(),
+            kind: EntryKind::Assistant,
+            text: "I traced Ghostty. named".to_owned(),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(13, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let row_text = |row| {
+            (0..13)
+                .map(|x| terminal.backend().buffer()[(x, row)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+
+        assert_eq!(row_text(0), "• I traced");
+        assert_eq!(row_text(1), "  Ghostty.");
+        assert_eq!(row_text(2), "  named");
+    }
+
+    #[test]
     fn thread_status_is_separate_from_the_list_and_errors_are_red() {
         use ratatui::style::Color;
 

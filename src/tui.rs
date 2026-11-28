@@ -1,6 +1,7 @@
 mod conversation;
 mod status;
 mod threads;
+mod wrapping;
 
 use crate::app::{App, Screen};
 
