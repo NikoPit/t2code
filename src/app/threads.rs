@@ -1,5 +1,5 @@
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, MouseEventKind};
 use std::path::PathBuf;
 
 use super::{App, Screen, status::StatusMessage};
@@ -31,6 +31,17 @@ impl ThreadsScreen {
     pub(crate) fn move_selection_down(&mut self) {
         if !self.items.is_empty() {
             self.selected = (self.selected + 1).min(self.items.len() - 1);
+        }
+    }
+
+    fn scroll_selection(&mut self, kind: MouseEventKind) {
+        let move_selection = match kind {
+            MouseEventKind::ScrollUp => Self::move_selection_up,
+            MouseEventKind::ScrollDown => Self::move_selection_down,
+            _ => return,
+        };
+        for _ in 0..3 {
+            move_selection(self);
         }
     }
 
@@ -76,8 +87,13 @@ fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread>
 
 impl App {
     pub(super) async fn handle_threads_event(&mut self, event: Event, harness: &impl Harness) {
-        let Event::Key(key) = event else {
-            return;
+        let key = match event {
+            Event::Key(key) => key,
+            Event::Mouse(mouse) => {
+                self.threads.scroll_selection(mouse.kind);
+                return;
+            }
+            _ => return,
         };
         let result = match key.code {
             KeyCode::Up => {

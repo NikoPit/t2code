@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, path::PathBuf};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::style::Style;
 use tui_textarea::TextArea;
 
@@ -188,12 +188,31 @@ impl ConversationScreen {
     }
 
     fn scroll_history(&mut self, key: KeyCode) -> bool {
-        match key {
-            KeyCode::PageUp => self.history_scroll = self.history_scroll.saturating_add(5),
-            KeyCode::PageDown => self.history_scroll = self.history_scroll.saturating_sub(5),
+        let lines = match key {
+            KeyCode::PageUp => 5,
+            KeyCode::PageDown => -5,
             _ => return false,
-        }
+        };
+        self.scroll_history_lines(lines);
         true
+    }
+
+    fn scroll_history_mouse(&mut self, kind: MouseEventKind) -> bool {
+        let lines = match kind {
+            MouseEventKind::ScrollUp => 3,
+            MouseEventKind::ScrollDown => -3,
+            _ => return false,
+        };
+        self.scroll_history_lines(lines);
+        true
+    }
+
+    fn scroll_history_lines(&mut self, lines: i16) {
+        if lines > 0 {
+            self.history_scroll = self.history_scroll.saturating_add(lines as u16);
+        } else {
+            self.history_scroll = self.history_scroll.saturating_sub(lines.unsigned_abs());
+        }
     }
 
     async fn handle_approval_key(&mut self, key: KeyEvent) {
@@ -279,6 +298,9 @@ impl App {
     pub(super) async fn handle_conversation_event(&mut self, event: Event, harness: &impl Harness) {
         match event {
             Event::Key(key) => self.handle_conversation_key(key, harness).await,
+            Event::Mouse(mouse) => {
+                self.conversation.scroll_history_mouse(mouse.kind);
+            }
             Event::Paste(text) => self.conversation.paste(text),
             _ => {}
         }

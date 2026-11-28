@@ -7,8 +7,8 @@ use std::{ops::ControlFlow, path::PathBuf};
 use anyhow::Result;
 use crossterm::{
     event::{
-        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
-        KeyModifiers,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
     },
     execute,
 };
@@ -74,11 +74,15 @@ enum RuntimeInput {
 pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     let result = async {
-        execute!(std::io::stdout(), EnableBracketedPaste)?;
+        execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
         run_terminal(&mut terminal, working_dir, harness).await
     }
     .await;
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
     ratatui::restore();
     result
 }
@@ -132,7 +136,7 @@ mod tests {
         HarnessThread, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
     };
     use async_trait::async_trait;
-    use crossterm::event::KeyEvent;
+    use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend, style::Modifier};
     use std::sync::Mutex;
     use tokio::sync::mpsc;
@@ -164,6 +168,15 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::empty()))
+    }
+
+    fn mouse_scroll(kind: MouseEventKind) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        })
     }
 
     async fn dispatch(app: &mut App, event: Event, harness: &impl Harness) {
@@ -329,6 +342,38 @@ mod tests {
 
         assert_eq!(app.screen, Screen::Conversation);
         assert_eq!(app.conversation.input.lines(), &["draft"]);
+    }
+
+    #[tokio::test]
+    async fn mouse_wheel_scrolls_conversation_history() {
+        let harness = TestHarness::default();
+        let mut app = conversation_app();
+
+        dispatch(&mut app, mouse_scroll(MouseEventKind::ScrollUp), &harness).await;
+        assert_eq!(app.conversation.history_scroll, 3);
+
+        dispatch(&mut app, mouse_scroll(MouseEventKind::ScrollDown), &harness).await;
+        assert_eq!(app.conversation.history_scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn mouse_wheel_moves_thread_selection() {
+        let harness = TestHarness::default();
+        let mut app = App::new(std::env::temp_dir());
+        app.threads.items = (0..6)
+            .map(|index| HarnessThread {
+                id: format!("thread-{index}"),
+                name: None,
+                preview: String::new(),
+                working_dir: Some(std::env::temp_dir()),
+            })
+            .collect();
+
+        dispatch(&mut app, mouse_scroll(MouseEventKind::ScrollDown), &harness).await;
+        assert_eq!(app.threads.selected, 3);
+
+        dispatch(&mut app, mouse_scroll(MouseEventKind::ScrollUp), &harness).await;
+        assert_eq!(app.threads.selected, 0);
     }
 
     #[tokio::test]
