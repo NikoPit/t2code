@@ -13,11 +13,7 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let composer_height = if has_approval { 6 } else { 3 };
     let areas = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),
-            Constraint::Length(composer_height),
-            Constraint::Length(1),
-        ])
+        .constraints([Constraint::Min(1), Constraint::Length(composer_height)])
         .split(frame.area());
 
     draw_transcript(frame, areas[0], app);
@@ -56,24 +52,6 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             ),
         );
     }
-    conversation_footer_hints(frame, areas[2], app);
-}
-
-fn conversation_footer_hints(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
-    let conversation = &app.conversation;
-    let mut hints = Vec::new();
-    if !conversation.approvals.is_empty() {
-        hints.extend([("y", "allow"), ("n", "deny")]);
-        if conversation.active_run.is_some() {
-            hints.push(("esc", "cancel"));
-        }
-    } else if conversation.active_run.is_none() {
-        hints.extend([("enter", "send"), ("shift+enter", "newline")]);
-    } else {
-        hints.push(("esc", "interrupt"));
-    }
-    hints.push(("ctrl+c", "quit"));
-    super::footer::draw_hints(frame, area, &hints);
 }
 
 fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {

@@ -1,5 +1,4 @@
 mod conversation;
-mod footer;
 mod threads;
 
 use crate::app::{App, Screen};

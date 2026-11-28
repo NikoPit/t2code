@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_screen_lists_threads_and_only_shows_thread_controls() {
+    fn thread_screen_lists_threads_without_a_footer() {
         let mut app = App::new(std::env::temp_dir());
         app.threads.items.push(test_thread());
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
@@ -421,10 +421,10 @@ mod tests {
 
         assert!(text.contains("Threads"));
         assert!(text.contains("Test thread"));
-        assert!(text.contains("↑/↓ select"));
-        assert!(text.contains("enter open"));
-        assert!(text.contains("n new thread"));
-        assert!(text.contains("ctrl+c quit"));
+        assert!(!text.contains("select"));
+        assert!(!text.contains("enter open"));
+        assert!(!text.contains("new thread"));
+        assert!(!text.contains("ctrl+c quit"));
         assert!(!text.contains("Ask Codex"));
         assert!(!text.contains("shift+enter"));
     }
@@ -526,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_composer_shows_its_prompt_and_only_supported_control_hints() {
+    fn idle_composer_shows_its_prompt_without_a_footer() {
         let app = conversation_app();
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
         terminal
@@ -541,16 +541,16 @@ mod tests {
             .collect::<String>();
 
         assert!(text.contains("Ask Codex to do anything"));
-        assert!(text.contains("enter send"));
-        assert!(text.contains("shift+enter newline"));
-        assert!(text.contains("ctrl+c quit"));
+        assert!(!text.contains("enter send"));
+        assert!(!text.contains("shift+enter"));
+        assert!(!text.contains("ctrl+c quit"));
         assert!(!text.contains("Tab"));
         assert!(!text.contains("queue"));
         assert!(!text.contains("shortcuts"));
     }
 
     #[test]
-    fn active_run_footer_replaces_idle_hints_without_stale_text() {
+    fn active_run_composer_has_no_footer_hints() {
         let mut app = conversation_app();
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
         terminal
@@ -577,10 +577,11 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
 
-        assert!(text.contains("esc interrupt"));
-        assert!(text.contains("ctrl+c quit"));
+        assert!(!text.contains("esc interrupt"));
+        assert!(!text.contains("ctrl+c quit"));
         assert!(!text.contains("shift+enter"));
-        assert!(!text.contains("newline"));
+        assert!(!text.contains("allow"));
+        assert!(!text.contains("deny"));
     }
 
     #[test]

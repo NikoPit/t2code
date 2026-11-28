@@ -10,11 +10,7 @@ use crate::app::App;
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let areas = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(frame.area());
 
     frame.render_widget(
@@ -71,15 +67,5 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             .scroll((offset.min(u16::MAX as usize) as u16, 0))
             .wrap(Wrap { trim: false }),
         areas[1],
-    );
-    super::footer::draw_hints(
-        frame,
-        areas[2],
-        &[
-            ("↑/↓", "select"),
-            ("enter", "open"),
-            ("n", "new thread"),
-            ("ctrl+c", "quit"),
-        ],
     );
 }
