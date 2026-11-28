@@ -821,6 +821,23 @@ mod tests {
         assert!(!text.contains("Tab"));
         assert!(!text.contains("queue"));
         assert!(!text.contains("shortcuts"));
+
+        let row_text = |row| {
+            (0..100)
+                .map(|x| terminal.backend().buffer()[(x, row)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        assert!(row_text(16).is_empty(), "row 16: {:?}", row_text(16));
+        assert!(
+            row_text(17).starts_with("›  Ask Codex to do anything"),
+            "row 17: {:?}, row 18: {:?}, row 19: {:?}",
+            row_text(17),
+            row_text(18),
+            row_text(19)
+        );
+        assert!(row_text(18).is_empty(), "row 18: {:?}", row_text(18));
     }
 
     #[test]

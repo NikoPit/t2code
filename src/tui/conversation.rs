@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Wrap},
@@ -13,14 +13,30 @@ use crate::harness::HarnessThread;
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let conversation = &app.conversation;
     let has_approval = !conversation.approvals.is_empty();
-    let composer_height = if has_approval { 6 } else { 3 };
+    let status_height = u16::from(conversation.status.is_some());
+    let footer_height = 1;
+    let max_composer_height = frame
+        .area()
+        .height
+        .saturating_sub(status_height + footer_height + 1);
+    let composer_height = if has_approval {
+        6.min(max_composer_height)
+    } else {
+        let input_height = conversation
+            .input
+            .lines()
+            .len()
+            .max(1)
+            .min(usize::from(u16::MAX - 2)) as u16;
+        input_height.saturating_add(2).min(max_composer_height)
+    };
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(1),
-            Constraint::Length(if conversation.status.is_some() { 1 } else { 0 }),
+            Constraint::Length(status_height),
             Constraint::Length(composer_height),
-            Constraint::Length(1),
+            Constraint::Length(footer_height),
         ])
         .split(frame.area());
 
@@ -40,6 +56,10 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             areas[2],
         );
     } else {
+        let input_area = areas[2].inner(Margin {
+            horizontal: 0,
+            vertical: 1,
+        });
         frame.render_widget(
             Paragraph::new("›").style(
                 Style::default()
@@ -47,19 +67,19 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     .add_modifier(Modifier::BOLD),
             ),
             Rect::new(
-                areas[2].x,
-                areas[2].y,
-                2.min(areas[2].width),
-                areas[2].height,
+                input_area.x,
+                input_area.y,
+                2.min(input_area.width),
+                input_area.height,
             ),
         );
         frame.render_widget(
             &conversation.input,
             Rect::new(
-                areas[2].x.saturating_add(2),
-                areas[2].y,
-                areas[2].width.saturating_sub(2),
-                areas[2].height,
+                input_area.x.saturating_add(2),
+                input_area.y,
+                input_area.width.saturating_sub(2),
+                input_area.height,
             ),
         );
     }
