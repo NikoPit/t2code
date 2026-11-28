@@ -16,8 +16,9 @@ textwrap = { version = "0.16", default-features = false, features = ["std", "uni
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tui-textarea = "0.7"
+serde_json = "1"
+unicode-width = "0.2"
 
 [dev-dependencies]
-serde_json = "1"
 tempfile = "3"
 

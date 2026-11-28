@@ -7,22 +7,50 @@ use tui_textarea::TextArea;
 use super::{App, status::StatusMessage};
 use crate::harness::{
     ApprovalDecision, ApprovalRequest, Harness, HarnessThread, RunEvent, RunHandle, RunOutcome,
-    RunRequest, ThreadMessage, ThreadMessageRole,
+    RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EntryKind {
-    User,
-    Assistant,
-    Tool,
-    System,
+pub(crate) enum ToolStatus {
+    Running,
+    Finished,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct TranscriptEntry {
     pub(crate) id: String,
-    pub(crate) kind: EntryKind,
-    pub(crate) text: String,
+    pub(crate) content: TranscriptContent,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TranscriptContent {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        tool_name: String,
+        input: String,
+        output: Option<String>,
+        status: Option<ToolStatus>,
+    },
+    System {
+        text: String,
+    },
+}
+
+impl TranscriptEntry {
+    #[cfg(test)]
+    pub(crate) fn primary_text(&self) -> &str {
+        match &self.content {
+            TranscriptContent::User { text }
+            | TranscriptContent::Assistant { text }
+            | TranscriptContent::System { text } => text,
+            TranscriptContent::Tool { input, .. } => input,
+        }
+    }
 }
 
 pub(crate) struct ConversationScreen {
@@ -32,6 +60,7 @@ pub(crate) struct ConversationScreen {
     pub(crate) active_run: Option<RunHandle>,
     pub(crate) status: Option<StatusMessage>,
     pub(crate) history_scroll: u16,
+    pub(crate) full_tool_output: bool,
     pub(crate) approvals: VecDeque<ApprovalRequest>,
 }
 
@@ -44,6 +73,7 @@ impl ConversationScreen {
             active_run: None,
             status: None,
             history_scroll: 0,
+            full_tool_output: false,
             approvals: VecDeque::new(),
         }
     }
@@ -52,39 +82,61 @@ impl ConversationScreen {
         self.current_thread = Some(thread);
         self.transcript = messages
             .into_iter()
-            .map(|message| TranscriptEntry {
-                id: message.id,
-                kind: match message.role {
-                    ThreadMessageRole::User => EntryKind::User,
-                    ThreadMessageRole::Assistant => EntryKind::Assistant,
-                    ThreadMessageRole::Tool => EntryKind::Tool,
-                },
-                text: message.text,
+            .map(|message| {
+                let content = match message.content {
+                    ThreadMessageContent::User { text } => TranscriptContent::User { text },
+                    ThreadMessageContent::Assistant { text } => {
+                        TranscriptContent::Assistant { text }
+                    }
+                    ThreadMessageContent::Tool {
+                        tool_name,
+                        input,
+                        output,
+                    } => TranscriptContent::Tool {
+                        tool_name,
+                        input,
+                        output,
+                        status: None,
+                    },
+                };
+                TranscriptEntry {
+                    id: message.id,
+                    content,
+                }
             })
             .collect();
         self.input = prompt_editor();
         self.history_scroll = 0;
+        self.full_tool_output = false;
         self.approvals.clear();
         self.status = None;
     }
 
-    fn push_entry(&mut self, id: String, kind: EntryKind, text: String) {
-        if let Some(entry) = self.transcript.iter_mut().find(|entry| entry.id == id) {
-            entry.text = text;
+    fn push_entry(&mut self, entry: TranscriptEntry) {
+        if let Some(existing) = self
+            .transcript
+            .iter_mut()
+            .find(|existing| existing.id == entry.id)
+        {
+            *existing = entry;
         } else {
-            self.transcript.push(TranscriptEntry { id, kind, text });
+            self.transcript.push(entry);
         }
         self.history_scroll = 0;
     }
 
     fn append_assistant_delta(&mut self, item_id: String, delta: String) {
         if let Some(entry) = self.transcript.iter_mut().find(|entry| entry.id == item_id) {
-            entry.text.push_str(&delta);
+            match &mut entry.content {
+                TranscriptContent::Assistant { text } => text.push_str(&delta),
+                _ => {
+                    entry.content = TranscriptContent::Assistant { text: delta };
+                }
+            }
         } else {
             self.transcript.push(TranscriptEntry {
                 id: item_id,
-                kind: EntryKind::Assistant,
-                text: delta,
+                content: TranscriptContent::Assistant { text: delta },
             });
         }
         self.history_scroll = 0;
@@ -102,30 +154,43 @@ impl ConversationScreen {
                 self.append_assistant_delta(item_id, delta);
             }
             RunEvent::AssistantMessage { item_id, text } => {
-                self.push_entry(item_id, EntryKind::Assistant, text);
+                self.push_entry(TranscriptEntry {
+                    id: item_id,
+                    content: TranscriptContent::Assistant { text },
+                });
             }
             RunEvent::ToolActivity {
                 item_id,
-                description,
+                tool_name,
+                input,
+                output,
                 completed,
             } => {
-                let text = if completed {
-                    format!("Finished: {description}")
-                } else {
-                    format!("Running: {description}")
-                };
-                self.push_entry(item_id, EntryKind::Tool, text);
+                self.push_entry(TranscriptEntry {
+                    id: item_id,
+                    content: TranscriptContent::Tool {
+                        tool_name,
+                        input,
+                        output,
+                        status: Some(if completed {
+                            ToolStatus::Finished
+                        } else {
+                            ToolStatus::Running
+                        }),
+                    },
+                });
             }
             RunEvent::Diagnostic(message) => {
                 self.status = Some(StatusMessage::error(message));
             }
             RunEvent::ApprovalRequired(request) => {
                 self.status = None;
-                self.push_entry(
-                    format!("approval-{}", request.id),
-                    EntryKind::System,
-                    format!("Approval requested:\n{}", request.description),
-                );
+                self.push_entry(TranscriptEntry {
+                    id: format!("approval-{}", request.id),
+                    content: TranscriptContent::System {
+                        text: format!("Approval requested:\n{}", request.description),
+                    },
+                });
                 self.approvals.push_back(request);
             }
             RunEvent::ApprovalResolved { id } => {
@@ -211,8 +276,9 @@ impl ConversationScreen {
         self.approvals.clear();
         self.transcript.push(TranscriptEntry {
             id: format!("local-user-{}", self.transcript.len()),
-            kind: EntryKind::User,
-            text: prompt.clone(),
+            content: TranscriptContent::User {
+                text: prompt.clone(),
+            },
         });
         self.input = prompt_editor();
         self.history_scroll = 0;
@@ -255,6 +321,11 @@ impl App {
             } else {
                 self.show_threads(harness).await;
             }
+            return;
+        }
+
+        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.conversation.full_tool_output = !self.conversation.full_tool_output;
             return;
         }
 
@@ -362,13 +433,18 @@ mod tests {
             },
             vec![ThreadMessage {
                 id: "message-1".to_owned(),
-                role: ThreadMessageRole::Assistant,
-                text: "Saved answer".to_owned(),
+                content: ThreadMessageContent::Assistant {
+                    text: "Saved answer".to_owned(),
+                },
             }],
         );
 
         assert_eq!(screen.current_thread.as_ref().unwrap().id, "thread-1");
-        assert_eq!(screen.transcript[0].text, "Saved answer");
-        assert_eq!(screen.transcript[0].kind, EntryKind::Assistant);
+        assert_eq!(screen.transcript[0].id, "message-1");
+        assert_eq!(screen.transcript[0].primary_text(), "Saved answer");
+        assert!(matches!(
+            &screen.transcript[0].content,
+            TranscriptContent::Assistant { .. }
+        ));
     }
 }

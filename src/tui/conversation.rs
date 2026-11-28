@@ -6,8 +6,12 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, conversation::EntryKind};
+use crate::app::{
+    App,
+    conversation::{ToolStatus, TranscriptContent},
+};
 use crate::harness::HarnessThread;
 
 use super::wrapping::wrap_with_indent;
@@ -130,24 +134,46 @@ fn draw_footer(
 fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
     let mut lines = Vec::new();
     for entry in &app.conversation.transcript {
-        let marker = match entry.kind {
-            EntryKind::User => Some((
-                "› ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            EntryKind::Assistant => Some((
-                "• ",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            EntryKind::Tool => Some(("• ", Style::default().fg(Color::Yellow))),
-            EntryKind::System => None,
+        let (text, marker) = match &entry.content {
+            TranscriptContent::User { text } => (
+                text.as_str(),
+                Some((
+                    "› ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ),
+            TranscriptContent::Assistant { text } => (
+                text.as_str(),
+                Some((
+                    "• ",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ),
+            TranscriptContent::System { text } => (text.as_str(), None),
+            TranscriptContent::Tool {
+                tool_name,
+                input,
+                output,
+                status,
+            } => {
+                lines.extend(render_tool_entry(
+                    tool_name,
+                    input,
+                    output.as_deref(),
+                    *status,
+                    area.width,
+                    app.conversation.full_tool_output,
+                ));
+                lines.push(Line::default());
+                continue;
+            }
         };
 
-        let text = strip_ansi_escapes::strip_str(&entry.text);
+        let text = strip_ansi_escapes::strip_str(text);
         let continuation_indent = if marker.is_some() { "  " } else { "" };
         let mut first_line = true;
         for text_line in text.lines() {
@@ -189,6 +215,120 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
         .saturating_sub(app.conversation.history_scroll as usize)
         .min(u16::MAX as usize) as u16;
     frame.render_widget(paragraph.scroll((scroll, 0)), area);
+}
+
+fn render_tool_entry(
+    tool_name: &str,
+    input: &str,
+    output: Option<&str>,
+    status: Option<ToolStatus>,
+    width: u16,
+    show_full: bool,
+) -> Vec<Line<'static>> {
+    let marker_style = Style::default().fg(Color::Yellow);
+    let status = match status {
+        Some(ToolStatus::Running) => "Running: ",
+        Some(ToolStatus::Finished) => "Finished: ",
+        None => "",
+    };
+    let input = if input.is_empty() {
+        format!("{status}{tool_name}")
+    } else {
+        format!("{status}{tool_name} {input}")
+    };
+    let mut lines = if show_full {
+        render_full_input(&input, width, marker_style)
+    } else {
+        render_compact_input(&input, width, marker_style)
+    };
+
+    if let Some(output) = output.filter(|output| !output.is_empty()) {
+        let output_style = if show_full {
+            Style::default()
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let mut output_lines = Vec::new();
+        for line in output.lines() {
+            output_lines.extend(wrap_with_indent(line, width, "  ", "  "));
+        }
+        if !show_full && output_lines.len() > 3 {
+            output_lines.truncate(3);
+            if let Some(last) = output_lines.last_mut() {
+                *last = ellipsis_line(last, width);
+            }
+        }
+        lines.extend(
+            output_lines
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line, output_style))),
+        );
+    }
+
+    lines
+}
+
+fn render_compact_input(input: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
+    let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let marker = "• ";
+    let available_width = width.saturating_sub(2);
+    let input = truncate_with_ellipsis(&input, available_width);
+    vec![Line::from(vec![
+        Span::styled(marker, marker_style),
+        Span::raw(input),
+    ])]
+}
+
+fn render_full_input(input: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut first_line = true;
+    for input_line in input.lines() {
+        let initial_indent = if first_line { "• " } else { "  " };
+        for (index, line) in wrap_with_indent(input_line, width, initial_indent, "  ")
+            .into_iter()
+            .enumerate()
+        {
+            let indent = if index == 0 { initial_indent } else { "  " };
+            let content = line.strip_prefix(indent).unwrap_or(&line).to_owned();
+            let mut spans = Vec::new();
+            if first_line && index == 0 {
+                spans.push(Span::styled("• ", marker_style));
+            } else {
+                spans.push(Span::raw(indent.to_owned()));
+            }
+            spans.push(Span::raw(content));
+            lines.push(Line::from(spans));
+            first_line = false;
+        }
+    }
+    lines
+}
+
+fn truncate_with_ellipsis(text: &str, width: u16) -> String {
+    if UnicodeWidthStr::width(text) <= usize::from(width) {
+        return text.to_owned();
+    }
+    ellipsis_line(text, width)
+}
+
+fn ellipsis_line(text: &str, width: u16) -> String {
+    let width = usize::from(width);
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let max_prefix_width = width - 3;
+    let mut prefix = String::new();
+    let mut prefix_width = 0;
+    for character in text.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if prefix_width + character_width > max_prefix_width {
+            break;
+        }
+        prefix.push(character);
+        prefix_width += character_width;
+    }
+    prefix.push_str("...");
+    prefix
 }
 
 #[cfg(test)]

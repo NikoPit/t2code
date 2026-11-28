@@ -44,21 +44,13 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
             aggregated_output,
             exit_code,
             ..
-        } => {
-            let mut description = command;
-            if let Some(output) = aggregated_output.filter(|output| !output.is_empty()) {
-                description.push('\n');
-                description.push_str(&output);
-            }
-            if let Some(code) = exit_code.filter(|code| *code != 0) {
-                description.push_str(&format!("\nExit code: {code}"));
-            }
-            Some(RunEvent::ToolActivity {
-                item_id: id,
-                description,
-                completed,
-            })
-        }
+        } => Some(RunEvent::ToolActivity {
+            item_id: id,
+            tool_name: "shell".to_owned(),
+            input: command,
+            output: format_tool_output(aggregated_output, exit_code),
+            completed,
+        }),
         ThreadItemPayload::FileChange { id, changes, .. } => {
             let paths = changes
                 .iter()
@@ -67,19 +59,58 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
                 .join(", ");
             Some(RunEvent::ToolActivity {
                 item_id: id,
-                description: format!("File changes: {paths}"),
+                tool_name: "File change".to_owned(),
+                input: paths,
+                output: None,
                 completed,
             })
         }
         ThreadItemPayload::McpToolCall {
-            id, server, tool, ..
+            id,
+            server,
+            tool,
+            arguments,
+            result,
+            error,
+            ..
         } => Some(RunEvent::ToolActivity {
             item_id: id,
-            description: format!("{server}.{tool}"),
+            tool_name: format!("{server}.{tool}"),
+            input: arguments.to_string(),
+            output: result
+                .map(|result| format_mcp_output(result.content))
+                .filter(|output| !output.is_empty())
+                .or_else(|| error.map(|error| error.message)),
             completed,
         }),
         _ => None,
     }
+}
+
+fn format_tool_output(output: Option<String>, exit_code: Option<i64>) -> Option<String> {
+    let mut output = output
+        .filter(|output| !output.is_empty())
+        .unwrap_or_default();
+    if let Some(code) = exit_code.filter(|code| *code != 0) {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&format!("Exit code: {code}"));
+    }
+    (!output.is_empty()).then_some(output)
+}
+
+fn format_mcp_output(content: Vec<serde_json::Value>) -> String {
+    content
+        .into_iter()
+        .map(|item| {
+            item.get("text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| item.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKind, String)> {
@@ -115,6 +146,7 @@ pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codex_codes::{CommandExecutionStatus, ThreadItemPayload};
     use serde_json::json;
 
     fn notification(method: &str, params: serde_json::Value) -> Notification {
@@ -155,5 +187,40 @@ mod tests {
         assert!(matches!(kind, ApprovalKind::Command));
         assert!(description.contains("cargo test"));
         assert!(description.contains("Needs network access"));
+    }
+
+    #[test]
+    fn keeps_command_input_separate_from_output() {
+        let event = normalize_item(
+            ThreadItem::from(ThreadItemPayload::CommandExecution {
+                aggregated_output: Some("first\nsecond".to_owned()),
+                command: "cargo test --all".to_owned(),
+                command_actions: Vec::new(),
+                cwd: serde_json::Value::Null,
+                duration_ms: None,
+                exit_code: Some(0),
+                id: "tool-1".to_owned(),
+                plugin_id: None,
+                process_id: None,
+                script_path: None,
+                source: None,
+                status: CommandExecutionStatus::Completed,
+            }),
+            true,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            event,
+            RunEvent::ToolActivity {
+                tool_name,
+                input,
+                output: Some(output),
+                completed: true,
+                ..
+            } if tool_name == "shell"
+                && input == "cargo test --all"
+                && output == "first\nsecond"
+        ));
     }
 }

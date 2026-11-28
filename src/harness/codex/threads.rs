@@ -12,7 +12,7 @@ use codex_codes::{
 };
 use tokio::time::timeout;
 
-use crate::harness::{HarnessThread, ThreadMessage, ThreadMessageRole};
+use crate::harness::{HarnessThread, ThreadMessage, ThreadMessageContent};
 
 use super::session::{STARTUP_TIMEOUT, connect, thread_params};
 
@@ -151,7 +151,7 @@ fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThr
 }
 
 fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
-    let (id, role, text) = match item.payload {
+    let (id, content) = match item.payload {
         ThreadItemPayload::UserMessage { id, content, .. } => {
             let text = content
                 .into_iter()
@@ -161,10 +161,10 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
                 })
                 .collect::<Vec<_>>()
                 .join("");
-            (id, ThreadMessageRole::User, text)
+            (id, ThreadMessageContent::User { text })
         }
         ThreadItemPayload::AgentMessage { id, text, .. } => {
-            (id, ThreadMessageRole::Assistant, text)
+            (id, ThreadMessageContent::Assistant { text })
         }
         ThreadItemPayload::CommandExecution {
             id,
@@ -173,15 +173,20 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
             exit_code,
             ..
         } => {
-            let mut text = command;
-            if let Some(output) = aggregated_output.filter(|output| !output.is_empty()) {
-                text.push('\n');
-                text.push_str(&output);
-            }
+            let mut output = aggregated_output.filter(|output| !output.is_empty());
             if let Some(code) = exit_code.filter(|code| *code != 0) {
-                text.push_str(&format!("\nExit code: {code}"));
+                let output = output.get_or_insert_with(String::new);
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&format!("Exit code: {code}"));
             }
-            (id, ThreadMessageRole::Tool, text)
+            let content = ThreadMessageContent::Tool {
+                tool_name: "shell".to_owned(),
+                input: command,
+                output,
+            };
+            (id, content)
         }
         ThreadItemPayload::FileChange { id, changes, .. } => {
             let paths = changes
@@ -191,26 +196,69 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
                 .join(", ");
             (
                 id,
-                ThreadMessageRole::Tool,
-                format!("File changes: {paths}"),
+                ThreadMessageContent::Tool {
+                    tool_name: "File change".to_owned(),
+                    input: paths,
+                    output: None,
+                },
             )
         }
         ThreadItemPayload::McpToolCall {
-            id, server, tool, ..
-        } => (id, ThreadMessageRole::Tool, format!("{server}.{tool}")),
+            id,
+            server,
+            tool,
+            arguments,
+            result,
+            error,
+            ..
+        } => {
+            let output = result
+                .map(|result| format_mcp_output(result.content))
+                .filter(|output| !output.is_empty())
+                .or_else(|| error.map(|error| error.message));
+            (
+                id,
+                ThreadMessageContent::Tool {
+                    tool_name: format!("{server}.{tool}"),
+                    input: arguments.to_string(),
+                    output,
+                },
+            )
+        }
         _ => return None,
     };
 
-    if text.is_empty() {
+    let is_empty = match &content {
+        ThreadMessageContent::User { text } | ThreadMessageContent::Assistant { text } => {
+            text.is_empty()
+        }
+        ThreadMessageContent::Tool { input, output, .. } => {
+            input.is_empty() && output.as_deref().unwrap_or_default().is_empty()
+        }
+    };
+    if is_empty {
         return None;
     }
-    Some(ThreadMessage { id, role, text })
+    Some(ThreadMessage { id, content })
+}
+
+fn format_mcp_output(content: Vec<serde_json::Value>) -> String {
+    content
+        .into_iter()
+        .map(|item| {
+            item.get("text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| item.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_codes::{Thread, ThreadItem, ThreadItemPayload, UserInput};
+    use codex_codes::{CommandExecutionStatus, Thread, ThreadItem, ThreadItemPayload, UserInput};
 
     #[test]
     fn thread_summary_keeps_its_working_directory() {
@@ -248,8 +296,12 @@ mod tests {
             id: "user-1".to_owned(),
         }))
         .unwrap();
-        assert_eq!(user.role, ThreadMessageRole::User);
-        assert_eq!(user.text, "first prompt");
+        assert_eq!(
+            user.content,
+            ThreadMessageContent::User {
+                text: "first prompt".to_owned()
+            }
+        );
 
         let assistant = normalize_history_item(ThreadItem::from(ThreadItemPayload::AgentMessage {
             delivery: None,
@@ -261,7 +313,40 @@ mod tests {
             text: "answer".to_owned(),
         }))
         .unwrap();
-        assert_eq!(assistant.role, ThreadMessageRole::Assistant);
-        assert_eq!(assistant.text, "answer");
+        assert_eq!(
+            assistant.content,
+            ThreadMessageContent::Assistant {
+                text: "answer".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn keeps_saved_tool_input_and_output_separate() {
+        let message =
+            normalize_history_item(ThreadItem::from(ThreadItemPayload::CommandExecution {
+                aggregated_output: Some("first\nsecond".to_owned()),
+                command: "cargo test --all".to_owned(),
+                command_actions: Vec::new(),
+                cwd: serde_json::Value::Null,
+                duration_ms: None,
+                exit_code: Some(0),
+                id: "tool-1".to_owned(),
+                plugin_id: None,
+                process_id: None,
+                script_path: None,
+                source: None,
+                status: CommandExecutionStatus::Completed,
+            }))
+            .unwrap();
+
+        assert_eq!(
+            message.content,
+            ThreadMessageContent::Tool {
+                tool_name: "shell".to_owned(),
+                input: "cargo test --all".to_owned(),
+                output: Some("first\nsecond".to_owned()),
+            }
+        );
     }
 }

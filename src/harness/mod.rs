@@ -22,18 +22,25 @@ pub struct HarnessThread {
     pub working_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadMessageRole {
-    User,
-    Assistant,
-    Tool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadMessage {
     pub id: String,
-    pub role: ThreadMessageRole,
-    pub text: String,
+    pub content: ThreadMessageContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadMessageContent {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        tool_name: String,
+        input: String,
+        output: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +76,9 @@ pub enum RunEvent {
     },
     ToolActivity {
         item_id: String,
-        description: String,
+        tool_name: String,
+        input: String,
+        output: Option<String>,
         completed: bool,
     },
     Diagnostic(String),

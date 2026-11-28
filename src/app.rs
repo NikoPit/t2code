@@ -125,11 +125,11 @@ async fn run_terminal(
 
 #[cfg(test)]
 mod tests {
-    use super::conversation::{EntryKind, TranscriptEntry};
+    use super::conversation::{TranscriptContent, TranscriptEntry};
     use super::*;
     use crate::harness::{
         ApprovalDecision, ApprovalRequest, HarnessThread, RunHandle, RunOutcome, RunRequest,
-        ThreadMessage, ThreadMessageRole,
+        ThreadMessage, ThreadMessageContent,
     };
     use async_trait::async_trait;
     use crossterm::event::KeyEvent;
@@ -202,8 +202,9 @@ mod tests {
                 .push((working_dir.to_owned(), thread_id.to_owned()));
             Ok(vec![ThreadMessage {
                 id: "saved-user-1".to_owned(),
-                role: ThreadMessageRole::User,
-                text: "Saved prompt".to_owned(),
+                content: ThreadMessageContent::User {
+                    text: "Saved prompt".to_owned(),
+                },
             }])
         }
 
@@ -237,10 +238,22 @@ mod tests {
             text: "second answer".to_owned(),
         });
         assert_eq!(app.conversation.transcript.len(), 4);
-        assert_eq!(app.conversation.transcript[0].text, "first prompt");
-        assert_eq!(app.conversation.transcript[1].text, "first answer");
-        assert_eq!(app.conversation.transcript[2].text, "second prompt");
-        assert_eq!(app.conversation.transcript[3].text, "second answer");
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "first prompt"
+        );
+        assert_eq!(
+            app.conversation.transcript[1].primary_text(),
+            "first answer"
+        );
+        assert_eq!(
+            app.conversation.transcript[2].primary_text(),
+            "second prompt"
+        );
+        assert_eq!(
+            app.conversation.transcript[3].primary_text(),
+            "second answer"
+        );
         assert_eq!(
             &*harness.started_threads.lock().unwrap(),
             &["thread-1", "thread-1"]
@@ -290,7 +303,10 @@ mod tests {
             "thread-2"
         );
         assert_eq!(app.conversation.transcript.len(), 1);
-        assert_eq!(app.conversation.transcript[0].text, "Saved prompt");
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "Saved prompt"
+        );
     }
 
     #[tokio::test]
@@ -312,6 +328,22 @@ mod tests {
         dispatch(&mut app, key(KeyCode::Left), &harness).await;
 
         assert_eq!(app.screen, Screen::Conversation);
+        assert_eq!(app.conversation.input.lines(), &["draft"]);
+    }
+
+    #[tokio::test]
+    async fn ctrl_t_toggles_full_tool_output_without_changing_the_prompt() {
+        let harness = TestHarness::default();
+        let mut app = conversation_app();
+        app.conversation.input.insert_str("draft");
+        let toggle = Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+
+        dispatch(&mut app, toggle.clone(), &harness).await;
+        assert!(app.conversation.full_tool_output);
+        assert_eq!(app.conversation.input.lines(), &["draft"]);
+
+        dispatch(&mut app, toggle, &harness).await;
+        assert!(!app.conversation.full_tool_output);
         assert_eq!(app.conversation.input.lines(), &["draft"]);
     }
 
@@ -502,7 +534,7 @@ mod tests {
             !app.conversation
                 .transcript
                 .iter()
-                .any(|entry| entry.text == "Codex is working")
+                .any(|entry| entry.primary_text() == "Codex is working")
         );
 
         app.apply_run_event(RunEvent::Diagnostic("Codex failed".to_owned()));
@@ -670,8 +702,9 @@ mod tests {
         let mut app = conversation_app();
         app.conversation.transcript.push(TranscriptEntry {
             id: "message-1".to_owned(),
-            kind: EntryKind::Assistant,
-            text: "I traced Ghostty. named".to_owned(),
+            content: TranscriptContent::Assistant {
+                text: "I traced Ghostty. named".to_owned(),
+            },
         });
         let mut terminal = Terminal::new(TestBackend::new(13, 12)).unwrap();
         terminal
@@ -688,6 +721,87 @@ mod tests {
         assert_eq!(row_text(0), "• I traced");
         assert_eq!(row_text(1), "  Ghostty.");
         assert_eq!(row_text(2), "  named");
+    }
+
+    #[test]
+    fn tool_input_and_output_are_compact_and_grey_by_default() {
+        use ratatui::style::Color;
+
+        let mut app = conversation_app();
+        app.conversation.transcript.push(TranscriptEntry {
+            id: "tool-1".to_owned(),
+            content: TranscriptContent::Tool {
+                tool_name: "shell".to_owned(),
+                input: "command --a-very-long-argument-that-does-not-wrap".to_owned(),
+                output: Some(
+                    "first output line\nsecond output line\nthird output line\nfourth output line"
+                        .to_owned(),
+                ),
+                status: None,
+            },
+        });
+        let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let row_text = |row| {
+            (0..30)
+                .map(|x| terminal.backend().buffer()[(x, row)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+
+        assert!(row_text(0).starts_with("• shell command"));
+        assert!(row_text(0).ends_with("..."));
+        assert!(row_text(1).contains("first output line"));
+        assert!(row_text(2).contains("second output line"));
+        assert!(row_text(3).ends_with("..."));
+        assert!(!row_text(4).contains("fourth output line"));
+        assert_eq!(terminal.backend().buffer()[(2, 1)].fg, Color::DarkGray);
+    }
+
+    #[test]
+    fn full_tool_output_shows_all_text_in_the_default_foreground() {
+        use ratatui::style::Color;
+
+        let mut app = conversation_app();
+        app.conversation.full_tool_output = true;
+        app.conversation.transcript.push(TranscriptEntry {
+            id: "tool-1".to_owned(),
+            content: TranscriptContent::Tool {
+                tool_name: "shell".to_owned(),
+                input: "command --a-very-long-argument-that-wraps-when-full".to_owned(),
+                output: Some(
+                    "first output line\nsecond output line\nthird output line\nfourth output line"
+                        .to_owned(),
+                ),
+                status: None,
+            },
+        });
+        let mut terminal = Terminal::new(TestBackend::new(30, 16)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let rows = (0..16)
+            .map(|y| {
+                (0..30)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+
+        assert!(rows.iter().any(|row| row.contains("fourth output line")));
+        let first_output_row = rows
+            .iter()
+            .position(|row| row.contains("first output line"))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer()[(2, first_output_row as u16)].fg,
+            Color::Reset
+        );
     }
 
     #[test]
@@ -765,14 +879,20 @@ mod tests {
             item_id: "item-1".to_owned(),
             delta: " response".to_owned(),
         });
-        assert_eq!(app.conversation.transcript[0].text, "partial response");
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "partial response"
+        );
 
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-1".to_owned(),
             text: "complete response".to_owned(),
         });
         assert_eq!(app.conversation.transcript.len(), 1);
-        assert_eq!(app.conversation.transcript[0].text, "complete response");
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "complete response"
+        );
     }
 
     #[test]
@@ -846,7 +966,10 @@ mod tests {
 
         dispatch(&mut app, key(KeyCode::Enter), &harness).await;
         assert_eq!(app.conversation.input.lines(), &[""]);
-        assert_eq!(app.conversation.transcript[0].text, "plain prompt");
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "plain prompt"
+        );
         assert_eq!(&*harness.started_threads.lock().unwrap(), &["thread-1"]);
     }
 
@@ -932,13 +1055,15 @@ mod tests {
         app.conversation.transcript = vec![
             TranscriptEntry {
                 id: "user".to_owned(),
-                kind: EntryKind::User,
-                text: "inspect the project".to_owned(),
+                content: TranscriptContent::User {
+                    text: "inspect the project".to_owned(),
+                },
             },
             TranscriptEntry {
                 id: "assistant".to_owned(),
-                kind: EntryKind::Assistant,
-                text: "I will inspect it.".to_owned(),
+                content: TranscriptContent::Assistant {
+                    text: "I will inspect it.".to_owned(),
+                },
             },
         ];
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
