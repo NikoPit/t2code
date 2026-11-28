@@ -128,8 +128,8 @@ mod tests {
     use super::conversation::{TranscriptContent, TranscriptEntry};
     use super::*;
     use crate::harness::{
-        ApprovalDecision, ApprovalRequest, HarnessThread, RunHandle, RunOutcome, RunRequest,
-        ThreadMessage, ThreadMessageContent,
+        ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, ApprovalRequest,
+        HarnessThread, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
     };
     use async_trait::async_trait;
     use crossterm::event::KeyEvent;
@@ -332,18 +332,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ctrl_t_toggles_full_tool_output_without_changing_the_prompt() {
+    async fn ctrl_t_toggles_full_activity_details_without_changing_the_prompt() {
         let harness = TestHarness::default();
         let mut app = conversation_app();
         app.conversation.input.insert_str("draft");
         let toggle = Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
 
         dispatch(&mut app, toggle.clone(), &harness).await;
-        assert!(app.conversation.full_tool_output);
+        assert!(app.conversation.full_activity_details);
         assert_eq!(app.conversation.input.lines(), &["draft"]);
 
         dispatch(&mut app, toggle, &harness).await;
-        assert!(!app.conversation.full_tool_output);
+        assert!(!app.conversation.full_activity_details);
         assert_eq!(app.conversation.input.lines(), &["draft"]);
     }
 
@@ -724,21 +724,23 @@ mod tests {
     }
 
     #[test]
-    fn tool_input_and_output_are_compact_and_grey_by_default() {
+    fn command_output_is_compact_and_grey_by_default() {
         use ratatui::style::Color;
 
         let mut app = conversation_app();
         app.conversation.transcript.push(TranscriptEntry {
             id: "tool-1".to_owned(),
-            content: TranscriptContent::Tool {
-                tool_name: "shell".to_owned(),
-                input: "command --a-very-long-argument-that-does-not-wrap".to_owned(),
-                output: Some(
-                    "first output line\nsecond output line\nthird output line\nfourth output line"
-                        .to_owned(),
-                ),
-                status: None,
-            },
+            content: TranscriptContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "command --a-very-long-argument-that-does-not-wrap".to_owned(),
+                    output: Some(
+                        "first output line\nsecond output line\nthird output line\nfourth output line"
+                            .to_owned(),
+                    ),
+                    exit_code: Some(0),
+                },
+            }),
         });
         let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
         terminal
@@ -752,7 +754,7 @@ mod tests {
                 .to_owned()
         };
 
-        assert!(row_text(0).starts_with("• shell command"));
+        assert!(row_text(0).starts_with("• Finished: shell command"));
         assert!(row_text(0).ends_with("..."));
         assert!(row_text(1).contains("first output line"));
         assert!(row_text(2).contains("second output line"));
@@ -762,22 +764,24 @@ mod tests {
     }
 
     #[test]
-    fn full_tool_output_shows_all_text_in_the_default_foreground() {
+    fn full_command_activity_shows_all_text_in_the_default_foreground() {
         use ratatui::style::Color;
 
         let mut app = conversation_app();
-        app.conversation.full_tool_output = true;
+        app.conversation.full_activity_details = true;
         app.conversation.transcript.push(TranscriptEntry {
             id: "tool-1".to_owned(),
-            content: TranscriptContent::Tool {
-                tool_name: "shell".to_owned(),
-                input: "command --a-very-long-argument-that-wraps-when-full".to_owned(),
-                output: Some(
-                    "first output line\nsecond output line\nthird output line\nfourth output line"
-                        .to_owned(),
-                ),
-                status: None,
-            },
+            content: TranscriptContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "command --a-very-long-argument-that-wraps-when-full".to_owned(),
+                    output: Some(
+                        "first output line\nsecond output line\nthird output line\nfourth output line"
+                            .to_owned(),
+                    ),
+                    exit_code: Some(0),
+                },
+            }),
         });
         let mut terminal = Terminal::new(TestBackend::new(30, 16)).unwrap();
         terminal
@@ -802,6 +806,79 @@ mod tests {
             terminal.backend().buffer()[(2, first_output_row as u16)].fg,
             Color::Reset
         );
+    }
+
+    #[test]
+    fn file_changes_show_paths_by_default_and_diffs_in_full_mode() {
+        let activity = || AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::FileChange {
+                changes: vec![crate::harness::FileChange {
+                    path: "src/main.rs".to_owned(),
+                    kind: crate::harness::FileChangeKind::Modified,
+                    diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
+                }],
+            },
+        };
+        let mut app = conversation_app();
+        app.conversation.transcript.push(TranscriptEntry {
+            id: "file-change-1".to_owned(),
+            content: TranscriptContent::Activity(activity()),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let text = |terminal: &Terminal<TestBackend>| {
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+
+        assert!(text(&terminal).contains("Edited src/main.rs"));
+        assert!(!text(&terminal).contains("@@ -1 +1 @@"));
+
+        app.conversation.full_activity_details = true;
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        assert!(text(&terminal).contains("@@ -1 +1 @@"));
+        assert!(text(&terminal).contains("+new"));
+    }
+
+    #[test]
+    fn mcp_calls_are_rendered_as_mcp_activities() {
+        let mut app = conversation_app();
+        app.conversation.transcript.push(TranscriptEntry {
+            id: "mcp-call-1".to_owned(),
+            content: TranscriptContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::McpCall {
+                    server: "docs".to_owned(),
+                    tool: "search".to_owned(),
+                    input: serde_json::json!({"query": "rust enum"}),
+                    output: Some("Found two useful pages".to_owned()),
+                },
+            }),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::draw(frame, &app))
+            .unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(text.contains("MCP docs.search"));
+        assert!(text.contains("Found two useful pages"));
     }
 
     #[test]

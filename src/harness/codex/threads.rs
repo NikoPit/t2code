@@ -12,8 +12,11 @@ use codex_codes::{
 };
 use tokio::time::timeout;
 
-use crate::harness::{HarnessThread, ThreadMessage, ThreadMessageContent};
+use crate::harness::{
+    AgentActivity, AgentActivityKind, HarnessThread, ThreadMessage, ThreadMessageContent,
+};
 
+use super::activity::{command_status, file_change_status, file_changes, mcp_output, mcp_status};
 use super::session::{STARTUP_TIMEOUT, connect, thread_params};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -171,37 +174,30 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
             command,
             aggregated_output,
             exit_code,
+            status,
             ..
         } => {
-            let mut output = aggregated_output.filter(|output| !output.is_empty());
-            if let Some(code) = exit_code.filter(|code| *code != 0) {
-                let output = output.get_or_insert_with(String::new);
-                if !output.is_empty() {
-                    output.push('\n');
-                }
-                output.push_str(&format!("Exit code: {code}"));
-            }
-            let content = ThreadMessageContent::Tool {
-                tool_name: "shell".to_owned(),
-                input: command,
-                output,
-            };
+            let content = ThreadMessageContent::Activity(AgentActivity {
+                status: Some(command_status(status)),
+                kind: AgentActivityKind::CommandExecution {
+                    command,
+                    output: aggregated_output.filter(|output| !output.is_empty()),
+                    exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
+                },
+            });
             (id, content)
         }
-        ThreadItemPayload::FileChange { id, changes, .. } => {
-            let paths = changes
-                .iter()
-                .map(|change| change.path.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            (
-                id,
-                ThreadMessageContent::Tool {
-                    tool_name: "File change".to_owned(),
-                    input: paths,
-                    output: None,
-                },
-            )
+        ThreadItemPayload::FileChange {
+            id,
+            changes,
+            status,
+        } => {
+            let changes = file_changes(changes);
+            let content = ThreadMessageContent::Activity(AgentActivity {
+                status: Some(file_change_status(status)),
+                kind: AgentActivityKind::FileChange { changes },
+            });
+            (id, content)
         }
         ThreadItemPayload::McpToolCall {
             id,
@@ -210,19 +206,24 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
             arguments,
             result,
             error,
+            status,
             ..
         } => {
             let output = result
-                .map(|result| format_mcp_output(result.content))
+                .map(|result| mcp_output(result.content))
                 .filter(|output| !output.is_empty())
                 .or_else(|| error.map(|error| error.message));
             (
                 id,
-                ThreadMessageContent::Tool {
-                    tool_name: format!("{server}.{tool}"),
-                    input: arguments.to_string(),
-                    output,
-                },
+                ThreadMessageContent::Activity(AgentActivity {
+                    status: Some(mcp_status(status)),
+                    kind: AgentActivityKind::McpCall {
+                        server,
+                        tool,
+                        input: arguments,
+                        output,
+                    },
+                }),
             )
         }
         _ => return None,
@@ -232,9 +233,16 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
         ThreadMessageContent::User { text } | ThreadMessageContent::Assistant { text } => {
             text.is_empty()
         }
-        ThreadMessageContent::Tool { input, output, .. } => {
-            input.is_empty() && output.as_deref().unwrap_or_default().is_empty()
-        }
+        ThreadMessageContent::Activity(activity) => match &activity.kind {
+            AgentActivityKind::CommandExecution {
+                command, output, ..
+            } => command.is_empty() && output.as_deref().unwrap_or_default().is_empty(),
+            AgentActivityKind::FileChange { changes } => changes.is_empty(),
+            AgentActivityKind::ToolCall { input, output, .. }
+            | AgentActivityKind::McpCall { input, output, .. } => {
+                input.is_null() && output.as_deref().unwrap_or_default().is_empty()
+            }
+        },
     };
     if is_empty {
         return None;
@@ -242,22 +250,10 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
     Some(ThreadMessage { id, content })
 }
 
-fn format_mcp_output(content: Vec<serde_json::Value>) -> String {
-    content
-        .into_iter()
-        .map(|item| {
-            item.get("text")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| item.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::ActivityStatus;
     use codex_codes::{CommandExecutionStatus, Thread, ThreadItem, ThreadItemPayload, UserInput};
 
     #[test]
@@ -322,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_saved_tool_input_and_output_separate() {
+    fn keeps_saved_command_input_and_output_separate() {
         let message =
             normalize_history_item(ThreadItem::from(ThreadItemPayload::CommandExecution {
                 aggregated_output: Some("first\nsecond".to_owned()),
@@ -342,11 +338,14 @@ mod tests {
 
         assert_eq!(
             message.content,
-            ThreadMessageContent::Tool {
-                tool_name: "shell".to_owned(),
-                input: "cargo test --all".to_owned(),
-                output: Some("first\nsecond".to_owned()),
-            }
+            ThreadMessageContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "cargo test --all".to_owned(),
+                    output: Some("first\nsecond".to_owned()),
+                    exit_code: Some(0),
+                },
+            })
         );
     }
 }

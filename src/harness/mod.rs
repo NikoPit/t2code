@@ -30,17 +30,63 @@ pub struct ThreadMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadMessageContent {
-    User {
-        text: String,
+    User { text: String },
+    Assistant { text: String },
+    Activity(AgentActivity),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentActivity {
+    pub status: Option<ActivityStatus>,
+    pub kind: AgentActivityKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityStatus {
+    Running,
+    Completed,
+    Failed,
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentActivityKind {
+    CommandExecution {
+        command: String,
+        output: Option<String>,
+        exit_code: Option<i32>,
     },
-    Assistant {
-        text: String,
+    FileChange {
+        changes: Vec<FileChange>,
     },
-    Tool {
-        tool_name: String,
-        input: String,
+    // Named calls represent built-in tools such as Claude Code's Edit or Pi's read.
+    #[allow(dead_code)]
+    ToolCall {
+        name: String,
+        input: serde_json::Value,
         output: Option<String>,
     },
+    McpCall {
+        server: String,
+        tool: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub kind: FileChangeKind,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed { to: String },
 }
 
 #[derive(Debug, Clone)]
@@ -74,12 +120,9 @@ pub enum RunEvent {
         item_id: String,
         text: String,
     },
-    ToolActivity {
+    Activity {
         item_id: String,
-        tool_name: String,
-        input: String,
-        output: Option<String>,
-        completed: bool,
+        activity: AgentActivity,
     },
     Diagnostic(String),
     ApprovalRequired(ApprovalRequest),

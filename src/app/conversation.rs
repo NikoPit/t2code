@@ -5,16 +5,12 @@ use ratatui::style::Style;
 use tui_textarea::TextArea;
 
 use super::{App, status::StatusMessage};
+#[cfg(test)]
+use crate::harness::AgentActivityKind;
 use crate::harness::{
-    ApprovalDecision, ApprovalRequest, Harness, HarnessThread, RunEvent, RunHandle, RunOutcome,
-    RunRequest, ThreadMessage, ThreadMessageContent,
+    AgentActivity, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, RunEvent, RunHandle,
+    RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToolStatus {
-    Running,
-    Finished,
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct TranscriptEntry {
@@ -24,21 +20,10 @@ pub(crate) struct TranscriptEntry {
 
 #[derive(Debug, Clone)]
 pub(crate) enum TranscriptContent {
-    User {
-        text: String,
-    },
-    Assistant {
-        text: String,
-    },
-    Tool {
-        tool_name: String,
-        input: String,
-        output: Option<String>,
-        status: Option<ToolStatus>,
-    },
-    System {
-        text: String,
-    },
+    User { text: String },
+    Assistant { text: String },
+    Activity(AgentActivity),
+    System { text: String },
 }
 
 impl TranscriptEntry {
@@ -48,7 +33,15 @@ impl TranscriptEntry {
             TranscriptContent::User { text }
             | TranscriptContent::Assistant { text }
             | TranscriptContent::System { text } => text,
-            TranscriptContent::Tool { input, .. } => input,
+            TranscriptContent::Activity(activity) => match &activity.kind {
+                AgentActivityKind::CommandExecution { command, .. } => command,
+                AgentActivityKind::FileChange { changes } => changes
+                    .first()
+                    .map(|change| change.path.as_str())
+                    .unwrap_or_default(),
+                AgentActivityKind::ToolCall { name, .. } => name,
+                AgentActivityKind::McpCall { tool, .. } => tool,
+            },
         }
     }
 }
@@ -60,7 +53,7 @@ pub(crate) struct ConversationScreen {
     pub(crate) active_run: Option<RunHandle>,
     pub(crate) status: Option<StatusMessage>,
     pub(crate) history_scroll: u16,
-    pub(crate) full_tool_output: bool,
+    pub(crate) full_activity_details: bool,
     pub(crate) approvals: VecDeque<ApprovalRequest>,
 }
 
@@ -73,7 +66,7 @@ impl ConversationScreen {
             active_run: None,
             status: None,
             history_scroll: 0,
-            full_tool_output: false,
+            full_activity_details: false,
             approvals: VecDeque::new(),
         }
     }
@@ -88,16 +81,9 @@ impl ConversationScreen {
                     ThreadMessageContent::Assistant { text } => {
                         TranscriptContent::Assistant { text }
                     }
-                    ThreadMessageContent::Tool {
-                        tool_name,
-                        input,
-                        output,
-                    } => TranscriptContent::Tool {
-                        tool_name,
-                        input,
-                        output,
-                        status: None,
-                    },
+                    ThreadMessageContent::Activity(activity) => {
+                        TranscriptContent::Activity(activity)
+                    }
                 };
                 TranscriptEntry {
                     id: message.id,
@@ -107,7 +93,7 @@ impl ConversationScreen {
             .collect();
         self.input = prompt_editor();
         self.history_scroll = 0;
-        self.full_tool_output = false;
+        self.full_activity_details = false;
         self.approvals.clear();
         self.status = None;
     }
@@ -159,25 +145,10 @@ impl ConversationScreen {
                     content: TranscriptContent::Assistant { text },
                 });
             }
-            RunEvent::ToolActivity {
-                item_id,
-                tool_name,
-                input,
-                output,
-                completed,
-            } => {
+            RunEvent::Activity { item_id, activity } => {
                 self.push_entry(TranscriptEntry {
                     id: item_id,
-                    content: TranscriptContent::Tool {
-                        tool_name,
-                        input,
-                        output,
-                        status: Some(if completed {
-                            ToolStatus::Finished
-                        } else {
-                            ToolStatus::Running
-                        }),
-                    },
+                    content: TranscriptContent::Activity(activity),
                 });
             }
             RunEvent::Diagnostic(message) => {
@@ -325,7 +296,7 @@ impl App {
         }
 
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.conversation.full_tool_output = !self.conversation.full_tool_output;
+            self.conversation.full_activity_details = !self.conversation.full_activity_details;
             return;
         }
 

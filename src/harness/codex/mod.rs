@@ -1,3 +1,4 @@
+mod activity;
 mod events;
 mod run;
 mod session;

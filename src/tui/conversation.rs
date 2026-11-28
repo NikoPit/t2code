@@ -8,11 +8,10 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{
-    App,
-    conversation::{ToolStatus, TranscriptContent},
+use crate::app::{App, conversation::TranscriptContent};
+use crate::harness::{
+    ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind, HarnessThread,
 };
-use crate::harness::HarnessThread;
 
 use super::wrapping::wrap_with_indent;
 
@@ -154,19 +153,11 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
                 )),
             ),
             TranscriptContent::System { text } => (text.as_str(), None),
-            TranscriptContent::Tool {
-                tool_name,
-                input,
-                output,
-                status,
-            } => {
-                lines.extend(render_tool_entry(
-                    tool_name,
-                    input,
-                    output.as_deref(),
-                    *status,
+            TranscriptContent::Activity(activity) => {
+                lines.extend(render_activity(
+                    activity,
                     area.width,
-                    app.conversation.full_tool_output,
+                    app.conversation.full_activity_details,
                 ));
                 lines.push(Line::default());
                 continue;
@@ -217,32 +208,89 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(paragraph.scroll((scroll, 0)), area);
 }
 
-fn render_tool_entry(
-    tool_name: &str,
-    input: &str,
-    output: Option<&str>,
-    status: Option<ToolStatus>,
-    width: u16,
-    show_full: bool,
-) -> Vec<Line<'static>> {
+fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec<Line<'static>> {
     let marker_style = Style::default().fg(Color::Yellow);
-    let status = match status {
-        Some(ToolStatus::Running) => "Running: ",
-        Some(ToolStatus::Finished) => "Finished: ",
-        None => "",
+    let status = activity
+        .status
+        .map(activity_status_label)
+        .unwrap_or_default();
+    let (label, input, output) = match &activity.kind {
+        AgentActivityKind::CommandExecution {
+            command,
+            output,
+            exit_code,
+        } => {
+            let mut output = output.clone().unwrap_or_default();
+            if let Some(exit_code) = exit_code.filter(|code| *code != 0) {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(&format!("Exit code: {exit_code}"));
+            }
+            ("shell".to_owned(), command.clone(), output)
+        }
+        AgentActivityKind::FileChange { changes } => {
+            let mut lines = vec![Line::from(vec![
+                Span::styled("• ", marker_style),
+                Span::raw(format!("{status}File changes")),
+            ])];
+            for change in changes {
+                let description = match &change.kind {
+                    FileChangeKind::Added => format!("Added {}", change.path),
+                    FileChangeKind::Modified => format!("Edited {}", change.path),
+                    FileChangeKind::Deleted => format!("Deleted {}", change.path),
+                    FileChangeKind::Renamed { to } => {
+                        format!("Renamed {} to {to}", change.path)
+                    }
+                };
+                lines.push(Line::from(Span::raw(truncate_with_ellipsis(
+                    &format!("  {description}"),
+                    width,
+                ))));
+                if show_full && !change.diff.is_empty() {
+                    lines.extend(
+                        change
+                            .diff
+                            .lines()
+                            .flat_map(|line| wrap_with_indent(line, width, "  ", "  "))
+                            .map(|line| Line::from(Span::raw(line))),
+                    );
+                }
+            }
+            return lines;
+        }
+        AgentActivityKind::ToolCall {
+            name,
+            input,
+            output,
+        } => (
+            name.clone(),
+            format_activity_input(input, show_full),
+            output.clone().unwrap_or_default(),
+        ),
+        AgentActivityKind::McpCall {
+            server,
+            tool,
+            input,
+            output,
+        } => (
+            format!("MCP {server}.{tool}"),
+            format_activity_input(input, show_full),
+            output.clone().unwrap_or_default(),
+        ),
     };
-    let input = if input.is_empty() {
-        format!("{status}{tool_name}")
+    let heading = if input.is_empty() {
+        format!("{status}{label}")
     } else {
-        format!("{status}{tool_name} {input}")
+        format!("{status}{label} {input}")
     };
     let mut lines = if show_full {
-        render_full_input(&input, width, marker_style)
+        render_full_input(&heading, width, marker_style)
     } else {
-        render_compact_input(&input, width, marker_style)
+        render_compact_input(&heading, width, marker_style)
     };
 
-    if let Some(output) = output.filter(|output| !output.is_empty()) {
+    if !output.is_empty() {
         let output_style = if show_full {
             Style::default()
         } else {
@@ -250,7 +298,11 @@ fn render_tool_entry(
         };
         let mut output_lines = Vec::new();
         for line in output.lines() {
-            output_lines.extend(wrap_with_indent(line, width, "  ", "  "));
+            if show_full {
+                output_lines.extend(wrap_with_indent(line, width, "  ", "  "));
+            } else {
+                output_lines.push(truncate_with_ellipsis(line, width.saturating_sub(2)));
+            }
         }
         if !show_full && output_lines.len() > 3 {
             output_lines.truncate(3);
@@ -258,21 +310,39 @@ fn render_tool_entry(
                 *last = ellipsis_line(last, width);
             }
         }
-        lines.extend(
-            output_lines
-                .into_iter()
-                .map(|line| Line::from(Span::styled(line, output_style))),
-        );
+        lines.extend(output_lines.into_iter().map(|line| {
+            Line::from(vec![
+                Span::styled("  ", output_style),
+                Span::styled(line, output_style),
+            ])
+        }));
     }
 
     lines
 }
 
+fn activity_status_label(status: ActivityStatus) -> String {
+    match status {
+        ActivityStatus::Running => "Running: ",
+        ActivityStatus::Completed => "Finished: ",
+        ActivityStatus::Failed => "Failed: ",
+        ActivityStatus::Denied => "Denied: ",
+    }
+    .to_owned()
+}
+
+fn format_activity_input(input: &serde_json::Value, show_full: bool) -> String {
+    if show_full {
+        serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
+    } else {
+        input.to_string()
+    }
+}
+
 fn render_compact_input(input: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
-    let input = input.split_whitespace().collect::<Vec<_>>().join(" ");
     let marker = "• ";
     let available_width = width.saturating_sub(2);
-    let input = truncate_with_ellipsis(&input, available_width);
+    let input = truncate_with_ellipsis(input, available_width);
     vec![Line::from(vec![
         Span::styled(marker, marker_style),
         Span::raw(input),

@@ -1,6 +1,8 @@
 use codex_codes::{Notification, ServerRequest, ThreadItem, ThreadItemPayload};
 
-use crate::harness::RunEvent;
+use crate::harness::{AgentActivity, AgentActivityKind, RunEvent};
+
+use super::activity::{command_status, file_change_status, file_changes, mcp_output, mcp_status};
 
 #[derive(Clone, Copy)]
 pub(super) enum ApprovalKind {
@@ -43,26 +45,31 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
             command,
             aggregated_output,
             exit_code,
+            status,
             ..
-        } => Some(RunEvent::ToolActivity {
+        } => Some(RunEvent::Activity {
             item_id: id,
-            tool_name: "shell".to_owned(),
-            input: command,
-            output: format_tool_output(aggregated_output, exit_code),
-            completed,
+            activity: AgentActivity {
+                status: Some(command_status(status)),
+                kind: AgentActivityKind::CommandExecution {
+                    command,
+                    output: aggregated_output.filter(|output| !output.is_empty()),
+                    exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
+                },
+            },
         }),
-        ThreadItemPayload::FileChange { id, changes, .. } => {
-            let paths = changes
-                .iter()
-                .map(|change| change.path.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            Some(RunEvent::ToolActivity {
+        ThreadItemPayload::FileChange {
+            id,
+            changes,
+            status,
+        } => {
+            let changes = file_changes(changes);
+            Some(RunEvent::Activity {
                 item_id: id,
-                tool_name: "File change".to_owned(),
-                input: paths,
-                output: None,
-                completed,
+                activity: AgentActivity {
+                    status: Some(file_change_status(status)),
+                    kind: AgentActivityKind::FileChange { changes },
+                },
             })
         }
         ThreadItemPayload::McpToolCall {
@@ -72,45 +79,25 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
             arguments,
             result,
             error,
+            status,
             ..
-        } => Some(RunEvent::ToolActivity {
+        } => Some(RunEvent::Activity {
             item_id: id,
-            tool_name: format!("{server}.{tool}"),
-            input: arguments.to_string(),
-            output: result
-                .map(|result| format_mcp_output(result.content))
-                .filter(|output| !output.is_empty())
-                .or_else(|| error.map(|error| error.message)),
-            completed,
+            activity: AgentActivity {
+                status: Some(mcp_status(status)),
+                kind: AgentActivityKind::McpCall {
+                    server,
+                    tool,
+                    input: arguments,
+                    output: result
+                        .map(|result| mcp_output(result.content))
+                        .filter(|output| !output.is_empty())
+                        .or_else(|| error.map(|error| error.message)),
+                },
+            },
         }),
         _ => None,
     }
-}
-
-fn format_tool_output(output: Option<String>, exit_code: Option<i64>) -> Option<String> {
-    let mut output = output
-        .filter(|output| !output.is_empty())
-        .unwrap_or_default();
-    if let Some(code) = exit_code.filter(|code| *code != 0) {
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(&format!("Exit code: {code}"));
-    }
-    (!output.is_empty()).then_some(output)
-}
-
-fn format_mcp_output(content: Vec<serde_json::Value>) -> String {
-    content
-        .into_iter()
-        .map(|item| {
-            item.get("text")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| item.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKind, String)> {
@@ -146,7 +133,10 @@ pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_codes::{CommandExecutionStatus, ThreadItemPayload};
+    use crate::harness::{ActivityStatus, FileChange, FileChangeKind};
+    use codex_codes::{
+        CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, ThreadItemPayload,
+    };
     use serde_json::json;
 
     fn notification(method: &str, params: serde_json::Value) -> Notification {
@@ -190,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_command_input_separate_from_output() {
+    fn normalizes_command_execution_as_its_own_activity() {
         let event = normalize_item(
             ThreadItem::from(ThreadItemPayload::CommandExecution {
                 aggregated_output: Some("first\nsecond".to_owned()),
@@ -212,15 +202,81 @@ mod tests {
 
         assert!(matches!(
             event,
-            RunEvent::ToolActivity {
-                tool_name,
-                input,
-                output: Some(output),
-                completed: true,
+            RunEvent::Activity {
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Completed),
+                    kind: AgentActivityKind::CommandExecution {
+                        command,
+                        output: Some(output),
+                        exit_code: Some(0),
+                    },
+                },
                 ..
-            } if tool_name == "shell"
-                && input == "cargo test --all"
-                && output == "first\nsecond"
+            } if command == "cargo test --all" && output == "first\nsecond"
+        ));
+    }
+
+    #[test]
+    fn preserves_file_changes_as_structured_edits() {
+        let event = normalize_item(
+            ThreadItem::from(ThreadItemPayload::FileChange {
+                changes: vec![codex_codes::FileUpdateChange {
+                    path: "src/main.rs".to_owned(),
+                    kind: PatchChangeKind::Update { move_path: None },
+                    diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
+                }],
+                id: "file-change-1".to_owned(),
+                status: PatchApplyStatus::Completed,
+            }),
+            true,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            event,
+            RunEvent::Activity {
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Completed),
+                    kind: AgentActivityKind::FileChange { changes },
+                },
+                ..
+            } if changes == vec![FileChange {
+                path: "src/main.rs".to_owned(),
+                kind: FileChangeKind::Modified,
+                diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
+            }]
+        ));
+    }
+
+    #[test]
+    fn normalizes_mcp_as_a_separate_activity_kind() {
+        let item = serde_json::from_value::<ThreadItem>(json!({
+            "id": "mcp-1",
+            "type": "mcpToolCall",
+            "server": "docs",
+            "tool": "search",
+            "arguments": {"query": "rust enum"},
+            "status": "completed",
+            "result": {"content": [], "structuredContent": {}}
+        }))
+        .unwrap();
+
+        assert!(matches!(
+            normalize_item(item, true),
+            Some(RunEvent::Activity {
+                activity: AgentActivity {
+                    kind: AgentActivityKind::McpCall {
+                        server,
+                        tool,
+                        input,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }) if server == "docs"
+                && tool == "search"
+                && input == json!({"query": "rust enum"})
         ));
     }
 }
