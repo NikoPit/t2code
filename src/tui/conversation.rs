@@ -196,10 +196,7 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
 
 fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec<Line<'static>> {
     let marker_style = Style::default().fg(Color::DarkGray);
-    let status = activity
-        .status
-        .map(activity_status_label)
-        .unwrap_or_default();
+    let action = activity_action(activity);
     let (label, input, output) = match &activity.kind {
         AgentActivityKind::CommandExecution {
             command,
@@ -213,12 +210,12 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
                 }
                 output.push_str(&format!("Exit code: {exit_code}"));
             }
-            ("shell".to_owned(), command.clone(), output)
+            (action.to_owned(), command.clone(), output)
         }
         AgentActivityKind::FileChange { changes } => {
             let mut lines = vec![Line::from(vec![
                 Span::styled("• ", marker_style),
-                Span::raw(format!("{status}File changes")),
+                Span::raw(format!("{action} files")),
             ])];
             for change in changes {
                 let description = match &change.kind {
@@ -250,7 +247,7 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
             input,
             output,
         } => (
-            name.clone(),
+            format!("{action} {name}"),
             format_activity_input(input, show_full),
             output.clone().unwrap_or_default(),
         ),
@@ -260,24 +257,18 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
             input,
             output,
         } => (
-            format!("MCP {server}.{tool}"),
+            format!("{action} MCP {server}.{tool}"),
             format_activity_input(input, show_full),
             output.clone().unwrap_or_default(),
         ),
     };
     let heading = if input.is_empty() {
-        format!("{status}{label}")
+        label.clone()
     } else {
-        format!("{status}{label} {input}")
+        format!("{label} {input}")
     };
     let mut lines = if matches!(activity.kind, AgentActivityKind::CommandExecution { .. }) {
-        render_command_input(
-            &input,
-            &format!("{status}{label}"),
-            width,
-            show_full,
-            marker_style,
-        )
+        render_command_input(&input, &label, width, show_full, marker_style)
     } else if show_full {
         render_full_input(&heading, width, marker_style)
     } else {
@@ -331,14 +322,32 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
     lines
 }
 
-fn activity_status_label(status: ActivityStatus) -> String {
-    match status {
-        ActivityStatus::Running => "Running: ",
-        ActivityStatus::Completed => "Finished: ",
-        ActivityStatus::Failed => "Failed: ",
-        ActivityStatus::Denied => "Denied: ",
+fn activity_action(activity: &AgentActivity) -> &'static str {
+    match &activity.kind {
+        AgentActivityKind::CommandExecution { .. } => match activity.status {
+            None => "Run",
+            Some(ActivityStatus::Running) => "Running",
+            Some(ActivityStatus::Completed) => "Ran",
+            Some(ActivityStatus::Failed) => "Failed to run",
+            Some(ActivityStatus::Denied) => "Denied request to run",
+        },
+        AgentActivityKind::FileChange { .. } => match activity.status {
+            None => "Edit",
+            Some(ActivityStatus::Running) => "Editing",
+            Some(ActivityStatus::Completed) => "Edited",
+            Some(ActivityStatus::Failed) => "Failed to edit",
+            Some(ActivityStatus::Denied) => "Denied request to edit",
+        },
+        AgentActivityKind::ToolCall { .. } | AgentActivityKind::McpCall { .. } => {
+            match activity.status {
+                None => "Call",
+                Some(ActivityStatus::Running) => "Calling",
+                Some(ActivityStatus::Completed) => "Called",
+                Some(ActivityStatus::Failed) => "Failed to call",
+                Some(ActivityStatus::Denied) => "Denied request to call",
+            }
+        }
     }
-    .to_owned()
 }
 
 fn format_activity_input(input: &serde_json::Value, show_full: bool) -> String {
@@ -532,9 +541,9 @@ mod tests {
         let command = "printf '%s' \"$HOME\" | cat";
         let lines = render_activity(&command_activity(command), 80, false);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].to_string(), format!("• Finished: shell {command}"));
+        assert_eq!(lines[0].to_string(), format!("• Ran {command}"));
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::DarkGray));
-        assert_eq!(lines[0].spans[1].content, "Finished: shell ");
+        assert_eq!(lines[0].spans[1].content, "Ran ");
         assert_eq!(lines[0].spans[1].style, Style::default());
 
         let colors = lines[0].spans[2..]
@@ -600,7 +609,7 @@ mod tests {
             .join(" ");
         assert_eq!(
             text.split_whitespace().collect::<Vec<_>>().join(" "),
-            format!("• Finished: shell {command}")
+            format!("• Ran {command}")
         );
     }
 
@@ -610,19 +619,12 @@ mod tests {
         let activity = command_activity(command);
         let compact = render_activity(&activity, 80, false);
         assert_eq!(compact.len(), 1);
-        assert_eq!(
-            compact[0].to_string(),
-            "• Finished: shell printf '%s' \"first..."
-        );
+        assert_eq!(compact[0].to_string(), "• Ran printf '%s' \"first...");
 
         let full = render_activity(&activity, 80, true);
         assert_eq!(
             full.iter().map(Line::to_string).collect::<Vec<_>>(),
-            [
-                "• Finished: shell printf '%s' \"first",
-                "  second\"",
-                "  echo done"
-            ]
+            ["• Ran printf '%s' \"first", "  second\"", "  echo done"]
         );
         let quoted = full[0]
             .spans

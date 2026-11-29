@@ -799,7 +799,7 @@ mod tests {
                 .to_owned()
         };
 
-        assert!(row_text(0).starts_with("• Finished: shell command"));
+        assert!(row_text(0).starts_with("• Ran command"));
         assert!(row_text(0).ends_with("..."));
         assert!(row_text(1).contains("first output line"));
         assert!(row_text(2).contains("second output line"));
@@ -884,6 +884,7 @@ mod tests {
                 .collect::<String>()
         };
 
+        assert!(text(&terminal).contains("Edited files"));
         assert!(text(&terminal).contains("Edited src/main.rs"));
         assert!(!text(&terminal).contains("@@ -1 +1 @@"));
 
@@ -922,7 +923,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
 
-        assert!(text.contains("MCP docs.search"));
+        assert!(text.contains("Called MCP docs.search"));
         assert!(text.contains("Found two useful pages"));
     }
 
