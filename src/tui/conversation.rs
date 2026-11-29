@@ -11,14 +11,13 @@ use syntect::{
     highlighting::{FontStyle, ThemeSet},
     parsing::SyntaxSet,
 };
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, conversation::TranscriptContent};
 use crate::harness::{
     ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind, HarnessThread,
 };
 
-use super::wrapping::{wrap_styled_line, wrap_with_indent};
+use super::wrapping::{ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent};
 
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let conversation = &app.conversation;
@@ -511,33 +510,6 @@ fn render_full_input(
         lines.extend(wrap_styled_line(&source, width, index == 0, marker_style));
     }
     lines
-}
-
-fn truncate_with_ellipsis(text: &str, width: u16) -> String {
-    if UnicodeWidthStr::width(text) <= usize::from(width) {
-        return text.to_owned();
-    }
-    ellipsis_line(text, width)
-}
-
-fn ellipsis_line(text: &str, width: u16) -> String {
-    let width = usize::from(width);
-    if width <= 3 {
-        return ".".repeat(width);
-    }
-    let max_prefix_width = width - 3;
-    let mut prefix = String::new();
-    let mut prefix_width = 0;
-    for character in text.chars() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if prefix_width + character_width > max_prefix_width {
-            break;
-        }
-        prefix.push(character);
-        prefix_width += character_width;
-    }
-    prefix.push_str("...");
-    prefix
 }
 
 #[cfg(test)]

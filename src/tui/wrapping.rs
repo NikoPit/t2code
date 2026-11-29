@@ -2,7 +2,7 @@ use ratatui::{
     style::Style,
     text::{Line, Span},
 };
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) fn wrap_with_indent(
     text: &str,
@@ -27,6 +27,33 @@ pub(crate) fn wrap_with_indent(
     .into_iter()
     .map(|line| line.into_owned())
     .collect()
+}
+
+pub(crate) fn truncate_with_ellipsis(text: &str, width: u16) -> String {
+    if UnicodeWidthStr::width(text) <= usize::from(width) {
+        return text.to_owned();
+    }
+    ellipsis_line(text, width)
+}
+
+pub(crate) fn ellipsis_line(text: &str, width: u16) -> String {
+    let width = usize::from(width);
+    if width <= 3 {
+        return ".".repeat(width);
+    }
+    let max_prefix_width = width - 3;
+    let mut prefix = String::new();
+    let mut prefix_width = 0;
+    for character in text.chars() {
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if prefix_width + character_width > max_prefix_width {
+            break;
+        }
+        prefix.push(character);
+        prefix_width += character_width;
+    }
+    prefix.push_str("...");
+    prefix
 }
 
 pub(crate) fn wrap_styled_line(

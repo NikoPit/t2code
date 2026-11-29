@@ -717,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_thread_titles_indent_under_their_text() {
+    fn long_thread_titles_use_ellipsis_without_wrapping() {
         let mut app = App::new(std::env::temp_dir());
         app.threads.items.push(HarnessThread {
             id: "thread-1".to_owned(),
@@ -737,9 +737,8 @@ mod tests {
                 .to_owned()
         };
 
-        assert_eq!(row_text(2), "  › I traced");
-        assert_eq!(row_text(3), "    Ghostty.");
-        assert_eq!(row_text(4), "    named");
+        assert_eq!(row_text(2), "  › I trac...");
+        assert!(row_text(3).is_empty());
     }
 
     #[test]

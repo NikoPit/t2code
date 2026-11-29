@@ -4,11 +4,12 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::Paragraph,
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::harness::HarnessThread;
 
-use super::wrapping::wrap_with_indent;
+use super::wrapping::{truncate_with_ellipsis, wrap_with_indent};
 
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let areas = Layout::default()
@@ -71,39 +72,16 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             };
             let marker = if selected { "› " } else { "  " };
             let initial_indent = format!("  {marker}");
-            let continuation_indent = "    ";
-            let mut first_line = true;
-            for title_line in title.lines() {
-                let indent = if first_line {
-                    initial_indent.as_str()
-                } else {
-                    continuation_indent
-                };
-                for (wrapped_index, wrapped_line) in
-                    wrap_with_indent(title_line, areas[1].width, indent, continuation_indent)
-                        .into_iter()
-                        .enumerate()
-                {
-                    let line_indent = if wrapped_index == 0 {
-                        indent
-                    } else {
-                        continuation_indent
-                    };
-                    let content = wrapped_line
-                        .strip_prefix(line_indent)
-                        .unwrap_or(&wrapped_line);
-                    let mut spans = Vec::new();
-                    if first_line && wrapped_index == 0 {
-                        spans.push(Span::raw("  "));
-                        spans.push(Span::styled(marker, marker_style));
-                    } else {
-                        spans.push(Span::raw(line_indent.to_owned()));
-                    }
-                    spans.push(Span::styled(content.to_owned(), title_style));
-                    lines.push(Line::from(spans));
-                    first_line = false;
-                }
-            }
+            let title_width = areas[1]
+                .width
+                .saturating_sub(UnicodeWidthStr::width(initial_indent.as_str()) as u16);
+            let title =
+                truncate_with_ellipsis(title.lines().next().unwrap_or_default(), title_width);
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(marker, marker_style),
+                Span::styled(title, title_style),
+            ]));
         }
         if group_index + 1 < group_count {
             lines.push(Line::default());
