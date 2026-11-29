@@ -249,7 +249,7 @@ impl Conversation {
                 text: prompt.clone(),
             },
         });
-        self.status = Some(StatusMessage::info(format!("Starting {}", harness.id())));
+        self.status = Some(StatusMessage::info(format!("Sending to {}", harness.id())));
         let thread_id = self
             .current_thread
             .as_ref()
@@ -376,6 +376,10 @@ mod tests {
         assert!(
             app.submit_prompt("second prompt".to_owned(), &harness)
                 .await
+        );
+        assert_eq!(
+            app.conversation.status.as_ref().unwrap().text,
+            "Sending to test"
         );
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-1".to_owned(),

@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_notification},
-    session::{CodexSession, ResumeError, STARTUP_TIMEOUT, connect, thread_params},
+    session::{CodexSession, ResumeError, STARTUP_TIMEOUT, SharedClient, connect, thread_params},
 };
 use t2code_harness::{ApprovalRequest, ApprovalResponse, FollowUpRequest, RunEvent, RunRequest};
 
@@ -19,28 +19,50 @@ pub(super) async fn run(
     approvals: mpsc::Receiver<ApprovalResponse>,
     follow_ups: mpsc::Receiver<FollowUpRequest>,
     cancel: &CancellationToken,
+    shared_client: SharedClient,
 ) -> Result<()> {
-    events
-        .send(RunEvent::Status("Starting Codex".to_owned()))
-        .await?;
-    let mut client = tokio::select! {
-        result = connect(&request.working_dir) => result?,
+    let mut client_slot = tokio::select! {
+        client = shared_client.lock() => client,
         _ = cancel.cancelled() => bail!("Cancelled"),
         _ = events.closed() => bail!("Run closed"),
     };
+    if client_slot.as_mut().is_none_or(|client| !client.is_alive()) {
+        client_slot.take();
+        events
+            .send(RunEvent::Status("Starting Codex".to_owned()))
+            .await?;
+        let client = tokio::select! {
+            result = connect(&request.working_dir) => Box::new(result?) as Box<dyn CodexSession>,
+            _ = cancel.cancelled() => bail!("Cancelled"),
+            _ = events.closed() => bail!("Run closed"),
+        };
+        *client_slot = Some(client);
+    }
+
+    let client = client_slot
+        .as_mut()
+        .expect("the Codex client was connected above")
+        .as_mut();
     let mut active_turn = None;
     let result = tokio::select! {
-        result = drive(&mut client, request, events, approvals, follow_ups, &mut active_turn) => result,
+        result = drive(client, request, events, approvals, follow_ups, &mut active_turn) => result,
         _ = cancel.cancelled() => Err(anyhow!("Cancelled")),
         _ = events.closed() => Err(anyhow!("Run closed")),
     };
-    if result.is_err()
-        && let Some(turn) = active_turn
-    {
-        let _ = timeout(SHUTDOWN_TIMEOUT, client.interrupt(&turn)).await;
+    let reusable = if result.is_err() {
+        match active_turn {
+            Some(turn) => matches!(
+                timeout(SHUTDOWN_TIMEOUT, client.interrupt(&turn)).await,
+                Ok(Ok(()))
+            ),
+            None => false,
+        }
+    } else {
+        true
+    };
+    if !reusable || !client.is_alive() {
+        client_slot.take();
     }
-    // The SDK owns framing, initialization, message buffering, and process cleanup.
-    let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
     result
 }
 
@@ -49,7 +71,7 @@ struct PendingApproval {
     kind: ApprovalKind,
 }
 
-async fn drive<C: CodexSession>(
+async fn drive<C: CodexSession + ?Sized>(
     client: &mut C,
     request: RunRequest,
     events: &mpsc::Sender<RunEvent>,
@@ -162,6 +184,7 @@ mod tests {
     use async_trait::async_trait;
     use codex_codes::ServerRequest;
     use serde_json::json;
+    use std::sync::Arc;
 
     use t2code_harness::ApprovalDecision;
 
@@ -173,12 +196,17 @@ mod tests {
         resumed_thread: Option<String>,
         started_thread: bool,
         started_turn: Option<(String, String)>,
+        started_prompts: Arc<tokio::sync::Mutex<Vec<String>>>,
         approvals: Vec<(RequestId, ApprovalKind, ApprovalDecision)>,
         steers: Vec<(String, String, String)>,
     }
 
     #[async_trait]
     impl CodexSession for FakeSession {
+        fn is_alive(&mut self) -> bool {
+            true
+        }
+
         async fn begin_thread(&mut self, params: codex_codes::ThreadStartParams) -> Result<String> {
             assert_eq!(params.ephemeral, Some(false));
             self.started_thread = true;
@@ -197,6 +225,7 @@ mod tests {
         }
 
         async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {
+            self.started_prompts.lock().await.push(prompt.clone());
             self.started_turn = Some((thread_id, prompt));
             Ok("turn-1".to_owned())
         }
@@ -294,6 +323,7 @@ mod tests {
             resumed_thread: None,
             started_thread: false,
             started_turn: None,
+            started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             approvals: Vec::new(),
             steers: Vec::new(),
         };
@@ -394,6 +424,7 @@ mod tests {
             resumed_thread: None,
             started_thread: false,
             started_turn: None,
+            started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             approvals: Vec::new(),
             steers: Vec::new(),
         };
@@ -429,6 +460,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reuses_the_shared_codex_client_for_later_turns() {
+        let directory = tempfile::tempdir().unwrap();
+        let (wire_tx, wire_rx) = mpsc::unbounded_channel();
+        for _ in 0..2 {
+            wire_tx
+                .send(ServerMessage::Notification(
+                    Notification::from_envelope(
+                        "turn/completed",
+                        Some(json!({
+                            "threadId": "thread-1",
+                            "turn": {"id": "turn-1", "status": "completed", "items": []}
+                        })),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+        }
+
+        let started_prompts = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let client: SharedClient = Arc::new(tokio::sync::Mutex::new(Some(Box::new(FakeSession {
+            messages: wire_rx,
+            approval_recorded: None,
+            steer_recorded: None,
+            resume_without_rollout: false,
+            resumed_thread: None,
+            started_thread: false,
+            started_turn: None,
+            started_prompts: Arc::clone(&started_prompts),
+            approvals: Vec::new(),
+            steers: Vec::new(),
+        }))));
+
+        for prompt in ["first prompt", "second prompt"] {
+            let (events, _received_events) = mpsc::channel(8);
+            let (_approval_tx, approvals) = mpsc::channel(1);
+            let (_follow_up_tx, follow_ups) = mpsc::channel(1);
+            run(
+                RunRequest {
+                    working_dir: directory.path().to_owned(),
+                    thread_id: "thread-1".to_owned(),
+                    prompt: prompt.to_owned(),
+                },
+                &events,
+                approvals,
+                follow_ups,
+                &CancellationToken::new(),
+                Arc::clone(&client),
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            &*started_prompts.lock().await,
+            &["first prompt".to_owned(), "second prompt".to_owned()]
+        );
+    }
+
+    #[tokio::test]
     async fn steers_the_active_codex_turn_with_follow_up_text() {
         let directory = tempfile::tempdir().unwrap();
         let (_wire_tx, wire_rx) = mpsc::unbounded_channel();
@@ -441,6 +531,7 @@ mod tests {
             resumed_thread: None,
             started_thread: false,
             started_turn: None,
+            started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             approvals: Vec::new(),
             steers: Vec::new(),
         };
