@@ -213,23 +213,22 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
             (action.to_owned(), command.clone(), output)
         }
         AgentActivityKind::FileChange { changes } => {
-            let mut lines = vec![Line::from(vec![
-                Span::styled("• ", marker_style),
-                Span::raw(format!("{action} files")),
-            ])];
+            let mut heading = activity_input_line(&format!("{action} files"), action);
+            heading.spans.insert(0, Span::styled("• ", marker_style));
+            let mut lines = vec![heading];
             for change in changes {
-                let description = match &change.kind {
-                    FileChangeKind::Added => format!("Added {}", change.path),
-                    FileChangeKind::Modified => format!("Edited {}", change.path),
-                    FileChangeKind::Deleted => format!("Deleted {}", change.path),
+                let (prefix, description) = match &change.kind {
+                    FileChangeKind::Added => ("Added", change.path.clone()),
+                    FileChangeKind::Modified => ("Edited", change.path.clone()),
+                    FileChangeKind::Deleted => ("Deleted", change.path.clone()),
                     FileChangeKind::Renamed { to } => {
-                        format!("Renamed {} to {to}", change.path)
+                        ("Renamed", format!("{} to {to}", change.path))
                     }
                 };
-                lines.push(Line::from(Span::raw(truncate_with_ellipsis(
-                    &format!("  {description}"),
-                    width,
-                ))));
+                lines.push(activity_input_line(
+                    &truncate_with_ellipsis(&format!("  {prefix} {description}"), width),
+                    &format!("  {prefix}"),
+                ));
                 if show_full && !change.diff.is_empty() {
                     lines.extend(
                         change
@@ -270,9 +269,9 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
     let mut lines = if matches!(activity.kind, AgentActivityKind::CommandExecution { .. }) {
         render_command_input(&input, &label, width, show_full, marker_style)
     } else if show_full {
-        render_full_input(&heading, width, marker_style)
+        render_full_input(&heading, action, width, marker_style)
     } else {
-        render_compact_input(&heading, width, marker_style)
+        render_compact_input(&heading, action, width, marker_style)
     };
 
     if !output.is_empty() {
@@ -358,8 +357,31 @@ fn format_activity_input(input: &serde_json::Value, show_full: bool) -> String {
     }
 }
 
-fn render_compact_input(input: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
-    render_compact_styled_input(&Line::raw(input), width, marker_style, false)
+fn activity_input_line(input: &str, prefix: &str) -> Line<'static> {
+    let Some(content) = input.strip_prefix(prefix) else {
+        return Line::raw(input.to_owned());
+    };
+    Line::from(vec![
+        Span::styled(
+            prefix.to_owned(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(content.to_owned()),
+    ])
+}
+
+fn render_compact_input(
+    input: &str,
+    prefix: &str,
+    width: u16,
+    marker_style: Style,
+) -> Vec<Line<'static>> {
+    render_compact_styled_input(
+        &activity_input_line(input, prefix),
+        width,
+        marker_style,
+        false,
+    )
 }
 
 fn render_compact_styled_input(
@@ -415,9 +437,13 @@ fn render_command_input(
         source_lines.push(Line::default());
     }
     let separator = if command.is_empty() { "" } else { " " };
-    source_lines[0]
-        .spans
-        .insert(0, Span::raw(format!("{prefix}{separator}")));
+    source_lines[0].spans.insert(
+        0,
+        Span::styled(
+            format!("{prefix}{separator}"),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    );
 
     if !show_full {
         return render_compact_styled_input(
@@ -469,27 +495,20 @@ fn highlight_shell(command: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn render_full_input(input: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
+fn render_full_input(
+    input: &str,
+    prefix: &str,
+    width: u16,
+    marker_style: Style,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let mut first_line = true;
-    for input_line in input.lines() {
-        let initial_indent = if first_line { "• " } else { "  " };
-        for (index, line) in wrap_with_indent(input_line, width, initial_indent, "  ")
-            .into_iter()
-            .enumerate()
-        {
-            let indent = if index == 0 { initial_indent } else { "  " };
-            let content = line.strip_prefix(indent).unwrap_or(&line).to_owned();
-            let mut spans = Vec::new();
-            if first_line && index == 0 {
-                spans.push(Span::styled("• ", marker_style));
-            } else {
-                spans.push(Span::raw(indent.to_owned()));
-            }
-            spans.push(Span::raw(content));
-            lines.push(Line::from(spans));
-            first_line = false;
-        }
+    for (index, input_line) in input.lines().enumerate() {
+        let source = if index == 0 {
+            activity_input_line(input_line, prefix)
+        } else {
+            Line::raw(input_line.to_owned())
+        };
+        lines.extend(wrap_styled_line(&source, width, index == 0, marker_style));
     }
     lines
 }
@@ -537,14 +556,17 @@ mod tests {
     }
 
     #[test]
-    fn commands_have_shell_syntax_colors_without_styling_the_status() {
+    fn commands_have_shell_syntax_colors_and_a_bold_action() {
         let command = "printf '%s' \"$HOME\" | cat";
         let lines = render_activity(&command_activity(command), 80, false);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].to_string(), format!("• Ran {command}"));
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::DarkGray));
         assert_eq!(lines[0].spans[1].content, "Ran ");
-        assert_eq!(lines[0].spans[1].style, Style::default());
+        assert_eq!(
+            lines[0].spans[1].style,
+            Style::default().add_modifier(Modifier::BOLD)
+        );
 
         let colors = lines[0].spans[2..]
             .iter()
