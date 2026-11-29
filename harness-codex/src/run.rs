@@ -9,7 +9,7 @@ use super::{
     events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_notification},
     session::{CodexSession, ResumeError, STARTUP_TIMEOUT, connect, thread_params},
 };
-use t2code_harness::{ApprovalRequest, ApprovalResponse, RunEvent, RunRequest};
+use t2code_harness::{ApprovalRequest, ApprovalResponse, FollowUpRequest, RunEvent, RunRequest};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -17,6 +17,7 @@ pub(super) async fn run(
     request: RunRequest,
     events: &mpsc::Sender<RunEvent>,
     approvals: mpsc::Receiver<ApprovalResponse>,
+    follow_ups: mpsc::Receiver<FollowUpRequest>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     events
@@ -29,7 +30,7 @@ pub(super) async fn run(
     };
     let mut active_turn = None;
     let result = tokio::select! {
-        result = drive(&mut client, request, events, approvals, &mut active_turn) => result,
+        result = drive(&mut client, request, events, approvals, follow_ups, &mut active_turn) => result,
         _ = cancel.cancelled() => Err(anyhow!("Cancelled")),
         _ = events.closed() => Err(anyhow!("Run closed")),
     };
@@ -53,6 +54,7 @@ async fn drive<C: CodexSession>(
     request: RunRequest,
     events: &mpsc::Sender<RunEvent>,
     mut approvals: mpsc::Receiver<ApprovalResponse>,
+    mut follow_ups: mpsc::Receiver<FollowUpRequest>,
     active_turn: &mut Option<TurnInterruptParams>,
 ) -> Result<()> {
     let requested_thread_id = request.thread_id;
@@ -86,12 +88,24 @@ async fn drive<C: CodexSession>(
             .await?;
     }
     let expected_turn_id = turn_id.clone();
-    *active_turn = Some(TurnInterruptParams { thread_id, turn_id });
+    *active_turn = Some(TurnInterruptParams {
+        thread_id: thread_id.clone(),
+        turn_id,
+    });
     let mut pending = HashMap::<String, PendingApproval>::new();
     let mut next_approval = 0_u64;
 
     loop {
         tokio::select! {
+            biased;
+            Some(follow_up) = follow_ups.recv() => {
+                let text = follow_up.text.clone();
+                let result = client
+                    .steer_turn(thread_id.clone(), expected_turn_id.clone(), text)
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                follow_up.complete(result);
+            }
             message = client.next_message() => {
                 match message?.context("Codex disconnected before the run completed")? {
                     ServerMessage::Notification(Notification::TurnCompleted(event))
@@ -154,11 +168,13 @@ mod tests {
     struct FakeSession {
         messages: mpsc::UnboundedReceiver<ServerMessage>,
         approval_recorded: Option<tokio::sync::oneshot::Sender<()>>,
+        steer_recorded: Option<tokio::sync::oneshot::Sender<()>>,
         resume_without_rollout: bool,
         resumed_thread: Option<String>,
         started_thread: bool,
         started_turn: Option<(String, String)>,
         approvals: Vec<(RequestId, ApprovalKind, ApprovalDecision)>,
+        steers: Vec<(String, String, String)>,
     }
 
     #[async_trait]
@@ -183,6 +199,19 @@ mod tests {
         async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {
             self.started_turn = Some((thread_id, prompt));
             Ok("turn-1".to_owned())
+        }
+
+        async fn steer_turn(
+            &mut self,
+            thread_id: String,
+            turn_id: String,
+            prompt: String,
+        ) -> Result<()> {
+            self.steers.push((thread_id, turn_id, prompt));
+            if let Some(signal) = self.steer_recorded.take() {
+                let _ = signal.send(());
+            }
+            Ok(())
         }
 
         async fn next_message(&mut self) -> Result<Option<ServerMessage>> {
@@ -260,14 +289,17 @@ mod tests {
         let mut client = FakeSession {
             messages: wire_rx,
             approval_recorded: Some(approval_recorded),
+            steer_recorded: None,
             resume_without_rollout: false,
             resumed_thread: None,
             started_thread: false,
             started_turn: None,
             approvals: Vec::new(),
+            steers: Vec::new(),
         };
         let (event_tx, mut event_rx) = mpsc::channel(16);
         let (approval_tx, approval_rx) = mpsc::channel(1);
+        let (_follow_up_tx, follow_up_rx) = mpsc::channel(1);
         let mut active_turn = None;
         let consumer = tokio::spawn(async move {
             let mut events = Vec::new();
@@ -294,6 +326,7 @@ mod tests {
             },
             &event_tx,
             approval_rx,
+            follow_up_rx,
             &mut active_turn,
         ));
 
@@ -356,14 +389,17 @@ mod tests {
         let mut client = FakeSession {
             messages: wire_rx,
             approval_recorded: None,
+            steer_recorded: None,
             resume_without_rollout: true,
             resumed_thread: None,
             started_thread: false,
             started_turn: None,
             approvals: Vec::new(),
+            steers: Vec::new(),
         };
         let (events, mut received_events) = mpsc::channel(8);
         let (_approval_tx, approval_rx) = mpsc::channel(1);
+        let (_follow_up_tx, follow_up_rx) = mpsc::channel(1);
         let mut active_turn = None;
 
         drive(
@@ -375,6 +411,7 @@ mod tests {
             },
             &events,
             approval_rx,
+            follow_up_rx,
             &mut active_turn,
         )
         .await
@@ -389,5 +426,56 @@ mod tests {
             received_events.try_recv(),
             Ok(RunEvent::ThreadIdChanged(id)) if id == "thread-created"
         ));
+    }
+
+    #[tokio::test]
+    async fn steers_the_active_codex_turn_with_follow_up_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_wire_tx, wire_rx) = mpsc::unbounded_channel();
+        let (steer_recorded, steer_was_recorded) = tokio::sync::oneshot::channel();
+        let mut client = FakeSession {
+            messages: wire_rx,
+            approval_recorded: None,
+            steer_recorded: Some(steer_recorded),
+            resume_without_rollout: false,
+            resumed_thread: None,
+            started_thread: false,
+            started_turn: None,
+            approvals: Vec::new(),
+            steers: Vec::new(),
+        };
+        let (events, _received_events) = mpsc::channel(8);
+        let (_approval_tx, approval_rx) = mpsc::channel(1);
+        let (follow_up_tx, follow_up_rx) = mpsc::channel(1);
+        let (follow_up, result) = FollowUpRequest::new("Please check the tests".to_owned());
+        follow_up_tx.send(follow_up).await.unwrap();
+        let mut active_turn = None;
+        let mut drive = Box::pin(drive(
+            &mut client,
+            RunRequest {
+                working_dir: directory.path().to_owned(),
+                thread_id: "thread-1".to_owned(),
+                prompt: "Run the tests".to_owned(),
+            },
+            &events,
+            approval_rx,
+            follow_up_rx,
+            &mut active_turn,
+        ));
+
+        tokio::select! {
+            result = &mut drive => panic!("run ended before steering: {result:?}"),
+            result = steer_was_recorded => result.unwrap(),
+        }
+        assert!(matches!(result.await.unwrap(), Ok(())));
+        drop(drive);
+        assert_eq!(
+            client.steers,
+            vec![(
+                "thread-1".to_owned(),
+                "turn-1".to_owned(),
+                "Please check the tests".to_owned(),
+            )]
+        );
     }
 }

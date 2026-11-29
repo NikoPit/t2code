@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -109,6 +109,25 @@ pub struct ApprovalResponse {
     pub decision: ApprovalDecision,
 }
 
+/// A message sent to an active run as a follow-up.
+pub struct FollowUpRequest {
+    pub text: String,
+    response: oneshot::Sender<std::result::Result<(), String>>,
+}
+
+impl FollowUpRequest {
+    /// Creates a follow-up request and the receiver for its backend result.
+    pub fn new(text: String) -> (Self, oneshot::Receiver<std::result::Result<(), String>>) {
+        let (response, result) = oneshot::channel();
+        (Self { text, response }, result)
+    }
+
+    /// Reports whether the backend accepted this follow-up.
+    pub fn complete(self, result: std::result::Result<(), String>) {
+        let _ = self.response.send(result);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(String),
@@ -146,6 +165,7 @@ pub struct RunHandle {
     events: mpsc::Receiver<RunEvent>,
     cancel: CancellationToken,
     approvals: mpsc::Sender<ApprovalResponse>,
+    follow_ups: mpsc::Sender<FollowUpRequest>,
 }
 
 impl RunHandle {
@@ -154,11 +174,13 @@ impl RunHandle {
         events: mpsc::Receiver<RunEvent>,
         cancel: CancellationToken,
         approvals: mpsc::Sender<ApprovalResponse>,
+        follow_ups: mpsc::Sender<FollowUpRequest>,
     ) -> Self {
         Self {
             events,
             cancel,
             approvals,
+            follow_ups,
         }
     }
 
@@ -175,6 +197,19 @@ impl RunHandle {
             .send(ApprovalResponse { id, decision })
             .await
             .map_err(|_| anyhow::anyhow!("the run has already ended"))
+    }
+
+    /// Sends a follow-up to the active run and waits for the backend response.
+    pub async fn send_follow_up(&self, text: String) -> Result<()> {
+        let (request, response) = FollowUpRequest::new(text);
+        self.follow_ups
+            .send(request)
+            .await
+            .map_err(|_| anyhow::anyhow!("the run has already ended"))?;
+        response
+            .await
+            .map_err(|_| anyhow::anyhow!("the run ended before sending the follow-up"))?
+            .map_err(anyhow::Error::msg)
     }
 }
 

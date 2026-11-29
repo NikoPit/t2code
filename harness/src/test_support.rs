@@ -68,6 +68,12 @@ impl Harness for TestHarness {
             .push(request.working_dir);
         let (_, events) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
-        Ok(RunHandle::new(events, CancellationToken::new(), approvals))
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
+        Ok(RunHandle::new(
+            events,
+            CancellationToken::new(),
+            approvals,
+            follow_ups,
+        ))
     }
 }

@@ -290,8 +290,14 @@ mod tests {
         let mut ui = conversation_ui();
         let (_events, receiver) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
         let cancel = CancellationToken::new();
-        ui.app.conversation.active_run = Some(RunHandle::new(receiver, cancel.clone(), approvals));
+        ui.app.conversation.active_run = Some(RunHandle::new(
+            receiver,
+            cancel.clone(),
+            approvals,
+            follow_ups,
+        ));
 
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(cancel.is_cancelled());
@@ -325,8 +331,14 @@ mod tests {
         ui.screen = Screen::Conversation;
         let (events, receiver) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
         let cancel = CancellationToken::new();
-        ui.app.conversation.active_run = Some(RunHandle::new(receiver, cancel.clone(), approvals));
+        ui.app.conversation.active_run = Some(RunHandle::new(
+            receiver,
+            cancel.clone(),
+            approvals,
+            follow_ups,
+        ));
         let run_cancel = cancel.clone();
         let producer = tokio::spawn(async move {
             run_cancel.cancelled().await;

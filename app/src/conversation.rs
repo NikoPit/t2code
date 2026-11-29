@@ -204,13 +204,42 @@ impl Conversation {
         prompt: String,
         harness: &impl Harness,
     ) -> bool {
-        if self.active_run.is_some() || self.current_thread.is_none() {
+        if self.current_thread.is_none() {
             return false;
         }
 
         let prompt = prompt.trim().to_owned();
         if prompt.is_empty() {
             return false;
+        }
+
+        if self.active_run.is_some() {
+            if !self.approvals.is_empty() {
+                self.status = Some(StatusMessage::info("Resolve the pending approval first"));
+                return false;
+            }
+
+            let result = {
+                let Some(run) = self.active_run.as_ref() else {
+                    return false;
+                };
+                run.send_follow_up(prompt.clone()).await
+            };
+            match result {
+                Ok(()) => {
+                    self.transcript.push(TranscriptEntry {
+                        id: format!("local-user-{}", self.transcript.len()),
+                        content: TranscriptContent::User { text: prompt },
+                    });
+                    return true;
+                }
+                Err(error) => {
+                    self.status = Some(StatusMessage::error(format!(
+                        "Could not send follow-up: {error}"
+                    )));
+                    return false;
+                }
+            }
         }
 
         self.approvals.clear();
@@ -393,14 +422,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disconnected_run_clears_pending_state_and_stops_polling() {
+    async fn active_run_submissions_are_sent_as_follow_ups() {
+        let harness = TestHarness::default();
         let mut app = conversation_app();
         let (events, receiver) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, mut requests) = mpsc::channel(1);
         app.conversation.active_run = Some(RunHandle::new(
             receiver,
             CancellationToken::new(),
             approvals,
+            follow_ups,
+        ));
+        app.apply_run_event(RunEvent::Status("Working".to_owned()));
+        let backend = tokio::spawn(async move {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.text, "check this result");
+            request.complete(Ok(()));
+        });
+
+        assert!(
+            app.submit_prompt("  check this result  ".to_owned(), &harness)
+                .await
+        );
+        backend.await.unwrap();
+        assert_eq!(app.conversation.transcript.len(), 1);
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "check this result"
+        );
+        assert_eq!(app.conversation.status.as_ref().unwrap().text, "Working");
+        assert!(harness.started_prompts.lock().unwrap().is_empty());
+        drop(events);
+    }
+
+    #[tokio::test]
+    async fn rejected_follow_up_stays_out_of_the_transcript_and_sets_error_status() {
+        let harness = TestHarness::default();
+        let mut app = conversation_app();
+        let (_events, receiver) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, mut requests) = mpsc::channel(1);
+        app.conversation.active_run = Some(RunHandle::new(
+            receiver,
+            CancellationToken::new(),
+            approvals,
+            follow_ups,
+        ));
+        let backend = tokio::spawn(async move {
+            requests
+                .recv()
+                .await
+                .unwrap()
+                .complete(Err("turn already completed".to_owned()));
+        });
+
+        assert!(
+            !app.submit_prompt("please continue".to_owned(), &harness)
+                .await
+        );
+        backend.await.unwrap();
+        assert!(app.conversation.transcript.is_empty());
+        let status = app.conversation.status.as_ref().unwrap();
+        assert_eq!(
+            status.text,
+            "Could not send follow-up: turn already completed"
+        );
+        assert_eq!(status.kind, status::StatusKind::Error);
+    }
+
+    #[tokio::test]
+    async fn disconnected_run_clears_pending_state_and_stops_polling() {
+        let mut app = conversation_app();
+        let (events, receiver) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
+        app.conversation.active_run = Some(RunHandle::new(
+            receiver,
+            CancellationToken::new(),
+            approvals,
+            follow_ups,
         ));
         app.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
@@ -504,7 +605,13 @@ mod tests {
         let (_events, receiver) = mpsc::channel(1);
         let (approvals, mut responses) = mpsc::channel(1);
         let cancel = CancellationToken::new();
-        app.conversation.active_run = Some(RunHandle::new(receiver, cancel.clone(), approvals));
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
+        app.conversation.active_run = Some(RunHandle::new(
+            receiver,
+            cancel.clone(),
+            approvals,
+            follow_ups,
+        ));
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),

@@ -7,7 +7,7 @@ use codex_codes::{
     CommandExecutionApprovalDecision, CommandExecutionRequestApprovalResponse,
     FileChangeApprovalDecision, FileChangeRequestApprovalResponse, RequestId, SandboxMode,
     ServerMessage, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
-    UserInput,
+    TurnSteerParams, UserInput,
 };
 use tokio::time::timeout;
 
@@ -51,6 +51,12 @@ pub(super) trait CodexSession: Send {
     async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String>;
     async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError>;
     async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String>;
+    async fn steer_turn(
+        &mut self,
+        thread_id: String,
+        turn_id: String,
+        prompt: String,
+    ) -> Result<()>;
     async fn next_message(&mut self) -> Result<Option<ServerMessage>>;
     async fn approve(
         &mut self,
@@ -104,6 +110,28 @@ impl CodexSession for AsyncClient {
         )
         .await?;
         Ok(turn.turn.id)
+    }
+
+    async fn steer_turn(
+        &mut self,
+        thread_id: String,
+        turn_id: String,
+        prompt: String,
+    ) -> Result<()> {
+        AsyncClient::turn_steer(
+            self,
+            &TurnSteerParams {
+                expected_turn_id: turn_id,
+                input: vec![UserInput::Text {
+                    text: prompt,
+                    text_elements: None,
+                }],
+                thread_id,
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     async fn next_message(&mut self) -> Result<Option<ServerMessage>> {

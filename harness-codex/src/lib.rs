@@ -38,10 +38,11 @@ impl Harness for CodexHarness {
     async fn start(&self, request: RunRequest) -> Result<RunHandle> {
         let (event_tx, event_rx) = mpsc::channel(128);
         let (approval_tx, approval_rx) = mpsc::channel(8);
+        let (follow_up_tx, follow_up_rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
         tokio::spawn(async move {
-            let result = run::run(request, &event_tx, approval_rx, &run_cancel).await;
+            let result = run::run(request, &event_tx, approval_rx, follow_up_rx, &run_cancel).await;
             let outcome = match result {
                 Ok(()) => RunOutcome::Succeeded,
                 Err(_) if run_cancel.is_cancelled() => RunOutcome::Cancelled,
@@ -49,6 +50,6 @@ impl Harness for CodexHarness {
             };
             let _ = event_tx.send(RunEvent::Finished(outcome)).await;
         });
-        Ok(RunHandle::new(event_rx, cancel, approval_tx))
+        Ok(RunHandle::new(event_rx, cancel, approval_tx, follow_up_tx))
     }
 }

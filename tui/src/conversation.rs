@@ -877,10 +877,12 @@ mod tests {
         let mut ui = conversation_ui();
         let (_events, receiver) = mpsc::channel(1);
         let (approvals, mut responses) = mpsc::channel(1);
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
         ui.app.conversation.active_run = Some(RunHandle::new(
             receiver,
             CancellationToken::new(),
             approvals,
+            follow_ups,
         ));
 
         for (id, answer, decision) in [
@@ -1276,10 +1278,12 @@ mod tests {
 
         let (events, receiver) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
         ui.app.conversation.active_run = Some(RunHandle::new(
             receiver,
             CancellationToken::new(),
             approvals,
+            follow_ups,
         ));
         drop(events);
 
@@ -1360,5 +1364,36 @@ mod tests {
         assert_eq!(ui.conversation.input.lines(), &["next prompt"]);
         assert_eq!(ui.conversation.history_scroll, 5);
         assert_eq!(&*harness.started_prompts.lock().unwrap(), &["first"]);
+    }
+
+    #[tokio::test]
+    async fn enter_sends_the_active_run_composer_as_a_follow_up() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let (_events, event_rx) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, mut requests) = mpsc::channel(1);
+        ui.app.conversation.active_run = Some(RunHandle::new(
+            event_rx,
+            CancellationToken::new(),
+            approvals,
+            follow_ups,
+        ));
+        let backend = tokio::spawn(async move {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.text, "please check this");
+            request.complete(Ok(()));
+        });
+        ui.conversation.input.insert_str("please check this");
+
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        backend.await.unwrap();
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert_eq!(
+            primary_text(&ui.app.conversation.transcript[0]),
+            "please check this"
+        );
+        assert!(harness.started_prompts.lock().unwrap().is_empty());
     }
 }
