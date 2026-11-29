@@ -1172,13 +1172,15 @@ mod tests {
     }
 
     #[test]
-    fn transcript_uses_codex_prompt_and_output_markers() {
+    fn transcript_marks_every_user_line_without_changing_the_background() {
+        use ratatui::style::Color;
+
         let mut app = conversation_app();
         app.conversation.transcript = vec![
             TranscriptEntry {
                 id: "user".to_owned(),
                 content: TranscriptContent::User {
-                    text: "inspect the project".to_owned(),
+                    text: "inspect the project carefully\n\nkeep errors".to_owned(),
                 },
             },
             TranscriptEntry {
@@ -1188,21 +1190,35 @@ mod tests {
                 },
             },
         ];
-        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(22, 12)).unwrap();
         terminal
             .draw(|frame| crate::tui::draw(frame, &app))
             .unwrap();
-        let text = terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+        let buffer = terminal.backend().buffer();
+        let row_text = |y| {
+            (0..22)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
 
-        assert!(text.contains("› inspect the project"));
-        assert!(text.contains("• I will inspect it."));
-        assert!(!text.contains("you:"));
-        assert!(!text.contains("agent:"));
+        assert_eq!(row_text(0), "▎ inspect the project");
+        assert_eq!(row_text(1), "▎ carefully");
+        assert_eq!(row_text(2), "▎");
+        assert_eq!(row_text(3), "▎ keep errors");
+        assert!(row_text(4).is_empty());
+        assert_eq!(row_text(5), "• I will inspect it.");
+        assert_eq!(buffer[(0, 5)].fg, Color::DarkGray);
+        for y in 0..4 {
+            assert_eq!(buffer[(0, y)].fg, Color::Cyan);
+            for x in 0..22 {
+                assert_eq!(buffer[(x, y)].bg, Color::Reset);
+            }
+        }
+        for y in [0, 1, 3] {
+            assert_eq!(buffer[(2, y)].fg, Color::Reset);
+            assert!(buffer[(2, y)].modifier.contains(Modifier::BOLD));
+        }
     }
 }

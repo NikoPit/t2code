@@ -138,28 +138,27 @@ fn draw_footer(
 fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
     let mut lines = Vec::new();
     for entry in &app.conversation.transcript {
-        let (text, marker) = match &entry.content {
+        let (text, marker, text_style) = match &entry.content {
             TranscriptContent::User { text } => (
                 text.as_str(),
                 Some((
-                    "› ",
+                    "▎ ",
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 )),
+                Style::default().add_modifier(Modifier::BOLD),
             ),
             TranscriptContent::Assistant { text } => {
                 lines.extend(super::markdown::render(
                     text,
                     area.width,
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(Color::DarkGray),
                 ));
                 lines.push(Line::default());
                 continue;
             }
-            TranscriptContent::System { text } => (text.as_str(), None),
+            TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
             TranscriptContent::Activity(activity) => {
                 lines.extend(render_activity(
                     activity,
@@ -172,36 +171,16 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
         };
 
         let text = strip_ansi_escapes::strip_str(text);
-        let continuation_indent = if marker.is_some() { "  " } else { "" };
-        let mut first_line = true;
+        let indent = marker.map_or("", |(marker, _)| marker);
         for text_line in text.lines() {
-            let initial_indent = if first_line {
-                marker.map_or("", |(marker, _)| marker)
-            } else {
-                continuation_indent
-            };
-            for (wrapped_index, wrapped_line) in
-                wrap_with_indent(text_line, area.width, initial_indent, continuation_indent)
-                    .into_iter()
-                    .enumerate()
-            {
-                let indent = if wrapped_index == 0 {
-                    initial_indent
-                } else {
-                    continuation_indent
-                };
+            for wrapped_line in wrap_with_indent(text_line, area.width, indent, indent) {
                 let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
                 let mut spans = Vec::new();
-                if first_line && wrapped_index == 0 {
-                    if let Some((marker, style)) = marker {
-                        spans.push(Span::styled(marker, style));
-                    }
-                } else if !indent.is_empty() {
-                    spans.push(Span::raw(indent));
+                if let Some((marker, style)) = marker {
+                    spans.push(Span::styled(marker, style));
                 }
-                spans.push(Span::raw(content.to_owned()));
+                spans.push(Span::styled(content.to_owned(), text_style));
                 lines.push(Line::from(spans));
-                first_line = false;
             }
         }
         lines.push(Line::default());
@@ -216,7 +195,7 @@ fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
 }
 
 fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec<Line<'static>> {
-    let marker_style = Style::default().fg(Color::Yellow);
+    let marker_style = Style::default().fg(Color::DarkGray);
     let status = activity
         .status
         .map(activity_status_label)
@@ -554,7 +533,7 @@ mod tests {
         let lines = render_activity(&command_activity(command), 80, false);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].to_string(), format!("• Finished: shell {command}"));
-        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Yellow));
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::DarkGray));
         assert_eq!(lines[0].spans[1].content, "Finished: shell ");
         assert_eq!(lines[0].spans[1].style, Style::default());
 
