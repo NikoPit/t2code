@@ -1,0 +1,73 @@
+use std::sync::Mutex;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::{Harness, HarnessThread, RunHandle, RunRequest, ThreadMessage, ThreadMessageContent};
+
+#[derive(Default)]
+pub(crate) struct TestHarness {
+    pub(crate) started_threads: Mutex<Vec<String>>,
+    pub(crate) started_prompts: Mutex<Vec<String>>,
+    pub(crate) started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
+    pub(crate) loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+    pub(crate) listed_threads: Option<Vec<HarnessThread>>,
+}
+
+pub(crate) fn test_thread() -> HarnessThread {
+    HarnessThread {
+        id: "thread-1".to_owned(),
+        name: Some("Test thread".to_owned()),
+        preview: "First prompt".to_owned(),
+        working_dir: Some(std::env::temp_dir()),
+    }
+}
+
+#[async_trait]
+impl Harness for TestHarness {
+    fn id(&self) -> &'static str {
+        "test"
+    }
+
+    async fn list_threads(&self, _: &std::path::Path) -> Result<Vec<HarnessThread>> {
+        Ok(self
+            .listed_threads
+            .clone()
+            .unwrap_or_else(|| vec![test_thread()]))
+    }
+
+    async fn create_thread(&self, _: &std::path::Path) -> Result<HarnessThread> {
+        Ok(test_thread())
+    }
+
+    async fn load_thread(
+        &self,
+        working_dir: &std::path::Path,
+        thread_id: &str,
+    ) -> Result<Vec<ThreadMessage>> {
+        self.loaded_threads
+            .lock()
+            .unwrap()
+            .push((working_dir.to_owned(), thread_id.to_owned()));
+        Ok(vec![ThreadMessage {
+            id: "saved-user-1".to_owned(),
+            content: ThreadMessageContent::User {
+                text: "Saved prompt".to_owned(),
+            },
+        }])
+    }
+
+    async fn start(&self, request: RunRequest) -> Result<RunHandle> {
+        self.started_threads.lock().unwrap().push(request.thread_id);
+        self.started_prompts.lock().unwrap().push(request.prompt);
+        self.started_working_dirs
+            .lock()
+            .unwrap()
+            .push(request.working_dir);
+        let (_, events) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        Ok(RunHandle::new(events, CancellationToken::new(), approvals))
+    }
+}

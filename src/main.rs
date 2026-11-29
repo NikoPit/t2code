@@ -26,5 +26,5 @@ async fn main() -> anyhow::Result<()> {
         "{} is not a directory",
         directory.display()
     );
-    app::run(directory, CodexHarness).await
+    tui::run(directory, CodexHarness).await
 }

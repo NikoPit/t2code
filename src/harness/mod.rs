@@ -1,5 +1,8 @@
 pub mod codex;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;

@@ -1,108 +1,323 @@
 use std::{path::Path, sync::LazyLock};
 
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
+use ratatui_textarea::TextArea;
 use syntect::{
     easy::HighlightLines,
     highlighting::{FontStyle, ThemeSet},
     parsing::SyntaxSet,
 };
 
-use crate::app::{App, conversation::TranscriptContent};
+use crate::app::conversation::{Conversation, TranscriptContent};
 use crate::harness::{
-    ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind, HarnessThread,
+    ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, FileChangeKind, Harness,
+    HarnessThread,
 };
 
 use super::wrapping::{ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent};
+use super::{Screen, Tui};
 
-pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
-    let conversation = &app.conversation;
-    let has_approval = !conversation.approvals.is_empty();
-    let status_height = u16::from(conversation.status.is_some());
-    let footer_height = 1;
-    let max_composer_height = frame
-        .area()
-        .height
-        .saturating_sub(status_height + footer_height + 1);
-    let composer_height = if has_approval {
-        6.min(max_composer_height)
-    } else {
-        let input_height = conversation
-            .input
-            .lines()
-            .len()
-            .max(1)
-            .min(usize::from(u16::MAX - 2)) as u16;
-        input_height.saturating_add(2).min(max_composer_height)
-    };
-    let areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),
-            Constraint::Length(status_height),
-            Constraint::Length(composer_height),
-            Constraint::Length(footer_height),
-        ])
-        .split(frame.area());
+pub(super) struct ConversationView {
+    pub(super) input: TextArea<'static>,
+    pub(super) history_scroll: u16,
+    pub(super) full_activity_details: bool,
+}
 
-    draw_transcript(frame, areas[0], app);
-    if let Some(status) = &conversation.status {
-        super::status::draw(frame, areas[1], status);
+impl Default for ConversationView {
+    fn default() -> Self {
+        Self {
+            input: prompt_editor(),
+            history_scroll: 0,
+            full_activity_details: false,
+        }
     }
-    if let Some(approval) = conversation.approvals.front() {
-        frame.render_widget(
-            Paragraph::new(format!("Allow once? y / n\n{}", approval.description))
-                .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Yellow)),
+}
+
+impl ConversationView {
+    pub(super) fn clear_prompt(&mut self) {
+        self.input = prompt_editor();
+        self.history_scroll = 0;
+    }
+
+    pub(super) fn toggle_activity_details(&mut self) {
+        self.full_activity_details = !self.full_activity_details;
+    }
+
+    pub(super) fn scroll_history_lines(&mut self, lines: i16) {
+        if lines > 0 {
+            self.history_scroll = self.history_scroll.saturating_add(lines as u16);
+        } else {
+            self.history_scroll = self.history_scroll.saturating_sub(lines.unsigned_abs());
+        }
+    }
+
+    pub(super) fn draw(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        conversation: &Conversation,
+        working_dir: &Path,
+    ) {
+        let has_approval = !conversation.approvals.is_empty();
+        let status_height = u16::from(conversation.status.is_some());
+        let footer_height = 1;
+        let max_composer_height = frame
+            .area()
+            .height
+            .saturating_sub(status_height + footer_height + 1);
+        let composer_height = if has_approval {
+            6.min(max_composer_height)
+        } else {
+            let input_height = self
+                .input
+                .lines()
+                .len()
+                .max(1)
+                .min(usize::from(u16::MAX - 2)) as u16;
+            input_height.saturating_add(2).min(max_composer_height)
+        };
+        let areas = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(status_height),
+                Constraint::Length(composer_height),
+                Constraint::Length(footer_height),
+            ])
+            .split(frame.area());
+
+        self.draw_transcript(frame, areas[0], conversation);
+        if let Some(status) = &conversation.status {
+            super::status::draw(frame, areas[1], status);
+        }
+        if let Some(approval) = conversation.approvals.front() {
+            frame.render_widget(
+                Paragraph::new(format!("Allow once? y / n\n{}", approval.description))
+                    .wrap(Wrap { trim: false })
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::Yellow)),
+                    ),
+                areas[2],
+            );
+        } else {
+            let input_area = areas[2].inner(Margin {
+                horizontal: 0,
+                vertical: 1,
+            });
+            frame.render_widget(
+                Paragraph::new("›").style(
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 ),
-            areas[2],
-        );
-    } else {
-        let input_area = areas[2].inner(Margin {
-            horizontal: 0,
-            vertical: 1,
-        });
-        frame.render_widget(
-            Paragraph::new("›").style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Rect::new(
-                input_area.x,
-                input_area.y,
-                2.min(input_area.width),
-                input_area.height,
-            ),
-        );
-        frame.render_widget(
-            &conversation.input,
-            Rect::new(
-                input_area.x.saturating_add(2),
-                input_area.y,
-                input_area.width.saturating_sub(2),
-                input_area.height,
-            ),
+                Rect::new(
+                    input_area.x,
+                    input_area.y,
+                    2.min(input_area.width),
+                    input_area.height,
+                ),
+            );
+            frame.render_widget(
+                &self.input,
+                Rect::new(
+                    input_area.x.saturating_add(2),
+                    input_area.y,
+                    input_area.width.saturating_sub(2),
+                    input_area.height,
+                ),
+            );
+        }
+        let working_dir = conversation
+            .current_thread
+            .as_ref()
+            .and_then(|thread| thread.working_dir.as_deref())
+            .unwrap_or(working_dir);
+        draw_footer(
+            frame,
+            areas[3],
+            working_dir,
+            conversation.current_thread.as_ref(),
         );
     }
-    let working_dir = conversation
-        .current_thread
-        .as_ref()
-        .and_then(|thread| thread.working_dir.as_deref())
-        .unwrap_or(&app.working_dir);
-    draw_footer(
-        frame,
-        areas[3],
-        working_dir,
-        conversation.current_thread.as_ref(),
-    );
+
+    fn draw_transcript(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        conversation: &Conversation,
+    ) {
+        let mut lines = Vec::new();
+        for entry in &conversation.transcript {
+            let (text, marker, text_style) = match &entry.content {
+                TranscriptContent::User { text } => (
+                    text.as_str(),
+                    Some((
+                        "▎ ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                TranscriptContent::Assistant { text } => {
+                    lines.extend(super::markdown::render(
+                        text,
+                        area.width,
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                    lines.push(Line::default());
+                    continue;
+                }
+                TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
+                TranscriptContent::Activity(activity) => {
+                    lines.extend(render_activity(
+                        activity,
+                        area.width,
+                        self.full_activity_details,
+                    ));
+                    lines.push(Line::default());
+                    continue;
+                }
+            };
+
+            let text = strip_ansi_escapes::strip_str(text);
+            let indent = marker.map_or("", |(marker, _)| marker);
+            for text_line in text.lines() {
+                for wrapped_line in wrap_with_indent(text_line, area.width, indent, indent) {
+                    let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
+                    let mut spans = Vec::new();
+                    if let Some((marker, style)) = marker {
+                        spans.push(Span::styled(marker, style));
+                    }
+                    spans.push(Span::styled(content.to_owned(), text_style));
+                    lines.push(Line::from(spans));
+                }
+            }
+            lines.push(Line::default());
+        }
+        let paragraph = Paragraph::new(Text::from(lines));
+        let total_lines = paragraph.line_count(area.width);
+        let max_scroll = total_lines.saturating_sub(area.height as usize);
+        let scroll = max_scroll
+            .saturating_sub(self.history_scroll as usize)
+            .min(u16::MAX as usize) as u16;
+        frame.render_widget(paragraph.scroll((scroll, 0)), area);
+    }
+}
+
+impl Tui {
+    pub(super) fn open_conversation(&mut self) {
+        self.conversation = ConversationView::default();
+        self.screen = Screen::Conversation;
+    }
+
+    pub(super) async fn handle_conversation_event(&mut self, event: Event, harness: &impl Harness) {
+        match event {
+            Event::Key(key) => self.handle_conversation_key(key, harness).await,
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => self.conversation.scroll_history_lines(3),
+                MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
+                _ => {}
+            },
+            Event::Paste(text) if self.app.conversation.approvals.is_empty() => {
+                self.conversation.input.insert_str(text);
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_conversation_key(&mut self, key: KeyEvent, harness: &impl Harness) {
+        if key.code == KeyCode::Esc {
+            if !self.app.cancel_run() {
+                self.show_threads(harness).await;
+            }
+            return;
+        }
+
+        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.conversation.toggle_activity_details();
+            return;
+        }
+
+        if !self.app.conversation.approvals.is_empty() {
+            self.handle_approval_key(key).await;
+            return;
+        }
+
+        if key.code == KeyCode::Left
+            && key.modifiers.is_empty()
+            && self
+                .conversation
+                .input
+                .lines()
+                .iter()
+                .all(|line| line.is_empty())
+        {
+            self.show_threads(harness).await;
+            return;
+        }
+
+        if key.code == KeyCode::Enter {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.conversation.input.insert_newline();
+            } else {
+                self.submit_prompt(harness).await;
+            }
+            return;
+        }
+
+        if !self.handle_history_scroll_key(key.code) {
+            self.conversation.input.input(key);
+        }
+    }
+
+    fn handle_history_scroll_key(&mut self, key: KeyCode) -> bool {
+        let lines = match key {
+            KeyCode::PageUp => 5,
+            KeyCode::PageDown => -5,
+            _ => return false,
+        };
+        self.conversation.scroll_history_lines(lines);
+        true
+    }
+
+    async fn handle_approval_key(&mut self, key: KeyEvent) {
+        if self.handle_history_scroll_key(key.code) {
+            return;
+        }
+        let decision = match key.code {
+            KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Allow),
+            KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),
+            _ => None,
+        };
+        if let (Some(decision), Some(approval)) =
+            (decision, self.app.conversation.approvals.front())
+        {
+            let id = approval.id.clone();
+            self.app.respond_to_approval(id, decision).await;
+        }
+    }
+
+    async fn submit_prompt(&mut self, harness: &impl Harness) {
+        let prompt = self.conversation.input.lines().join("\n");
+        if self.app.submit_prompt(prompt, harness).await {
+            self.conversation.clear_prompt();
+        }
+    }
+}
+
+fn prompt_editor() -> TextArea<'static> {
+    let mut input = TextArea::default();
+    input.set_cursor_line_style(Style::default());
+    input.set_block(ratatui::widgets::Block::default());
+    input
 }
 
 fn draw_footer(
@@ -132,65 +347,6 @@ fn draw_footer(
         ])),
         area,
     );
-}
-
-fn draw_transcript(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
-    let mut lines = Vec::new();
-    for entry in &app.conversation.transcript {
-        let (text, marker, text_style) = match &entry.content {
-            TranscriptContent::User { text } => (
-                text.as_str(),
-                Some((
-                    "▎ ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            TranscriptContent::Assistant { text } => {
-                lines.extend(super::markdown::render(
-                    text,
-                    area.width,
-                    Style::default().fg(Color::DarkGray),
-                ));
-                lines.push(Line::default());
-                continue;
-            }
-            TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
-            TranscriptContent::Activity(activity) => {
-                lines.extend(render_activity(
-                    activity,
-                    area.width,
-                    app.conversation.full_activity_details,
-                ));
-                lines.push(Line::default());
-                continue;
-            }
-        };
-
-        let text = strip_ansi_escapes::strip_str(text);
-        let indent = marker.map_or("", |(marker, _)| marker);
-        for text_line in text.lines() {
-            for wrapped_line in wrap_with_indent(text_line, area.width, indent, indent) {
-                let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
-                let mut spans = Vec::new();
-                if let Some((marker, style)) = marker {
-                    spans.push(Span::styled(marker, style));
-                }
-                spans.push(Span::styled(content.to_owned(), text_style));
-                lines.push(Line::from(spans));
-            }
-        }
-        lines.push(Line::default());
-    }
-    let paragraph = Paragraph::new(Text::from(lines));
-    let total_lines = paragraph.line_count(area.width);
-    let max_scroll = total_lines.saturating_sub(area.height as usize);
-    let scroll = max_scroll
-        .saturating_sub(app.conversation.history_scroll as usize)
-        .min(u16::MAX as usize) as u16;
-    frame.render_widget(paragraph.scroll((scroll, 0)), area);
 }
 
 fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec<Line<'static>> {
