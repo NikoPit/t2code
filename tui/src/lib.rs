@@ -7,7 +7,7 @@ mod wrapping;
 #[cfg(test)]
 mod test_support;
 
-use std::{ops::ControlFlow, path::PathBuf};
+use std::{ops::ControlFlow, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use crossterm::{
@@ -19,6 +19,7 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
+use tokio::time::MissedTickBehavior;
 
 use conversation::ConversationView;
 use t2code_app::App;
@@ -36,6 +37,7 @@ struct Tui {
     screen: Screen,
     threads: ThreadListView,
     conversation: ConversationView,
+    spinner_frame: usize,
 }
 
 impl Tui {
@@ -45,7 +47,16 @@ impl Tui {
             screen: Screen::Threads,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
+            spinner_frame: 0,
         }
+    }
+
+    fn spinner_active(&self) -> bool {
+        self.screen == Screen::Conversation
+            && matches!(
+                self.app.conversation.status.as_ref(),
+                Some(status) if status.show_spinner()
+            )
     }
 
     async fn handle_terminal_event(
@@ -88,16 +99,19 @@ impl Tui {
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
     match ui.screen {
         Screen::Threads => ui.threads.draw(frame, &ui.app.threads),
-        Screen::Conversation => {
-            ui.conversation
-                .draw(frame, &ui.app.conversation, &ui.app.working_dir)
-        }
+        Screen::Conversation => ui.conversation.draw(
+            frame,
+            &ui.app.conversation,
+            &ui.app.working_dir,
+            ui.spinner_frame,
+        ),
     }
 }
 
 enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
     RunUpdate(Option<RunEvent>),
+    AnimationTick,
 }
 
 pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
@@ -125,6 +139,8 @@ async fn run_terminal(
     terminal.draw(|frame| draw(frame, &ui))?;
     ui.app.initialize(&harness).await;
     let mut input_events = EventStream::new();
+    let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
+    spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let result = async {
         loop {
@@ -133,10 +149,14 @@ async fn run_terminal(
             let event = tokio::select! {
                 input = input_events.next() => RuntimeInput::Terminal(input),
                 event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
+                _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
             };
 
             match event {
                 RuntimeInput::RunUpdate(event) => ui.apply_run_update(event),
+                RuntimeInput::AnimationTick => {
+                    ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
+                }
                 RuntimeInput::Terminal(Some(Ok(event))) => {
                     if ui.handle_terminal_event(event, &harness).await.is_break() {
                         break;
@@ -161,7 +181,6 @@ mod tests {
     use super::*;
     use crate::test_support::{apply_run_event, conversation_ui, dispatch, key, primary_text};
     use crossterm::event::KeyEvent;
-    use t2code_app::status;
     use t2code_harness::{
         HarnessThread, RunHandle, RunOutcome,
         test_support::{TestHarness, test_thread},
@@ -302,9 +321,10 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(cancel.is_cancelled());
         assert_eq!(ui.screen, Screen::Conversation);
-        let status = ui.app.conversation.status.as_ref().unwrap();
-        assert_eq!(status.text, "Cancelling run");
-        assert_eq!(status.kind, status::StatusKind::Info);
+        assert_eq!(
+            ui.app.conversation.status,
+            Some(t2code_harness::AgentStatus::Cancelling)
+        );
 
         ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Cancelled)));
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
@@ -361,7 +381,10 @@ mod tests {
         ui.conversation.input.insert_str("draft");
         ui.conversation.history_scroll = 10;
         ui.conversation.full_activity_details = true;
-        apply_run_event(&mut ui, RunEvent::Status("Working".to_owned()));
+        apply_run_event(
+            &mut ui,
+            RunEvent::Status(t2code_harness::AgentStatus::Working),
+        );
         assert_eq!(ui.conversation.history_scroll, 10);
 
         apply_run_event(

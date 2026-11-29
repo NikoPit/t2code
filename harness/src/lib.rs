@@ -115,6 +115,43 @@ pub struct FollowUpRequest {
     response: oneshot::Sender<std::result::Result<(), String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentStatus {
+    Starting,
+    Working,
+    WaitingForApproval,
+    Cancelling,
+    Cancelled,
+    Error(String),
+    Custom { text: String, show_spinner: bool },
+}
+
+impl AgentStatus {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Starting => "Starting",
+            Self::Working => "Working",
+            Self::WaitingForApproval => "Waiting for approval",
+            Self::Cancelling => "Cancelling",
+            Self::Cancelled => "Cancelled",
+            Self::Error(text) => text,
+            Self::Custom { text, .. } => text,
+        }
+    }
+
+    pub fn show_spinner(&self) -> bool {
+        match self {
+            Self::Starting | Self::Working | Self::Cancelling => true,
+            Self::WaitingForApproval | Self::Cancelled | Self::Error(_) => false,
+            Self::Custom { show_spinner, .. } => *show_spinner,
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
+
 impl FollowUpRequest {
     /// Creates a follow-up request and the receiver for its backend result.
     pub fn new(text: String) -> (Self, oneshot::Receiver<std::result::Result<(), String>>) {
@@ -130,7 +167,7 @@ impl FollowUpRequest {
 
 #[derive(Debug, Clone)]
 pub enum RunEvent {
-    Status(String),
+    Status(AgentStatus),
     ThreadIdChanged(String),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {

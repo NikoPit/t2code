@@ -1,11 +1,11 @@
 use std::{collections::VecDeque, path::PathBuf};
 
-use super::{App, status::StatusMessage};
+use super::App;
 #[cfg(test)]
 use t2code_harness::AgentActivityKind;
 use t2code_harness::{
-    AgentActivity, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, RunEvent, RunHandle,
-    RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
+    AgentActivity, AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread,
+    RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Debug, Clone)]
@@ -46,7 +46,7 @@ pub struct Conversation {
     pub current_thread: Option<HarnessThread>,
     pub transcript: Vec<TranscriptEntry>,
     pub active_run: Option<RunHandle>,
-    pub status: Option<StatusMessage>,
+    pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
 }
 
@@ -115,7 +115,9 @@ impl Conversation {
 
     fn apply_run_event(&mut self, event: RunEvent) {
         match event {
-            RunEvent::Status(status) => self.status = Some(StatusMessage::info(status)),
+            RunEvent::Status(status) => {
+                self.status = Some(status);
+            }
             RunEvent::ThreadIdChanged(id) => {
                 if let Some(thread) = &mut self.current_thread {
                     thread.id = id;
@@ -137,10 +139,10 @@ impl Conversation {
                 });
             }
             RunEvent::Diagnostic(message) => {
-                self.status = Some(StatusMessage::error(message));
+                self.status = Some(AgentStatus::Error(message));
             }
             RunEvent::ApprovalRequired(request) => {
-                self.status = None;
+                self.status = Some(AgentStatus::WaitingForApproval);
                 self.push_entry(TranscriptEntry {
                     id: format!("approval-{}", request.id),
                     content: TranscriptContent::System {
@@ -151,12 +153,15 @@ impl Conversation {
             }
             RunEvent::ApprovalResolved { id } => {
                 self.approvals.retain(|request| request.id != id);
+                if self.approvals.is_empty() && self.active_run.is_some() {
+                    self.status = Some(AgentStatus::Working);
+                }
             }
             RunEvent::Finished(outcome) => {
                 self.status = match outcome {
                     RunOutcome::Succeeded => None,
-                    RunOutcome::Failed(message) => Some(StatusMessage::error(message)),
-                    RunOutcome::Cancelled => Some(StatusMessage::info("Cancelled")),
+                    RunOutcome::Failed(message) => Some(AgentStatus::Error(message)),
+                    RunOutcome::Cancelled => Some(AgentStatus::Cancelled),
                 };
                 self.active_run = None;
                 self.approvals.clear();
@@ -167,8 +172,8 @@ impl Conversation {
     fn run_disconnected(&mut self) {
         self.active_run = None;
         self.approvals.clear();
-        self.status = Some(StatusMessage::error(
-            "Agent disconnected without reporting a result",
+        self.status = Some(AgentStatus::Error(
+            "Agent disconnected without reporting a result".to_owned(),
         ));
     }
 
@@ -182,9 +187,13 @@ impl Conversation {
         match run.respond(id.clone(), decision).await {
             Ok(()) => {
                 self.approvals.retain(|approval| approval.id != id);
-                self.status = Some(StatusMessage::info("Approval response sent"));
+                self.status = Some(if self.approvals.is_empty() {
+                    AgentStatus::Working
+                } else {
+                    AgentStatus::WaitingForApproval
+                });
             }
-            Err(error) => self.status = Some(StatusMessage::error(error.to_string())),
+            Err(error) => self.status = Some(AgentStatus::Error(error.to_string())),
         }
     }
 
@@ -215,7 +224,10 @@ impl Conversation {
 
         if self.active_run.is_some() {
             if !self.approvals.is_empty() {
-                self.status = Some(StatusMessage::info("Resolve the pending approval first"));
+                self.status = Some(AgentStatus::Custom {
+                    text: "Resolve the pending approval first".to_owned(),
+                    show_spinner: false,
+                });
                 return false;
             }
 
@@ -234,7 +246,7 @@ impl Conversation {
                     return true;
                 }
                 Err(error) => {
-                    self.status = Some(StatusMessage::error(format!(
+                    self.status = Some(AgentStatus::Error(format!(
                         "Could not send follow-up: {error}"
                     )));
                     return false;
@@ -243,13 +255,13 @@ impl Conversation {
         }
 
         self.approvals.clear();
+        self.status = Some(AgentStatus::Starting);
         self.transcript.push(TranscriptEntry {
             id: format!("local-user-{}", self.transcript.len()),
             content: TranscriptContent::User {
                 text: prompt.clone(),
             },
         });
-        self.status = Some(StatusMessage::info(format!("Sending to {}", harness.id())));
         let thread_id = self
             .current_thread
             .as_ref()
@@ -266,7 +278,9 @@ impl Conversation {
             .await
         {
             Ok(run) => self.active_run = Some(run),
-            Err(error) => self.status = Some(StatusMessage::error(error.to_string())),
+            Err(error) => {
+                self.status = Some(AgentStatus::Error(error.to_string()));
+            }
         }
         true
     }
@@ -317,7 +331,7 @@ impl App {
             return false;
         };
         run.cancel();
-        self.conversation.status = Some(StatusMessage::info("Cancelling run"));
+        self.conversation.status = Some(AgentStatus::Cancelling);
         true
     }
 }
@@ -325,7 +339,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -378,8 +391,8 @@ mod tests {
                 .await
         );
         assert_eq!(
-            app.conversation.status.as_ref().unwrap().text,
-            "Sending to test"
+            app.conversation.status.as_ref(),
+            Some(&AgentStatus::Starting)
         );
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-1".to_owned(),
@@ -438,7 +451,7 @@ mod tests {
             approvals,
             follow_ups,
         ));
-        app.apply_run_event(RunEvent::Status("Working".to_owned()));
+        app.apply_run_event(RunEvent::Status(AgentStatus::Working));
         let backend = tokio::spawn(async move {
             let request = requests.recv().await.unwrap();
             assert_eq!(request.text, "check this result");
@@ -455,7 +468,11 @@ mod tests {
             app.conversation.transcript[0].primary_text(),
             "check this result"
         );
-        assert_eq!(app.conversation.status.as_ref().unwrap().text, "Working");
+        assert_eq!(
+            app.conversation.status.as_ref(),
+            Some(&AgentStatus::Working)
+        );
+        assert!(AgentStatus::Working.show_spinner());
         assert!(harness.started_prompts.lock().unwrap().is_empty());
         drop(events);
     }
@@ -487,12 +504,12 @@ mod tests {
         );
         backend.await.unwrap();
         assert!(app.conversation.transcript.is_empty());
-        let status = app.conversation.status.as_ref().unwrap();
         assert_eq!(
-            status.text,
-            "Could not send follow-up: turn already completed"
+            app.conversation.status,
+            Some(AgentStatus::Error(
+                "Could not send follow-up: turn already completed".to_owned()
+            ))
         );
-        assert_eq!(status.kind, status::StatusKind::Error);
     }
 
     #[tokio::test]
@@ -511,7 +528,7 @@ mod tests {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
         })));
-        app.apply_run_update(Some(RunEvent::Status("Working".to_owned())));
+        app.apply_run_update(Some(RunEvent::Status(AgentStatus::Working)));
         drop(events);
 
         let event = app.next_run_event().await;
@@ -519,9 +536,12 @@ mod tests {
         app.apply_run_update(event);
         assert!(app.conversation.active_run.is_none());
         assert!(app.conversation.approvals.is_empty());
-        let status = app.conversation.status.as_ref().unwrap();
-        assert_eq!(status.text, "Agent disconnected without reporting a result");
-        assert_eq!(status.kind, status::StatusKind::Error);
+        assert_eq!(
+            app.conversation.status,
+            Some(AgentStatus::Error(
+                "Agent disconnected without reporting a result".to_owned()
+            ))
+        );
         assert!(futures_util::FutureExt::now_or_never(app.next_run_event()).is_none());
     }
 
@@ -532,9 +552,12 @@ mod tests {
             "Codex could not resume the thread".to_owned(),
         )));
 
-        let status = app.conversation.status.as_ref().unwrap();
-        assert_eq!(status.text, "Codex could not resume the thread");
-        assert_eq!(status.kind, status::StatusKind::Error);
+        assert_eq!(
+            app.conversation.status,
+            Some(AgentStatus::Error(
+                "Codex could not resume the thread".to_owned()
+            ))
+        );
         assert!(app.conversation.transcript.is_empty());
     }
 
@@ -620,6 +643,11 @@ mod tests {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
         }));
+        assert_eq!(
+            app.conversation.status.as_ref(),
+            Some(&AgentStatus::WaitingForApproval)
+        );
+        assert!(!AgentStatus::WaitingForApproval.show_spinner());
 
         app.respond_to_approval("unknown".to_owned(), ApprovalDecision::Allow)
             .await;
@@ -635,7 +663,16 @@ mod tests {
 
         assert!(app.cancel_run());
         assert!(cancel.is_cancelled());
+        assert_eq!(
+            app.conversation.status.as_ref(),
+            Some(&AgentStatus::Cancelling)
+        );
+        assert!(AgentStatus::Cancelling.show_spinner());
         app.apply_run_event(RunEvent::Finished(RunOutcome::Cancelled));
+        assert_eq!(
+            app.conversation.status.as_ref(),
+            Some(&AgentStatus::Cancelled)
+        );
         assert!(!app.cancel_run());
     }
 }

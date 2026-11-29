@@ -1,19 +1,47 @@
 use anyhow::Result;
 use std::path::PathBuf;
 
-use super::{App, status::StatusMessage};
+use super::App;
 use t2code_harness::{Harness, HarnessThread};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    Info,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadStatus {
+    pub text: String,
+    pub kind: StatusKind,
+}
+
+impl ThreadStatus {
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: StatusKind::Info,
+        }
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: StatusKind::Error,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Threads {
     pub items: Vec<HarnessThread>,
-    pub status: Option<StatusMessage>,
+    pub status: Option<ThreadStatus>,
 }
 
 impl Threads {
     pub(super) fn new() -> Self {
         Self {
-            status: Some(StatusMessage::info("Loading threads")),
+            status: Some(ThreadStatus::info("Loading threads")),
             ..Self::default()
         }
     }
@@ -37,7 +65,7 @@ fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread>
 
 impl App {
     pub async fn refresh_threads(&mut self, harness: &impl Harness) -> bool {
-        self.threads.status = Some(StatusMessage::info("Loading threads"));
+        self.threads.status = Some(ThreadStatus::info("Loading threads"));
         match harness.list_threads(&self.working_dir).await {
             Ok(items) => {
                 self.threads.items = group_threads_by_directory(items);
@@ -45,7 +73,7 @@ impl App {
                 true
             }
             Err(error) => {
-                self.threads.status = Some(StatusMessage::error(format!(
+                self.threads.status = Some(ThreadStatus::error(format!(
                     "Could not load threads: {error:#}"
                 )));
                 false
@@ -54,7 +82,7 @@ impl App {
     }
 
     pub async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
-        self.threads.status = Some(StatusMessage::info("Creating thread"));
+        self.threads.status = Some(ThreadStatus::info("Creating thread"));
         match harness.create_thread(&self.working_dir).await {
             Ok(thread) => {
                 self.conversation.open(thread, Vec::new());
@@ -62,7 +90,7 @@ impl App {
                 Ok(())
             }
             Err(error) => {
-                self.threads.status = Some(StatusMessage::error(error.to_string()));
+                self.threads.status = Some(ThreadStatus::error(error.to_string()));
                 Err(error)
             }
         }
@@ -73,7 +101,7 @@ impl App {
         thread: HarnessThread,
         harness: &impl Harness,
     ) -> Result<()> {
-        self.threads.status = Some(StatusMessage::info("Loading conversation"));
+        self.threads.status = Some(ThreadStatus::info("Loading conversation"));
         let working_dir = thread.working_dir.as_deref().unwrap_or(&self.working_dir);
         match harness.load_thread(working_dir, &thread.id).await {
             Ok(messages) => {
@@ -82,7 +110,7 @@ impl App {
                 Ok(())
             }
             Err(error) => {
-                self.threads.status = Some(StatusMessage::error(error.to_string()));
+                self.threads.status = Some(ThreadStatus::error(error.to_string()));
                 Err(error)
             }
         }
@@ -190,7 +218,7 @@ mod tests {
         assert!(app.create_thread(&create_harness).await.is_err());
         let status = app.threads.status.as_ref().unwrap();
         assert_eq!(status.text, "create failed");
-        assert_eq!(status.kind, super::super::status::StatusKind::Error);
+        assert_eq!(status.kind, StatusKind::Error);
         assert_eq!(
             app.conversation.current_thread.as_ref().unwrap().id,
             "thread-1"
@@ -205,7 +233,7 @@ mod tests {
         assert!(app.open_thread(test_thread(), &load_harness).await.is_err());
         let status = app.threads.status.as_ref().unwrap();
         assert_eq!(status.text, "load failed");
-        assert_eq!(status.kind, super::super::status::StatusKind::Error);
+        assert_eq!(status.kind, StatusKind::Error);
         assert_eq!(
             app.conversation.current_thread.as_ref().unwrap(),
             &previous_thread
@@ -219,7 +247,7 @@ mod tests {
         assert!(!app.refresh_threads(&list_harness).await);
         let status = app.threads.status.as_ref().unwrap();
         assert_eq!(status.text, "Could not load threads: list failed");
-        assert_eq!(status.kind, super::super::status::StatusKind::Error);
+        assert_eq!(status.kind, StatusKind::Error);
         assert_eq!(app.threads.items, vec![test_thread()]);
     }
 }

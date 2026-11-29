@@ -62,6 +62,7 @@ impl ConversationView {
         frame: &mut ratatui::Frame<'_>,
         conversation: &Conversation,
         working_dir: &Path,
+        spinner_frame: usize,
     ) {
         let has_approval = !conversation.approvals.is_empty();
         let status_height = u16::from(conversation.status.is_some());
@@ -92,8 +93,8 @@ impl ConversationView {
             .split(frame.area());
 
         self.draw_transcript(frame, areas[0], conversation);
-        if let Some(status) = &conversation.status {
-            super::status::draw(frame, areas[1], status);
+        if let Some(status) = conversation.status.as_ref() {
+            super::status::draw_run(frame, areas[1], status, spinner_frame);
         }
         if let Some(approval) = conversation.approvals.front() {
             frame.render_widget(
@@ -924,7 +925,10 @@ mod tests {
         use ratatui::style::Color;
 
         let mut ui = conversation_ui();
-        apply_run_event(&mut ui, RunEvent::Status("Codex is working".to_owned()));
+        apply_run_event(
+            &mut ui,
+            RunEvent::Status(t2code_harness::AgentStatus::Working),
+        );
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
@@ -932,17 +936,14 @@ mod tests {
         let status_text = (0..80)
             .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
             .collect::<String>();
-        assert!(status_text.starts_with("Codex is working"));
-        assert_eq!(
-            terminal.backend().buffer()[(0, status_y)].fg,
-            Color::DarkGray
-        );
+        assert!(status_text.starts_with("⠋ Working"));
+        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Cyan);
         assert!(
             !ui.app
                 .conversation
                 .transcript
                 .iter()
-                .any(|entry| primary_text(entry) == "Codex is working")
+                .any(|entry| primary_text(entry) == "Working")
         );
 
         apply_run_event(&mut ui, RunEvent::Diagnostic("Codex failed".to_owned()));
@@ -952,6 +953,23 @@ mod tests {
             .collect::<String>();
         assert!(status_text.starts_with("Codex failed"));
         assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Red);
+    }
+
+    #[test]
+    fn waiting_run_status_does_not_show_a_spinner() {
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::Status(t2code_harness::AgentStatus::WaitingForApproval),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+
+        let status_y = 10 - 1 - 3 - 1;
+        let status_text = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
+            .collect::<String>();
+        assert!(status_text.starts_with("Waiting for approval"));
     }
 
     #[test]

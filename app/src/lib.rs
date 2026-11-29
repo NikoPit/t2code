@@ -1,5 +1,4 @@
 pub mod conversation;
-pub mod status;
 pub mod threads;
 
 use std::path::PathBuf;

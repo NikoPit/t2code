@@ -9,7 +9,9 @@ use super::{
     events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_notification},
     session::{CodexSession, ResumeError, STARTUP_TIMEOUT, SharedClient, connect, thread_params},
 };
-use t2code_harness::{ApprovalRequest, ApprovalResponse, FollowUpRequest, RunEvent, RunRequest};
+use t2code_harness::{
+    AgentStatus, ApprovalRequest, ApprovalResponse, FollowUpRequest, RunEvent, RunRequest,
+};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -28,9 +30,7 @@ pub(super) async fn run(
     };
     if client_slot.as_mut().is_none_or(|client| !client.is_alive()) {
         client_slot.take();
-        events
-            .send(RunEvent::Status("Starting Codex".to_owned()))
-            .await?;
+        events.send(RunEvent::Status(AgentStatus::Starting)).await?;
         let client = tokio::select! {
             result = connect(&request.working_dir) => Box::new(result?) as Box<dyn CodexSession>,
             _ = cancel.cancelled() => bail!("Cancelled"),

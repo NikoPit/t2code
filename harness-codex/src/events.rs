@@ -1,6 +1,6 @@
 use codex_codes::{Notification, ServerRequest, ThreadItem, ThreadItemPayload};
 
-use t2code_harness::{AgentActivity, AgentActivityKind, RunEvent};
+use t2code_harness::{AgentActivity, AgentActivityKind, AgentStatus, RunEvent};
 
 use super::activity::{command_status, file_change_status, file_changes, mcp_output, mcp_status};
 
@@ -12,7 +12,7 @@ pub(super) enum ApprovalKind {
 
 pub(super) fn normalize_notification(notification: Notification) -> Option<RunEvent> {
     match notification {
-        Notification::TurnStarted(_) => Some(RunEvent::Status("Codex is working".to_owned())),
+        Notification::TurnStarted(_) => Some(RunEvent::Status(AgentStatus::Working)),
         Notification::AgentMessageDelta(delta) => Some(RunEvent::AssistantTextDelta {
             item_id: delta.item_id,
             delta: delta.delta,

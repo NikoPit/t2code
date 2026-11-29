@@ -212,7 +212,7 @@ mod tests {
     use super::*;
     use crate::test_support::{dispatch, mouse_scroll};
     use ratatui::{Terminal, backend::TestBackend};
-    use t2code_app::status;
+    use t2code_app::threads::ThreadStatus;
     use t2code_harness::test_support::{TestHarness, test_thread};
 
     #[tokio::test]
@@ -335,7 +335,7 @@ mod tests {
         use ratatui::style::Color;
 
         let mut ui = Tui::new(std::env::temp_dir());
-        ui.app.threads.status = Some(status::StatusMessage::error("Could not load threads"));
+        ui.app.threads.status = Some(ThreadStatus::error("Could not load threads"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
