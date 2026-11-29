@@ -1240,6 +1240,7 @@ name = "t2code-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "futures-util",
  "t2code-harness",
  "tokio",

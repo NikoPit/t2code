@@ -92,6 +92,58 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use std::path::Path;
+    use t2code_harness::test_support::{TestHarness, test_thread};
+    use t2code_harness::{Harness, RunHandle, RunRequest, ThreadMessage};
+
+    #[derive(Clone, Copy)]
+    enum Failure {
+        List,
+        Create,
+        Load,
+    }
+
+    struct FailingHarness {
+        failure: Failure,
+        inner: TestHarness,
+    }
+
+    #[async_trait]
+    impl Harness for FailingHarness {
+        fn id(&self) -> &'static str {
+            "failing-test"
+        }
+
+        async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
+            if matches!(self.failure, Failure::List) {
+                anyhow::bail!("list failed");
+            }
+            self.inner.list_threads(working_dir).await
+        }
+
+        async fn create_thread(&self, working_dir: &Path) -> Result<HarnessThread> {
+            if matches!(self.failure, Failure::Create) {
+                anyhow::bail!("create failed");
+            }
+            self.inner.create_thread(working_dir).await
+        }
+
+        async fn load_thread(
+            &self,
+            working_dir: &Path,
+            thread_id: &str,
+        ) -> Result<Vec<ThreadMessage>> {
+            if matches!(self.failure, Failure::Load) {
+                anyhow::bail!("load failed");
+            }
+            self.inner.load_thread(working_dir, thread_id).await
+        }
+
+        async fn start(&self, request: RunRequest) -> Result<RunHandle> {
+            self.inner.start(request).await
+        }
+    }
 
     fn thread(id: &str, working_dir: &str) -> HarnessThread {
         HarnessThread {
@@ -115,5 +167,59 @@ mod tests {
             .map(|thread| thread.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["first-1", "first-2", "second"]);
+    }
+
+    #[tokio::test]
+    async fn thread_operation_failures_set_error_status_and_preserve_existing_state() {
+        let mut app = App::new(PathBuf::from("workspace"));
+        app.initialize(&TestHarness::default()).await;
+        app.conversation.open(
+            test_thread(),
+            vec![ThreadMessage {
+                id: "saved-message".to_owned(),
+                content: t2code_harness::ThreadMessageContent::User {
+                    text: "keep this".to_owned(),
+                },
+            }],
+        );
+
+        let create_harness = FailingHarness {
+            failure: Failure::Create,
+            inner: TestHarness::default(),
+        };
+        assert!(app.create_thread(&create_harness).await.is_err());
+        let status = app.threads.status.as_ref().unwrap();
+        assert_eq!(status.text, "create failed");
+        assert_eq!(status.kind, super::super::status::StatusKind::Error);
+        assert_eq!(
+            app.conversation.current_thread.as_ref().unwrap().id,
+            "thread-1"
+        );
+        assert_eq!(app.conversation.transcript[0].primary_text(), "keep this");
+
+        let load_harness = FailingHarness {
+            failure: Failure::Load,
+            inner: TestHarness::default(),
+        };
+        let previous_thread = app.conversation.current_thread.as_ref().unwrap().clone();
+        assert!(app.open_thread(test_thread(), &load_harness).await.is_err());
+        let status = app.threads.status.as_ref().unwrap();
+        assert_eq!(status.text, "load failed");
+        assert_eq!(status.kind, super::super::status::StatusKind::Error);
+        assert_eq!(
+            app.conversation.current_thread.as_ref().unwrap(),
+            &previous_thread
+        );
+        assert_eq!(app.conversation.transcript[0].primary_text(), "keep this");
+
+        let list_harness = FailingHarness {
+            failure: Failure::List,
+            inner: TestHarness::default(),
+        };
+        assert!(!app.refresh_threads(&list_harness).await);
+        let status = app.threads.status.as_ref().unwrap();
+        assert_eq!(status.text, "Could not load threads: list failed");
+        assert_eq!(status.kind, super::super::status::StatusKind::Error);
+        assert_eq!(app.threads.items, vec![test_thread()]);
     }
 }

@@ -253,8 +253,11 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_codes::{CommandExecutionStatus, Thread, ThreadItem, ThreadItemPayload, UserInput};
-    use t2code_harness::ActivityStatus;
+    use codex_codes::{
+        CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, Thread, ThreadItem,
+        ThreadItemPayload, UserInput,
+    };
+    use t2code_harness::{ActivityStatus, FileChange, FileChangeKind};
 
     #[test]
     fn thread_summary_keeps_its_working_directory() {
@@ -347,5 +350,135 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn maps_saved_file_changes_to_structured_edits() {
+        let message = normalize_history_item(ThreadItem::from(ThreadItemPayload::FileChange {
+            changes: vec![
+                codex_codes::FileUpdateChange {
+                    path: "src/new.rs".to_owned(),
+                    kind: PatchChangeKind::Add,
+                    diff: "+fn main() {}".to_owned(),
+                },
+                codex_codes::FileUpdateChange {
+                    path: "src/old.rs".to_owned(),
+                    kind: PatchChangeKind::Update {
+                        move_path: Some("src/renamed.rs".to_owned()),
+                    },
+                    diff: "rename".to_owned(),
+                },
+                codex_codes::FileUpdateChange {
+                    path: "src/removed.rs".to_owned(),
+                    kind: PatchChangeKind::Delete,
+                    diff: "-old".to_owned(),
+                },
+            ],
+            id: "file-change-1".to_owned(),
+            status: PatchApplyStatus::Declined,
+        }))
+        .unwrap();
+
+        assert_eq!(
+            message.content,
+            ThreadMessageContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Denied),
+                kind: AgentActivityKind::FileChange {
+                    changes: vec![
+                        FileChange {
+                            path: "src/new.rs".to_owned(),
+                            kind: FileChangeKind::Added,
+                            diff: "+fn main() {}".to_owned(),
+                        },
+                        FileChange {
+                            path: "src/old.rs".to_owned(),
+                            kind: FileChangeKind::Renamed {
+                                to: "src/renamed.rs".to_owned(),
+                            },
+                            diff: "rename".to_owned(),
+                        },
+                        FileChange {
+                            path: "src/removed.rs".to_owned(),
+                            kind: FileChangeKind::Deleted,
+                            diff: "-old".to_owned(),
+                        },
+                    ],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn maps_saved_mcp_results_and_errors_to_activity_output() {
+        let result_item = serde_json::from_value::<ThreadItem>(serde_json::json!({
+            "id": "mcp-result",
+            "type": "mcpToolCall",
+            "server": "docs",
+            "tool": "search",
+            "arguments": {"query": "rust enum"},
+            "status": "completed",
+            "result": {
+                "content": [
+                    {"type": "text", "text": "first result"},
+                    {"type": "text", "text": "second result"}
+                ],
+                "structuredContent": {}
+            }
+        }))
+        .unwrap();
+        let result = normalize_history_item(result_item).unwrap();
+        assert_eq!(
+            result.content,
+            ThreadMessageContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::McpCall {
+                    server: "docs".to_owned(),
+                    tool: "search".to_owned(),
+                    input: serde_json::json!({"query": "rust enum"}),
+                    output: Some("first result\nsecond result".to_owned()),
+                },
+            })
+        );
+
+        let error_item = serde_json::from_value::<ThreadItem>(serde_json::json!({
+            "id": "mcp-error",
+            "type": "mcpToolCall",
+            "server": "docs",
+            "tool": "search",
+            "arguments": null,
+            "status": "failed",
+            "error": {"message": "server unavailable"}
+        }))
+        .unwrap();
+        let error = normalize_history_item(error_item).unwrap();
+        assert!(matches!(
+            error.content,
+            ThreadMessageContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Failed),
+                kind: AgentActivityKind::McpCall {
+                    output: Some(output), ..
+                },
+            }) if output == "server unavailable"
+        ));
+    }
+
+    #[test]
+    fn omits_empty_messages_and_nonconversational_history_items() {
+        let empty_message = ThreadItem::from(ThreadItemPayload::AgentMessage {
+            delivery: None,
+            id: "empty-message".to_owned(),
+            memory_citation: None,
+            moderation: None,
+            phase: None,
+            questions: None,
+            text: String::new(),
+        });
+        let plan = ThreadItem::from(ThreadItemPayload::Plan {
+            id: "plan-1".to_owned(),
+            text: "Internal plan".to_owned(),
+        });
+
+        assert!(normalize_history_item(empty_message).is_none());
+        assert!(normalize_history_item(plan).is_none());
     }
 }
