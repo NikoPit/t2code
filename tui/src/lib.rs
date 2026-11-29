@@ -1,0 +1,367 @@
+mod conversation;
+mod markdown;
+mod status;
+mod threads;
+mod wrapping;
+
+#[cfg(test)]
+mod test_support;
+
+use std::{ops::ControlFlow, path::PathBuf};
+
+use anyhow::Result;
+use crossterm::{
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
+    },
+    execute,
+};
+use futures_util::StreamExt;
+use ratatui::DefaultTerminal;
+
+use conversation::ConversationView;
+use t2code_app::App;
+use t2code_harness::{Harness, RunEvent};
+use threads::ThreadListView;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Threads,
+    Conversation,
+}
+
+struct Tui {
+    app: App,
+    screen: Screen,
+    threads: ThreadListView,
+    conversation: ConversationView,
+}
+
+impl Tui {
+    fn new(working_dir: PathBuf) -> Self {
+        Self {
+            app: App::new(working_dir),
+            screen: Screen::Threads,
+            threads: ThreadListView::default(),
+            conversation: ConversationView::default(),
+        }
+    }
+
+    async fn handle_terminal_event(
+        &mut self,
+        event: Event,
+        harness: &impl Harness,
+    ) -> ControlFlow<()> {
+        if let Event::Key(key) = &event {
+            if key.kind != KeyEventKind::Press {
+                return ControlFlow::Continue(());
+            }
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return ControlFlow::Break(());
+            }
+        }
+
+        match self.screen {
+            Screen::Threads => self.handle_threads_event(event, harness).await,
+            Screen::Conversation => self.handle_conversation_event(event, harness).await,
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn apply_run_update(&mut self, event: Option<RunEvent>) {
+        if matches!(
+            &event,
+            Some(
+                RunEvent::AssistantTextDelta { .. }
+                    | RunEvent::AssistantMessage { .. }
+                    | RunEvent::Activity { .. }
+                    | RunEvent::ApprovalRequired(_)
+            )
+        ) {
+            self.conversation.history_scroll = 0;
+        }
+        self.app.apply_run_update(event);
+    }
+}
+
+fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
+    match ui.screen {
+        Screen::Threads => ui.threads.draw(frame, &ui.app.threads),
+        Screen::Conversation => {
+            ui.conversation
+                .draw(frame, &ui.app.conversation, &ui.app.working_dir)
+        }
+    }
+}
+
+enum RuntimeInput {
+    Terminal(Option<std::result::Result<Event, std::io::Error>>),
+    RunUpdate(Option<RunEvent>),
+}
+
+pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
+    let mut terminal = ratatui::try_init()?;
+    let result = async {
+        execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+        run_terminal(&mut terminal, working_dir, harness).await
+    }
+    .await;
+    let _ = execute!(
+        std::io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
+    ratatui::restore();
+    result
+}
+
+async fn run_terminal(
+    terminal: &mut DefaultTerminal,
+    working_dir: PathBuf,
+    harness: impl Harness,
+) -> Result<()> {
+    let mut ui = Tui::new(working_dir);
+    terminal.draw(|frame| draw(frame, &ui))?;
+    ui.app.initialize(&harness).await;
+    let mut input_events = EventStream::new();
+
+    let result = async {
+        loop {
+            terminal.draw(|frame| draw(frame, &ui))?;
+
+            let event = tokio::select! {
+                input = input_events.next() => RuntimeInput::Terminal(input),
+                event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
+            };
+
+            match event {
+                RuntimeInput::RunUpdate(event) => ui.apply_run_update(event),
+                RuntimeInput::Terminal(Some(Ok(event))) => {
+                    if ui.handle_terminal_event(event, &harness).await.is_break() {
+                        break;
+                    }
+                }
+                RuntimeInput::Terminal(Some(Err(error))) => return Err(error.into()),
+                RuntimeInput::Terminal(None) => {
+                    return Err(anyhow::anyhow!("terminal input stream closed"));
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    ui.app.shutdown().await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{apply_run_event, conversation_ui, dispatch, key, primary_text};
+    use crossterm::event::KeyEvent;
+    use t2code_app::status;
+    use t2code_harness::{
+        HarnessThread, RunHandle, RunOutcome,
+        test_support::{TestHarness, test_thread},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn thread_menu_is_the_default_and_opening_a_thread_loads_its_history() {
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir());
+        assert_eq!(ui.screen, Screen::Threads);
+        ui.refresh_threads(&harness).await;
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.threads.selected, 0);
+        ui.app.threads.items.push(HarnessThread {
+            id: "thread-2".to_owned(),
+            ..test_thread()
+        });
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.threads.selected, 1);
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert_eq!(
+            ui.app.conversation.current_thread.as_ref().unwrap().id,
+            "thread-2"
+        );
+        assert_eq!(ui.app.conversation.transcript.len(), 1);
+        assert_eq!(
+            primary_text(&ui.app.conversation.transcript[0]),
+            "Saved prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn left_returns_to_threads_when_the_composer_is_empty() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+
+        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+
+        assert_eq!(ui.screen, Screen::Threads);
+    }
+
+    #[tokio::test]
+    async fn left_stays_in_the_conversation_when_the_composer_has_text() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.conversation.input.insert_str("draft");
+
+        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+    }
+
+    #[tokio::test]
+    async fn up_and_down_follow_the_grouped_thread_order() {
+        let first_dir = std::path::PathBuf::from("work/first");
+        let second_dir = std::path::PathBuf::from("work/second");
+        let first = HarnessThread {
+            id: "first-1".to_owned(),
+            name: Some("First one".to_owned()),
+            preview: String::new(),
+            working_dir: Some(first_dir.clone()),
+        };
+        let second = HarnessThread {
+            id: "second".to_owned(),
+            name: Some("Second directory".to_owned()),
+            preview: String::new(),
+            working_dir: Some(second_dir.clone()),
+        };
+        let first_again = HarnessThread {
+            id: "first-2".to_owned(),
+            name: Some("First two".to_owned()),
+            preview: String::new(),
+            working_dir: Some(first_dir),
+        };
+        let harness = TestHarness {
+            listed_threads: Some(vec![first, second, first_again]),
+            ..TestHarness::default()
+        };
+        let mut ui = Tui::new(std::env::temp_dir());
+        ui.refresh_threads(&harness).await;
+        assert_eq!(ui.app.threads.items[0].id, "first-1");
+        assert_eq!(ui.app.threads.items[1].id, "first-2");
+        assert_eq!(ui.app.threads.items[2].id, "second");
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "first-2");
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "second");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(
+            ui.app.conversation.current_thread.as_ref().unwrap().id,
+            "second"
+        );
+        assert_eq!(
+            &*harness.loaded_threads.lock().unwrap(),
+            &[(second_dir, "second".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_a_thread_opens_a_new_empty_conversation() {
+        let mut ui = Tui::new(std::env::temp_dir());
+        let harness = TestHarness::default();
+        dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
+
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert_eq!(
+            ui.app.conversation.current_thread.as_ref().unwrap().id,
+            "thread-1"
+        );
+        assert!(ui.app.conversation.transcript.is_empty());
+
+        dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["n"]);
+    }
+
+    #[tokio::test]
+    async fn escape_cancels_an_active_run_then_returns_to_threads_when_idle() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let (_events, receiver) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        ui.app.conversation.active_run = Some(RunHandle::new(receiver, cancel.clone(), approvals));
+
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(cancel.is_cancelled());
+        assert_eq!(ui.screen, Screen::Conversation);
+        let status = ui.app.conversation.status.as_ref().unwrap();
+        assert_eq!(status.text, "Cancelling run");
+        assert_eq!(status.kind, status::StatusKind::Info);
+
+        ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Cancelled)));
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+        assert_eq!(ui.app.threads.items, vec![test_thread()]);
+
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+    }
+
+    #[tokio::test]
+    async fn quit_is_global_and_shutdown_cancels_the_active_run() {
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir());
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(
+            ui.handle_terminal_event(quit.clone(), &harness)
+                .await
+                .is_break()
+        );
+        dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+
+        ui.screen = Screen::Conversation;
+        let (events, receiver) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        ui.app.conversation.active_run = Some(RunHandle::new(receiver, cancel.clone(), approvals));
+        let run_cancel = cancel.clone();
+        let producer = tokio::spawn(async move {
+            run_cancel.cancelled().await;
+            events
+                .send(RunEvent::Finished(RunOutcome::Cancelled))
+                .await
+                .unwrap();
+        });
+
+        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+        ui.app.shutdown().await;
+        producer.await.unwrap();
+        assert!(cancel.is_cancelled());
+        assert!(ui.app.conversation.active_run.is_none());
+    }
+
+    #[test]
+    fn transcript_updates_follow_output_without_resetting_display_preferences() {
+        let mut ui = conversation_ui();
+        ui.conversation.input.insert_str("draft");
+        ui.conversation.history_scroll = 10;
+        ui.conversation.full_activity_details = true;
+        apply_run_event(&mut ui, RunEvent::Status("Working".to_owned()));
+        assert_eq!(ui.conversation.history_scroll, 10);
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::AssistantTextDelta {
+                item_id: "assistant-1".to_owned(),
+                delta: "Hello".to_owned(),
+            },
+        );
+        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert!(ui.conversation.full_activity_details);
+        assert_eq!(primary_text(&ui.app.conversation.transcript[0]), "Hello");
+    }
+}

@@ -2,12 +2,12 @@ use anyhow::Result;
 use std::path::PathBuf;
 
 use super::{App, status::StatusMessage};
-use crate::harness::{Harness, HarnessThread};
+use t2code_harness::{Harness, HarnessThread};
 
 #[derive(Default)]
-pub(crate) struct Threads {
-    pub(crate) items: Vec<HarnessThread>,
-    pub(crate) status: Option<StatusMessage>,
+pub struct Threads {
+    pub items: Vec<HarnessThread>,
+    pub status: Option<StatusMessage>,
 }
 
 impl Threads {
@@ -36,7 +36,7 @@ fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread>
 }
 
 impl App {
-    pub(crate) async fn refresh_threads(&mut self, harness: &impl Harness) -> bool {
+    pub async fn refresh_threads(&mut self, harness: &impl Harness) -> bool {
         self.threads.status = Some(StatusMessage::info("Loading threads"));
         match harness.list_threads(&self.working_dir).await {
             Ok(items) => {
@@ -53,7 +53,7 @@ impl App {
         }
     }
 
-    pub(crate) async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
+    pub async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
         self.threads.status = Some(StatusMessage::info("Creating thread"));
         match harness.create_thread(&self.working_dir).await {
             Ok(thread) => {
@@ -68,7 +68,7 @@ impl App {
         }
     }
 
-    pub(crate) async fn open_thread(
+    pub async fn open_thread(
         &mut self,
         thread: HarnessThread,
         harness: &impl Harness,

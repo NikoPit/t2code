@@ -1,24 +1,24 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StatusKind {
+pub enum StatusKind {
     Info,
     Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StatusMessage {
-    pub(crate) text: String,
-    pub(crate) kind: StatusKind,
+pub struct StatusMessage {
+    pub text: String,
+    pub kind: StatusKind,
 }
 
 impl StatusMessage {
-    pub(crate) fn info(text: impl Into<String>) -> Self {
+    pub fn info(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             kind: StatusKind::Info,
         }
     }
 
-    pub(crate) fn error(text: impl Into<String>) -> Self {
+    pub fn error(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             kind: StatusKind::Error,

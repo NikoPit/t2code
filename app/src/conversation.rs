@@ -2,20 +2,20 @@ use std::{collections::VecDeque, path::PathBuf};
 
 use super::{App, status::StatusMessage};
 #[cfg(test)]
-use crate::harness::AgentActivityKind;
-use crate::harness::{
+use t2code_harness::AgentActivityKind;
+use t2code_harness::{
     AgentActivity, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, RunEvent, RunHandle,
     RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Debug, Clone)]
-pub(crate) struct TranscriptEntry {
-    pub(crate) id: String,
-    pub(crate) content: TranscriptContent,
+pub struct TranscriptEntry {
+    pub id: String,
+    pub content: TranscriptContent,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum TranscriptContent {
+pub enum TranscriptContent {
     User { text: String },
     Assistant { text: String },
     Activity(AgentActivity),
@@ -42,12 +42,12 @@ impl TranscriptEntry {
     }
 }
 
-pub(crate) struct Conversation {
-    pub(crate) current_thread: Option<HarnessThread>,
-    pub(crate) transcript: Vec<TranscriptEntry>,
-    pub(crate) active_run: Option<RunHandle>,
-    pub(crate) status: Option<StatusMessage>,
-    pub(crate) approvals: VecDeque<ApprovalRequest>,
+pub struct Conversation {
+    pub current_thread: Option<HarnessThread>,
+    pub transcript: Vec<TranscriptEntry>,
+    pub active_run: Option<RunHandle>,
+    pub status: Option<StatusMessage>,
+    pub approvals: VecDeque<ApprovalRequest>,
 }
 
 impl Conversation {
@@ -61,7 +61,7 @@ impl Conversation {
         }
     }
 
-    pub(crate) fn open(&mut self, thread: HarnessThread, messages: Vec<ThreadMessage>) {
+    pub fn open(&mut self, thread: HarnessThread, messages: Vec<ThreadMessage>) {
         self.current_thread = Some(thread);
         self.transcript = messages
             .into_iter()
@@ -244,30 +244,30 @@ impl Conversation {
 }
 
 impl App {
-    pub(crate) async fn next_run_event(&mut self) -> Option<RunEvent> {
+    pub async fn next_run_event(&mut self) -> Option<RunEvent> {
         match self.conversation.active_run.as_mut() {
             Some(run) => run.next_event().await,
             None => std::future::pending().await,
         }
     }
 
-    pub(crate) fn apply_run_update(&mut self, event: Option<RunEvent>) {
+    pub fn apply_run_update(&mut self, event: Option<RunEvent>) {
         match event {
             Some(event) => self.apply_run_event(event),
             None => self.conversation.run_disconnected(),
         }
     }
 
-    pub(crate) async fn shutdown(&mut self) {
+    pub async fn shutdown(&mut self) {
         self.conversation.shutdown().await;
     }
 
-    pub(crate) fn apply_run_event(&mut self, event: RunEvent) {
+    pub fn apply_run_event(&mut self, event: RunEvent) {
         self.conversation.apply_run_event(event);
     }
 
     /// Returns whether the prompt was accepted and appended to the transcript.
-    pub(crate) async fn submit_prompt(&mut self, prompt: String, harness: &impl Harness) -> bool {
+    pub async fn submit_prompt(&mut self, prompt: String, harness: &impl Harness) -> bool {
         let working_dir = self
             .conversation
             .current_thread
@@ -279,11 +279,11 @@ impl App {
             .await
     }
 
-    pub(crate) async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
+    pub async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
         self.conversation.respond_to_approval(id, decision).await;
     }
 
-    pub(crate) fn cancel_run(&mut self) -> bool {
+    pub fn cancel_run(&mut self) -> bool {
         let Some(run) = &self.conversation.active_run else {
             return false;
         };
@@ -296,6 +296,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status;
+    use t2code_harness::test_support::{TestHarness, test_thread};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    fn conversation_app() -> App {
+        let mut app = App::new(std::env::temp_dir());
+        app.conversation.open(test_thread(), Vec::new());
+        app
+    }
 
     #[test]
     fn opening_thread_replaces_state_with_its_saved_messages() {
@@ -322,5 +332,199 @@ mod tests {
             &screen.transcript[0].content,
             TranscriptContent::Assistant { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn prompts_append_to_the_selected_persistent_thread() {
+        let harness = TestHarness::default();
+        let mut app = conversation_app();
+        assert!(app.submit_prompt("first prompt".to_owned(), &harness).await);
+        app.apply_run_event(RunEvent::AssistantMessage {
+            item_id: "item-0".to_owned(),
+            text: "first answer".to_owned(),
+        });
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        assert!(
+            app.submit_prompt("second prompt".to_owned(), &harness)
+                .await
+        );
+        app.apply_run_event(RunEvent::AssistantMessage {
+            item_id: "item-1".to_owned(),
+            text: "second answer".to_owned(),
+        });
+        assert_eq!(app.conversation.transcript.len(), 4);
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "first prompt"
+        );
+        assert_eq!(
+            app.conversation.transcript[1].primary_text(),
+            "first answer"
+        );
+        assert_eq!(
+            app.conversation.transcript[2].primary_text(),
+            "second prompt"
+        );
+        assert_eq!(
+            app.conversation.transcript[3].primary_text(),
+            "second answer"
+        );
+        assert_eq!(
+            &*harness.started_threads.lock().unwrap(),
+            &["thread-1", "thread-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn prompts_use_the_selected_threads_working_directory() {
+        let harness = TestHarness::default();
+        let app_working_dir = std::path::PathBuf::from("workspace/startup");
+        let thread_working_dir = std::path::PathBuf::from("workspace/thread");
+        let mut app = App::new(app_working_dir);
+        let mut thread = test_thread();
+        thread.working_dir = Some(thread_working_dir.clone());
+        app.conversation.open(thread, Vec::new());
+        assert!(app.submit_prompt("hello".to_owned(), &harness).await);
+
+        assert_eq!(
+            &*harness.started_working_dirs.lock().unwrap(),
+            &[thread_working_dir]
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnected_run_clears_pending_state_and_stops_polling() {
+        let mut app = conversation_app();
+        let (events, receiver) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        app.conversation.active_run = Some(RunHandle::new(
+            receiver,
+            CancellationToken::new(),
+            approvals,
+        ));
+        app.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval-1".to_owned(),
+            description: "cargo test".to_owned(),
+        })));
+        app.apply_run_update(Some(RunEvent::Status("Working".to_owned())));
+        drop(events);
+
+        let event = app.next_run_event().await;
+        assert!(event.is_none());
+        app.apply_run_update(event);
+        assert!(app.conversation.active_run.is_none());
+        assert!(app.conversation.approvals.is_empty());
+        let status = app.conversation.status.as_ref().unwrap();
+        assert_eq!(status.text, "Agent disconnected without reporting a result");
+        assert_eq!(status.kind, status::StatusKind::Error);
+        assert!(futures_util::FutureExt::now_or_never(app.next_run_event()).is_none());
+    }
+
+    #[test]
+    fn failed_run_sets_an_error_status() {
+        let mut app = conversation_app();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Failed(
+            "Codex could not resume the thread".to_owned(),
+        )));
+
+        let status = app.conversation.status.as_ref().unwrap();
+        assert_eq!(status.text, "Codex could not resume the thread");
+        assert_eq!(status.kind, status::StatusKind::Error);
+        assert!(app.conversation.transcript.is_empty());
+    }
+
+    #[test]
+    fn assistant_deltas_append_and_final_message_replaces_the_streamed_text() {
+        let mut app = conversation_app();
+        app.apply_run_event(RunEvent::AssistantTextDelta {
+            item_id: "item-1".to_owned(),
+            delta: "partial".to_owned(),
+        });
+        app.apply_run_event(RunEvent::AssistantTextDelta {
+            item_id: "item-1".to_owned(),
+            delta: " response".to_owned(),
+        });
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "partial response"
+        );
+
+        app.apply_run_event(RunEvent::AssistantMessage {
+            item_id: "item-1".to_owned(),
+            text: "complete response".to_owned(),
+        });
+        assert_eq!(app.conversation.transcript.len(), 1);
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "complete response"
+        );
+    }
+
+    #[test]
+    fn run_can_replace_a_turnless_codex_thread_id() {
+        let mut app = conversation_app();
+        app.apply_run_event(RunEvent::ThreadIdChanged("persisted-thread".to_owned()));
+
+        assert_eq!(
+            app.conversation.current_thread.as_ref().unwrap().id,
+            "persisted-thread"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_submission_rejects_missing_threads_empty_text_and_overlapping_runs() {
+        let harness = TestHarness::default();
+        let mut app = App::new(std::env::temp_dir());
+        assert!(!app.submit_prompt("hello".to_owned(), &harness).await);
+        assert!(app.conversation.transcript.is_empty());
+
+        app.conversation.open(test_thread(), Vec::new());
+        assert!(!app.submit_prompt(" \n ".to_owned(), &harness).await);
+        assert!(app.conversation.transcript.is_empty());
+        assert!(harness.started_prompts.lock().unwrap().is_empty());
+
+        assert!(
+            app.submit_prompt("  hello\nworld  ".to_owned(), &harness)
+                .await
+        );
+        assert!(!app.submit_prompt("second".to_owned(), &harness).await);
+        assert_eq!(app.conversation.transcript.len(), 1);
+        assert_eq!(
+            app.conversation.transcript[0].primary_text(),
+            "hello\nworld"
+        );
+        assert_eq!(&*harness.started_prompts.lock().unwrap(), &["hello\nworld"]);
+    }
+
+    #[tokio::test]
+    async fn approvals_and_cancellation_work_without_terminal_input() {
+        use t2code_harness::ApprovalDecision;
+
+        let mut app = conversation_app();
+        let (_events, receiver) = mpsc::channel(1);
+        let (approvals, mut responses) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        app.conversation.active_run = Some(RunHandle::new(receiver, cancel.clone(), approvals));
+        app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval-1".to_owned(),
+            description: "cargo test".to_owned(),
+        }));
+
+        app.respond_to_approval("unknown".to_owned(), ApprovalDecision::Allow)
+            .await;
+        assert!(responses.try_recv().is_err());
+        assert_eq!(app.conversation.approvals.len(), 1);
+
+        app.respond_to_approval("approval-1".to_owned(), ApprovalDecision::Deny)
+            .await;
+        let response = responses.try_recv().unwrap();
+        assert_eq!(response.id, "approval-1");
+        assert!(matches!(response.decision, ApprovalDecision::Deny));
+        assert!(app.conversation.approvals.is_empty());
+
+        assert!(app.cancel_run());
+        assert!(cancel.is_cancelled());
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Cancelled));
+        assert!(!app.cancel_run());
     }
 }

@@ -4,7 +4,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use crate::app::status::{StatusKind, StatusMessage};
+use t2code_app::status::{StatusKind, StatusMessage};
 
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, area: Rect, status: &StatusMessage) {
     let color = match status.kind {

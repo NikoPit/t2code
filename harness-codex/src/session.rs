@@ -12,7 +12,7 @@ use codex_codes::{
 use tokio::time::timeout;
 
 use super::events::ApprovalKind;
-use crate::harness::ApprovalDecision;
+use t2code_harness::ApprovalDecision;
 
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -155,5 +155,24 @@ impl CodexSession for AsyncClient {
     async fn interrupt(&mut self, turn: &TurnInterruptParams) -> Result<()> {
         AsyncClient::turn_interrupt(self, turn).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires Codex; creates a persistent test thread but sends no model request"]
+    async fn installed_codex_accepts_a_persistent_thread() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut client = connect(directory.path()).await.unwrap();
+        let thread = client
+            .thread_start(&thread_params(directory.path()).unwrap())
+            .await
+            .unwrap();
+        assert!(!thread.thread.id.is_empty());
+        assert!(!thread.thread.ephemeral);
+        client.shutdown().await.unwrap();
     }
 }

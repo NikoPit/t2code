@@ -12,7 +12,7 @@ use codex_codes::{
 };
 use tokio::time::timeout;
 
-use crate::harness::{
+use t2code_harness::{
     AgentActivity, AgentActivityKind, HarnessThread, ThreadMessage, ThreadMessageContent,
 };
 
@@ -253,8 +253,8 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::ActivityStatus;
     use codex_codes::{CommandExecutionStatus, Thread, ThreadItem, ThreadItemPayload, UserInput};
+    use t2code_harness::ActivityStatus;
 
     #[test]
     fn thread_summary_keeps_its_working_directory() {

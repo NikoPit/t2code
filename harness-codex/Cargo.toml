@@ -1,0 +1,16 @@
+[package]
+name = "t2code-harness-codex"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+codex-codes.workspace = true
+serde_json.workspace = true
+t2code-harness.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

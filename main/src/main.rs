@@ -1,12 +1,8 @@
-mod app;
-mod harness;
-mod tui;
-
 use std::path::PathBuf;
 
 use anyhow::{Context, ensure};
 use clap::Parser;
-use harness::codex::CodexHarness;
+use t2code_harness_codex::CodexHarness;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -26,5 +22,5 @@ async fn main() -> anyhow::Result<()> {
         "{} is not a directory",
         directory.display()
     );
-    tui::run(directory, CodexHarness).await
+    t2code_tui::run(directory, CodexHarness).await
 }

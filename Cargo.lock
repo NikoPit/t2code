@@ -1229,9 +1229,53 @@ name = "t2code"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "clap",
+ "t2code-harness-codex",
+ "t2code-tui",
+ "tokio",
+]
+
+[[package]]
+name = "t2code-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "t2code-harness",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "t2code-harness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "t2code-harness-codex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
  "codex-codes",
+ "serde_json",
+ "t2code-harness",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "t2code-tui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "crossterm",
  "futures-util",
  "ratatui",
@@ -1239,7 +1283,8 @@ dependencies = [
  "serde_json",
  "strip-ansi-escapes",
  "syntect",
- "tempfile",
+ "t2code-app",
+ "t2code-harness",
  "textwrap",
  "tokio",
  "tokio-util",

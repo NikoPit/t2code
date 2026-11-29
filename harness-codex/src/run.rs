@@ -9,7 +9,7 @@ use super::{
     events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_notification},
     session::{CodexSession, ResumeError, STARTUP_TIMEOUT, connect, thread_params},
 };
-use crate::harness::{ApprovalRequest, ApprovalResponse, RunEvent, RunRequest};
+use t2code_harness::{ApprovalRequest, ApprovalResponse, RunEvent, RunRequest};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -149,8 +149,7 @@ mod tests {
     use codex_codes::ServerRequest;
     use serde_json::json;
 
-    use crate::harness::ApprovalDecision;
-    use crate::harness::codex::session::thread_params;
+    use t2code_harness::ApprovalDecision;
 
     struct FakeSession {
         messages: mpsc::UnboundedReceiver<ServerMessage>,
@@ -390,19 +389,5 @@ mod tests {
             received_events.try_recv(),
             Ok(RunEvent::ThreadIdChanged(id)) if id == "thread-created"
         ));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Codex; creates a persistent test thread but sends no model request"]
-    async fn installed_codex_accepts_a_persistent_thread() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut client = connect(directory.path()).await.unwrap();
-        let thread = client
-            .thread_start(&thread_params(directory.path()).unwrap())
-            .await
-            .unwrap();
-        assert!(!thread.thread.id.is_empty());
-        assert!(!thread.thread.ephemeral);
-        client.shutdown().await.unwrap();
     }
 }

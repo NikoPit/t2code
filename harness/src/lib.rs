@@ -1,7 +1,6 @@
-pub mod codex;
-
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
@@ -104,7 +103,8 @@ pub enum ApprovalDecision {
     Deny,
 }
 
-pub(crate) struct ApprovalResponse {
+/// An approval decision sent from a run handle to its backend.
+pub struct ApprovalResponse {
     pub id: String,
     pub decision: ApprovalDecision,
 }
@@ -149,7 +149,8 @@ pub struct RunHandle {
 }
 
 impl RunHandle {
-    pub(crate) fn new(
+    /// Creates a run handle from backend-owned channels and a cancellation token.
+    pub fn new(
         events: mpsc::Receiver<RunEvent>,
         cancel: CancellationToken,
         approvals: mpsc::Sender<ApprovalResponse>,

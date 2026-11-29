@@ -29,10 +29,21 @@
               fileset = pkgs.lib.fileset.unions [
                 ./Cargo.toml
                 ./Cargo.lock
-                ./src
+                ./main
+                ./harness
+                ./harness-codex
+                ./app
+                ./tui
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.oniguruma ];
+            cargoBuildFlags = [
+              "-p"
+              "t2code"
+            ];
+            cargoTestFlags = [ "--workspace" ];
             meta.mainProgram = "t2code";
           };
         }

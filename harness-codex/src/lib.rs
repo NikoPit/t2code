@@ -10,7 +10,9 @@ use std::path::Path;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{Harness, HarnessThread, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage};
+use t2code_harness::{
+    Harness, HarnessThread, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage,
+};
 
 #[derive(Debug, Default)]
 pub struct CodexHarness;

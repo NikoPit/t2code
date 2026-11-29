@@ -3,7 +3,7 @@ use codex_codes::{
     McpToolCallStatus as CodexMcpStatus, PatchApplyStatus, PatchChangeKind,
 };
 
-use crate::harness::{ActivityStatus, FileChange, FileChangeKind};
+use t2code_harness::{ActivityStatus, FileChange, FileChangeKind};
 
 pub(super) fn command_status(status: CodexCommandStatus) -> ActivityStatus {
     match status {

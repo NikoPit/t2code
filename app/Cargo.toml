@@ -1,0 +1,14 @@
+[package]
+name = "t2code-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+t2code-harness.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+t2code-harness = { workspace = true, features = ["test-support"] }
+tokio-util.workspace = true

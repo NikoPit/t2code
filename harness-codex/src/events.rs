@@ -1,6 +1,6 @@
 use codex_codes::{Notification, ServerRequest, ThreadItem, ThreadItemPayload};
 
-use crate::harness::{AgentActivity, AgentActivityKind, RunEvent};
+use t2code_harness::{AgentActivity, AgentActivityKind, RunEvent};
 
 use super::activity::{command_status, file_change_status, file_changes, mcp_output, mcp_status};
 
@@ -133,11 +133,11 @@ pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::{ActivityStatus, FileChange, FileChangeKind};
     use codex_codes::{
         CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, ThreadItemPayload,
     };
     use serde_json::json;
+    use t2code_harness::{ActivityStatus, FileChange, FileChangeKind};
 
     fn notification(method: &str, params: serde_json::Value) -> Notification {
         Notification::from_envelope(method, Some(params)).unwrap()

@@ -1,0 +1,11 @@
+[package]
+name = "t2code"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+t2code-harness-codex.workspace = true
+t2code-tui.workspace = true
+tokio.workspace = true

@@ -7,8 +7,8 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::threads::Threads;
-use crate::harness::{Harness, HarnessThread};
+use t2code_app::threads::Threads;
+use t2code_harness::{Harness, HarnessThread};
 
 use super::wrapping::{truncate_with_ellipsis, wrap_with_indent};
 use super::{Screen, Tui};
@@ -205,4 +205,149 @@ fn thread_title(thread: &HarnessThread) -> &str {
         .filter(|name| !name.trim().is_empty())
         .or_else(|| (!thread.preview.trim().is_empty()).then_some(thread.preview.as_str()))
         .unwrap_or("New thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{dispatch, mouse_scroll};
+    use ratatui::{Terminal, backend::TestBackend};
+    use t2code_app::status;
+    use t2code_harness::test_support::{TestHarness, test_thread};
+
+    #[tokio::test]
+    async fn mouse_wheel_moves_thread_selection() {
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir());
+        ui.app.threads.items = (0..6)
+            .map(|index| HarnessThread {
+                id: format!("thread-{index}"),
+                name: None,
+                preview: String::new(),
+                working_dir: Some(std::env::temp_dir()),
+            })
+            .collect();
+
+        dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollDown), &harness).await;
+        assert_eq!(ui.threads.selected, 3);
+
+        dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollUp), &harness).await;
+        assert_eq!(ui.threads.selected, 0);
+    }
+
+    #[test]
+    fn thread_screen_lists_threads_without_a_footer() {
+        let mut ui = Tui::new(std::env::temp_dir());
+        ui.app.threads.items.push(test_thread());
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(text.contains("Threads"));
+        assert!(text.contains("Test thread"));
+        assert!(!text.contains("select"));
+        assert!(!text.contains("enter open"));
+        assert!(!text.contains("new thread"));
+        assert!(!text.contains("ctrl+c quit"));
+        assert!(!text.contains("Ask Codex"));
+        assert!(!text.contains("shift+enter"));
+    }
+
+    #[test]
+    fn thread_list_groups_directories_with_a_blank_line_between_groups() {
+        use std::path::PathBuf;
+
+        let first_directory = PathBuf::from("work").join("first");
+        let second_directory = PathBuf::from("work").join("second");
+        let mut ui = Tui::new(std::env::temp_dir());
+        ui.app.threads.items = vec![
+            HarnessThread {
+                id: "first-1".to_owned(),
+                name: Some("First one".to_owned()),
+                preview: String::new(),
+                working_dir: Some(first_directory.clone()),
+            },
+            HarnessThread {
+                id: "second".to_owned(),
+                name: Some("Second directory".to_owned()),
+                preview: String::new(),
+                working_dir: Some(second_directory.clone()),
+            },
+            HarnessThread {
+                id: "first-2".to_owned(),
+                name: Some("First two".to_owned()),
+                preview: String::new(),
+                working_dir: Some(first_directory.clone()),
+            },
+        ];
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let rows = (0..12)
+            .map(|y| {
+                (0..80)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(rows[1], first_directory.display().to_string());
+        assert!(rows[2].contains("First one"));
+        assert!(rows[3].contains("First two"));
+        assert!(rows[4].is_empty());
+        assert_eq!(rows[5], second_directory.display().to_string());
+        assert!(rows[6].contains("Second directory"));
+    }
+
+    #[test]
+    fn long_thread_titles_use_ellipsis_without_wrapping() {
+        let mut ui = Tui::new(std::env::temp_dir());
+        ui.app.threads.items.push(HarnessThread {
+            id: "thread-1".to_owned(),
+            name: Some("I traced Ghostty. named".to_owned()),
+            preview: String::new(),
+            working_dir: Some(std::path::PathBuf::from("x")),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(13, 8)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let row_text = |row| {
+            (0..13)
+                .map(|x| terminal.backend().buffer()[(x, row)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+
+        assert_eq!(row_text(2), "  › I trac...");
+        assert!(row_text(3).is_empty());
+    }
+
+    #[test]
+    fn thread_status_is_separate_from_the_list_and_errors_are_red() {
+        use ratatui::style::Color;
+
+        let mut ui = Tui::new(std::env::temp_dir());
+        ui.app.threads.status = Some(status::StatusMessage::error("Could not load threads"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let status_y = 7;
+        let status_text = (0..80)
+            .map(|x| buffer[(x, status_y)].symbol())
+            .collect::<String>();
+        assert!(status_text.starts_with("Could not load threads"));
+        assert_eq!(buffer[(0, status_y)].fg, Color::Red);
+        let list_text = (0..80).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
+        assert!(list_text.starts_with("No threads"));
+        assert!(!list_text.contains("Could not load threads"));
+    }
 }

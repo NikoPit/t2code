@@ -8,15 +8,15 @@ use tokio_util::sync::CancellationToken;
 use super::{Harness, HarnessThread, RunHandle, RunRequest, ThreadMessage, ThreadMessageContent};
 
 #[derive(Default)]
-pub(crate) struct TestHarness {
-    pub(crate) started_threads: Mutex<Vec<String>>,
-    pub(crate) started_prompts: Mutex<Vec<String>>,
-    pub(crate) started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
-    pub(crate) loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
-    pub(crate) listed_threads: Option<Vec<HarnessThread>>,
+pub struct TestHarness {
+    pub started_threads: Mutex<Vec<String>>,
+    pub started_prompts: Mutex<Vec<String>>,
+    pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
+    pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+    pub listed_threads: Option<Vec<HarnessThread>>,
 }
 
-pub(crate) fn test_thread() -> HarnessThread {
+pub fn test_thread() -> HarnessThread {
     HarnessThread {
         id: "thread-1".to_owned(),
         name: Some("Test thread".to_owned()),
