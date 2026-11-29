@@ -1290,6 +1290,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tui-markdown",
+ "unicode-truncate",
  "unicode-width",
 ]
 

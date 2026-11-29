@@ -27,5 +27,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 ratatui-textarea = "0.9"
 tui-markdown = "0.3.13"
 serde_json = "1"
+unicode-truncate = "2"
 unicode-width = "0.2"
 tempfile = "3"

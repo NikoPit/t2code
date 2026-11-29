@@ -2,6 +2,7 @@ use ratatui::{
     style::Style,
     text::{Line, Span},
 };
+use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) fn wrap_with_indent(
@@ -41,19 +42,8 @@ pub(crate) fn ellipsis_line(text: &str, width: u16) -> String {
     if width <= 3 {
         return ".".repeat(width);
     }
-    let max_prefix_width = width - 3;
-    let mut prefix = String::new();
-    let mut prefix_width = 0;
-    for character in text.chars() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if prefix_width + character_width > max_prefix_width {
-            break;
-        }
-        prefix.push(character);
-        prefix_width += character_width;
-    }
-    prefix.push_str("...");
-    prefix
+    let (prefix, _) = text.unicode_truncate(width - 3);
+    format!("{prefix}...")
 }
 
 pub(crate) fn wrap_styled_line(
@@ -195,7 +185,51 @@ fn make_line(
 
 #[cfg(test)]
 mod tests {
-    use super::wrap_with_indent;
+    use super::{ellipsis_line, truncate_with_ellipsis, wrap_with_indent};
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn truncation_keeps_text_that_fits() {
+        for (text, width) in [("", 0), ("hello", 5), ("你好", 4), ("👨‍👩‍👧‍👦", 2)]
+        {
+            assert_eq!(truncate_with_ellipsis(text, width), text);
+        }
+    }
+
+    #[test]
+    fn truncation_respects_narrow_widths() {
+        for (width, expected) in [
+            (0, ""),
+            (1, "."),
+            (2, ".."),
+            (3, "..."),
+            (4, "a..."),
+            (7, "abcd..."),
+        ] {
+            assert_eq!(truncate_with_ellipsis("abcdefgh", width), expected);
+        }
+    }
+
+    #[test]
+    fn truncation_keeps_graphemes_whole() {
+        for (text, width, expected) in [
+            ("你好世界", 6, "你..."),
+            ("e\u{301}abcdef", 4, "e\u{301}..."),
+            ("👍🏽abcdef", 5, "👍🏽..."),
+            ("👨‍👩‍👧‍👦abcdef", 5, "👨‍👩‍👧‍👦..."),
+            ("👨‍👩‍👧‍👦abcdef", 4, "..."),
+        ] {
+            let truncated = truncate_with_ellipsis(text, width);
+            assert_eq!(truncated, expected);
+            assert!(UnicodeWidthStr::width(truncated.as_str()) <= usize::from(width));
+        }
+    }
+
+    #[test]
+    fn ellipsis_line_marks_hidden_lines_even_when_text_fits() {
+        assert_eq!(ellipsis_line("short", 8), "short...");
+        assert_eq!(ellipsis_line("", 8), "...");
+    }
 
     #[test]
     fn wrapped_lines_use_the_requested_indentation() {

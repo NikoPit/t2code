@@ -17,6 +17,7 @@ t2code-harness.workspace = true
 textwrap.workspace = true
 tokio.workspace = true
 tui-markdown.workspace = true
+unicode-truncate.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
