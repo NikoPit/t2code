@@ -493,6 +493,20 @@ mod tests {
         let list_text = (0..80).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
         assert!(list_text.starts_with("No threads"));
         assert!(!list_text.contains("Could not load threads"));
+
+        ui.app.threads.status = Some(ThreadStatus::error(
+            t2code_harness::HarnessError::ThreadInUse.to_string(),
+        ));
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let status_text = (0..80)
+            .map(|x| buffer[(x, status_y)].symbol())
+            .collect::<String>();
+        assert_eq!(
+            status_text.trim_end(),
+            "This conversation is already open in another session."
+        );
+        assert_eq!(buffer[(0, status_y)].fg, Color::Red);
     }
 
     #[test]

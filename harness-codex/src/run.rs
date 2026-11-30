@@ -6,11 +6,13 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    error,
     events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_notification},
     session::{CodexSession, ResumeError, STARTUP_TIMEOUT, SharedClient, connect, thread_params},
 };
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, ApprovalResponse, FollowUpRequest, RunEvent, RunRequest,
+    AgentStatus, ApprovalRequest, ApprovalResponse, FollowUpRequest, HarnessError, RunEvent,
+    RunRequest,
 };
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -96,7 +98,7 @@ async fn drive<C: CodexSession + ?Sized>(
         Ok(Err(ResumeError::Failed(error))) => {
             return Err(error).context("could not resume Codex thread");
         }
-        Err(_) => bail!("Codex thread resume timed out"),
+        Err(error) => return Err(error).context("Codex thread resume timed out"),
     };
     let turn_id = timeout(
         STARTUP_TIMEOUT,
@@ -126,7 +128,7 @@ async fn drive<C: CodexSession + ?Sized>(
                 let result = client
                     .steer_turn(thread_id.clone(), expected_turn_id.clone(), text.clone())
                     .await
-                    .map_err(|error| format!("{error:#}"));
+                    .map_err(error::normalize);
                 let event = match result {
                     Ok(()) => RunEvent::FollowUpAccepted { id, text },
                     Err(error) => RunEvent::FollowUpRejected { id, error },
@@ -134,7 +136,7 @@ async fn drive<C: CodexSession + ?Sized>(
                 events.send(event).await?;
             }
             message = client.next_message() => {
-                match message?.context("Codex disconnected before the run completed")? {
+                match message?.ok_or(HarnessError::Disconnected)? {
                     ServerMessage::Notification(Notification::TurnCompleted(event))
                         if event.turn.id == expected_turn_id => {
                         return match event.turn.status {
@@ -191,12 +193,13 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    use t2code_harness::{ApprovalDecision, RunHandle};
+    use t2code_harness::{ApprovalDecision, Harness, RunHandle, RunOutcome};
 
     struct FakeSession {
         messages: mpsc::UnboundedReceiver<ServerMessage>,
         approval_recorded: Option<tokio::sync::oneshot::Sender<()>>,
         steer_recorded: Option<tokio::sync::oneshot::Sender<()>>,
+        resume_error: Option<codex_codes::Error>,
         resume_without_rollout: bool,
         resumed_thread: Option<String>,
         started_thread: bool,
@@ -222,6 +225,9 @@ mod tests {
             &mut self,
             thread_id: String,
         ) -> std::result::Result<(), ResumeError> {
+            if let Some(error) = self.resume_error.take() {
+                return Err(ResumeError::Failed(error.into()));
+            }
             if self.resume_without_rollout {
                 return Err(ResumeError::NoSavedRollout);
             }
@@ -280,6 +286,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harness_reports_thread_conflicts_as_typed_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        for (conflict, expected) in [
+            ("turn", HarnessError::ThreadBusy),
+            ("writer", HarnessError::ThreadInUse),
+        ] {
+            let (_wire_tx, wire_rx) = mpsc::unbounded_channel();
+            let client: SharedClient =
+                Arc::new(tokio::sync::Mutex::new(Some(Box::new(FakeSession {
+                    messages: wire_rx,
+                    approval_recorded: None,
+                    steer_recorded: None,
+                    resume_error: Some(codex_codes::Error::JsonRpc {
+                        code: -32600,
+                        message: format!("thread thread-1 already has an active {conflict}"),
+                        data: None,
+                    }),
+                    resume_without_rollout: false,
+                    resumed_thread: None,
+                    started_thread: false,
+                    started_turn: None,
+                    started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+                    approvals: Vec::new(),
+                    steers: Vec::new(),
+                }))));
+            let harness = crate::CodexHarness { client };
+            let mut handle = harness
+                .start(RunRequest {
+                    working_dir: directory.path().to_owned(),
+                    thread_id: "thread-1".to_owned(),
+                    prompt: "hello".to_owned(),
+                })
+                .await
+                .unwrap();
+
+            let event = timeout(Duration::from_secs(1), handle.next_event())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                RunEvent::Finished(RunOutcome::Failed(error)) => assert_eq!(error, expected),
+                event => panic!("expected a typed thread conflict, received {event:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn drives_a_run_through_streaming_approval_and_completion() {
         let directory = tempfile::tempdir().unwrap();
         let (wire_tx, wire_rx) = mpsc::unbounded_channel();
@@ -324,6 +377,7 @@ mod tests {
             messages: wire_rx,
             approval_recorded: Some(approval_recorded),
             steer_recorded: None,
+            resume_error: None,
             resume_without_rollout: false,
             resumed_thread: None,
             started_thread: false,
@@ -425,6 +479,7 @@ mod tests {
             messages: wire_rx,
             approval_recorded: None,
             steer_recorded: None,
+            resume_error: None,
             resume_without_rollout: true,
             resumed_thread: None,
             started_thread: false,
@@ -488,6 +543,7 @@ mod tests {
             messages: wire_rx,
             approval_recorded: None,
             steer_recorded: None,
+            resume_error: None,
             resume_without_rollout: false,
             resumed_thread: None,
             started_thread: false,
@@ -532,6 +588,7 @@ mod tests {
             messages: wire_rx,
             approval_recorded: None,
             steer_recorded: Some(steer_recorded),
+            resume_error: None,
             resume_without_rollout: false,
             resumed_thread: None,
             started_thread: false,

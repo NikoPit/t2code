@@ -778,7 +778,9 @@ mod tests {
     };
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_app::conversation::{PendingFollowUp, TranscriptEntry};
-    use t2code_harness::{ApprovalRequest, RunEvent, RunHandle, test_support::TestHarness};
+    use t2code_harness::{
+        ApprovalRequest, HarnessError, RunEvent, RunHandle, RunOutcome, test_support::TestHarness,
+    };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
@@ -1089,6 +1091,20 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
             .collect::<String>();
         assert!(status_text.starts_with("Codex failed"));
+        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Red);
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::Finished(RunOutcome::Failed(HarnessError::ThreadBusy)),
+        );
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let status_text = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
+            .collect::<String>();
+        assert_eq!(
+            status_text.trim_end(),
+            "This conversation already has a run in progress."
+        );
         assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Red);
     }
 
@@ -1588,7 +1604,7 @@ mod tests {
             &mut ui,
             RunEvent::FollowUpRejected {
                 id: "follow-up-1".to_owned(),
-                error: "turn already completed".to_owned(),
+                error: HarnessError::Other("turn already completed".to_owned()),
             },
         );
 
@@ -1618,7 +1634,7 @@ mod tests {
             &mut ui,
             RunEvent::FollowUpRejected {
                 id: "follow-up-1".to_owned(),
-                error: "turn already completed".to_owned(),
+                error: HarnessError::Other("turn already completed".to_owned()),
             },
         );
 

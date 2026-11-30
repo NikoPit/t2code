@@ -169,7 +169,7 @@ impl Conversation {
                     .iter_mut()
                     .find(|pending| pending.id == id)
                 {
-                    pending.error = Some(error.clone());
+                    pending.error = Some(error.to_string());
                     self.status = Some(AgentStatus::Error(format!(
                         "Could not send follow-up: {error}"
                     )));
@@ -202,7 +202,7 @@ impl Conversation {
                 }
                 self.status = match outcome {
                     RunOutcome::Succeeded => None,
-                    RunOutcome::Failed(message) => Some(AgentStatus::Error(message)),
+                    RunOutcome::Failed(error) => Some(AgentStatus::Error(error.to_string())),
                     RunOutcome::Cancelled => Some(AgentStatus::Cancelled),
                 };
                 self.active_run = None;
@@ -388,6 +388,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use t2code_harness::HarnessError;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -565,7 +566,7 @@ mod tests {
         assert_eq!(app.conversation.pending_follow_ups.len(), 1);
         app.apply_run_event(RunEvent::FollowUpRejected {
             id,
-            error: "turn already completed".to_owned(),
+            error: HarnessError::Other("turn already completed".to_owned()),
         });
         assert!(app.conversation.transcript.is_empty());
         assert_eq!(
@@ -620,9 +621,9 @@ mod tests {
     #[test]
     fn failed_run_sets_an_error_status() {
         let mut app = conversation_app();
-        app.apply_run_event(RunEvent::Finished(RunOutcome::Failed(
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Failed(HarnessError::Other(
             "Codex could not resume the thread".to_owned(),
-        )));
+        ))));
 
         assert_eq!(
             app.conversation.status,
@@ -631,6 +632,47 @@ mod tests {
             ))
         );
         assert!(app.conversation.transcript.is_empty());
+    }
+
+    #[test]
+    fn busy_thread_failure_shows_a_readable_status() {
+        let mut app = conversation_app();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Failed(
+            HarnessError::ThreadBusy,
+        )));
+
+        assert_eq!(
+            app.conversation.status,
+            Some(AgentStatus::Error(
+                "This conversation already has a run in progress.".to_owned()
+            ))
+        );
+        assert!(app.conversation.active_run.is_none());
+    }
+
+    #[test]
+    fn rejected_follow_up_formats_a_known_error_in_pending_state_and_status() {
+        let mut app = conversation_app();
+        app.conversation.pending_follow_ups.push(PendingFollowUp {
+            id: "follow-up-1".to_owned(),
+            text: "please continue".to_owned(),
+            error: None,
+        });
+        app.apply_run_event(RunEvent::FollowUpRejected {
+            id: "follow-up-1".to_owned(),
+            error: HarnessError::Timeout,
+        });
+
+        assert_eq!(
+            app.conversation.pending_follow_ups[0].error.as_deref(),
+            Some("The agent did not respond in time.")
+        );
+        assert_eq!(
+            app.conversation.status,
+            Some(AgentStatus::Error(
+                "Could not send follow-up: The agent did not respond in time.".to_owned()
+            ))
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod activity;
+mod error;
 mod events;
 mod run;
 mod session;
@@ -30,15 +31,21 @@ impl Harness for CodexHarness {
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
-        threads::list(working_dir).await
+        threads::list(working_dir)
+            .await
+            .map_err(|error| error::normalize(error).into())
     }
 
     async fn create_thread(&self, working_dir: &Path) -> Result<HarnessThread> {
-        threads::create(working_dir).await
+        threads::create(working_dir)
+            .await
+            .map_err(|error| error::normalize(error).into())
     }
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
-        threads::load(working_dir, thread_id).await
+        threads::load(working_dir, thread_id)
+            .await
+            .map_err(|error| error::normalize(error).into())
     }
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle> {
@@ -61,7 +68,7 @@ impl Harness for CodexHarness {
             let outcome = match result {
                 Ok(()) => RunOutcome::Succeeded,
                 Err(_) if run_cancel.is_cancelled() => RunOutcome::Cancelled,
-                Err(error) => RunOutcome::Failed(format!("{error:#}")),
+                Err(error) => RunOutcome::Failed(error::normalize(error)),
             };
             let _ = event_tx.send(RunEvent::Finished(outcome)).await;
         });

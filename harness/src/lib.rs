@@ -1,6 +1,10 @@
+mod error;
+
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
+
+pub use error::HarnessError;
 
 use std::path::{Path, PathBuf};
 
@@ -184,7 +188,7 @@ pub enum RunEvent {
     /// The backend rejected a follow-up for the active run.
     FollowUpRejected {
         id: String,
-        error: String,
+        error: HarnessError,
     },
     Diagnostic(String),
     ApprovalRequired(ApprovalRequest),
@@ -197,7 +201,7 @@ pub enum RunEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOutcome {
     Succeeded,
-    Failed(String),
+    Failed(HarnessError),
     Cancelled,
 }
 
