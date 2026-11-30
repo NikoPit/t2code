@@ -23,8 +23,10 @@ use tokio::time::MissedTickBehavior;
 
 use conversation::ConversationView;
 use t2code_app::App;
-use t2code_harness::{Harness, RunEvent};
+use t2code_harness::{Harness, HarnessThread, RunEvent};
 use threads::ThreadListView;
+
+const INITIAL_THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -152,6 +154,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
 
 enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
+    ThreadsLoaded(Result<Vec<HarnessThread>>),
     RunUpdate(Option<RunEvent>),
     AnimationTick,
 }
@@ -179,7 +182,22 @@ async fn run_terminal(
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
     terminal.draw(|frame| draw(frame, &ui))?;
-    ui.app.initialize(&harness).await;
+    let working_dir = ui.app.working_dir.clone();
+    let initial_thread_load = async {
+        tokio::time::timeout(
+            INITIAL_THREAD_LOAD_TIMEOUT,
+            harness.list_threads(&working_dir),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "thread listing timed out after {} seconds",
+                INITIAL_THREAD_LOAD_TIMEOUT.as_secs()
+            ))
+        })
+    };
+    tokio::pin!(initial_thread_load);
+    let mut initial_thread_load_pending = true;
     let mut input_events = EventStream::new();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -190,16 +208,26 @@ async fn run_terminal(
 
             let event = tokio::select! {
                 input = input_events.next() => RuntimeInput::Terminal(input),
+                result = &mut initial_thread_load, if initial_thread_load_pending => {
+                    RuntimeInput::ThreadsLoaded(result)
+                },
                 event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
                 _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
             };
 
             match event {
+                RuntimeInput::ThreadsLoaded(result) => {
+                    initial_thread_load_pending = false;
+                    ui.app.complete_thread_refresh(result);
+                }
                 RuntimeInput::RunUpdate(event) => ui.apply_run_update(event),
                 RuntimeInput::AnimationTick => {
                     ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
                 }
                 RuntimeInput::Terminal(Some(Ok(event))) => {
+                    if initial_thread_load_pending && ui.is_thread_action_event(&event) {
+                        continue;
+                    }
                     if ui.is_thread_action_event(&event) {
                         if let Some(action) = ui.thread_action_for_event(&event) {
                             ui.execute_thread_action(action, &harness, terminal).await?;

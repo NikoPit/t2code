@@ -70,7 +70,11 @@ fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread>
 impl App {
     pub async fn refresh_threads(&mut self, harness: &impl Harness) -> bool {
         self.threads.status = Some(ThreadStatus::info("Loading threads"));
-        match harness.list_threads(&self.working_dir).await {
+        self.complete_thread_refresh(harness.list_threads(&self.working_dir).await)
+    }
+
+    pub fn complete_thread_refresh(&mut self, result: Result<Vec<HarnessThread>>) -> bool {
+        match result {
             Ok(items) => {
                 self.threads.items = group_threads_by_directory(items);
                 self.threads.status = None;
