@@ -1,8 +1,8 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{Harness, HarnessThread, RunHandle, RunRequest, ThreadMessage, ThreadMessageContent};
@@ -14,6 +14,8 @@ pub struct TestHarness {
     pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
+    pub created_thread: Option<HarnessThread>,
+    pub list_gate: Option<Arc<Semaphore>>,
 }
 
 pub fn test_thread() -> HarnessThread {
@@ -38,6 +40,9 @@ impl Harness for TestHarness {
     }
 
     async fn list_threads(&self, _: &std::path::Path) -> Result<Vec<HarnessThread>> {
+        if let Some(gate) = &self.list_gate {
+            gate.acquire().await?.forget();
+        }
         Ok(self
             .listed_threads
             .clone()
@@ -45,7 +50,7 @@ impl Harness for TestHarness {
     }
 
     async fn create_thread(&self, _: &std::path::Path) -> Result<HarnessThread> {
-        Ok(test_thread())
+        Ok(self.created_thread.clone().unwrap_or_else(test_thread))
     }
 
     async fn load_thread(

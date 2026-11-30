@@ -26,7 +26,7 @@ use t2code_app::App;
 use t2code_harness::{Harness, HarnessThread, RunEvent};
 use threads::ThreadListView;
 
-const INITIAL_THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -104,23 +104,28 @@ impl Tui {
 
     #[cfg(test)]
     fn apply_run_update(&mut self, event: Option<RunEvent>) {
-        if matches!(
-            &event,
-            Some(
-                RunEvent::AssistantTextDelta { .. }
-                    | RunEvent::AssistantMessage { .. }
-                    | RunEvent::Activity { .. }
-                    | RunEvent::FollowUpAccepted { .. }
-                    | RunEvent::ApprovalRequired(_)
-            )
-        ) {
-            self.conversation.history_scroll = 0;
-        }
-        self.app.apply_run_update(event);
-        self.restore_unconfirmed_follow_up();
+        let session_id = self.app.conversation.focused_id().expect("thread is open");
+        self.apply_session_run_update(t2code_app::conversation::RunUpdate { session_id, event });
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
+        let selection_after_id_change = if let Some(RunEvent::ThreadIdChanged(id)) = &update.event {
+            let mut selected = self.selected_thread().cloned();
+            if let Some(selected) = &mut selected
+                && let Some(current) = self
+                    .app
+                    .conversation
+                    .session(update.session_id)
+                    .and_then(|session| session.current_thread.as_ref())
+                && selected.id == current.id
+                && selected.working_dir == current.working_dir
+            {
+                selected.id.clone_from(id);
+            }
+            selected
+        } else {
+            None
+        };
         if self.app.conversation.focused_id() == Some(update.session_id)
             && matches!(
                 &update.event,
@@ -137,6 +142,9 @@ impl Tui {
         }
         self.app
             .apply_session_run_update(update.session_id, update.event);
+        if let Some(selected) = selection_after_id_change {
+            self.restore_thread_selection(Some(&selected));
+        }
         if self.app.conversation.focused_id() == Some(update.session_id) {
             self.restore_unconfirmed_follow_up();
         }
@@ -226,21 +234,7 @@ async fn run_terminal(
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
     terminal.draw(|frame| draw(frame, &ui))?;
-    let working_dir = ui.app.working_dir.clone();
-    let initial_thread_load = async {
-        tokio::time::timeout(
-            INITIAL_THREAD_LOAD_TIMEOUT,
-            harness.list_threads(&working_dir),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(anyhow::anyhow!(
-                "thread listing timed out after {} seconds",
-                INITIAL_THREAD_LOAD_TIMEOUT.as_secs()
-            ))
-        })
-    };
-    tokio::pin!(initial_thread_load);
+    let mut thread_load = Some(Box::pin(load_threads(ui.app.working_dir.clone(), &harness)));
     let mut initial_thread_load_pending = true;
     let mut input_events = EventStream::new();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
@@ -248,11 +242,18 @@ async fn run_terminal(
 
     let result = async {
         loop {
+            if ui.threads.refresh_requested && thread_load.is_none() {
+                ui.threads.refresh_requested = false;
+                ui.app.threads.status =
+                    Some(t2code_app::threads::ThreadStatus::info("Loading threads"));
+                thread_load = Some(Box::pin(load_threads(ui.app.working_dir.clone(), &harness)));
+            }
             terminal.draw(|frame| draw(frame, &ui))?;
 
             let event = tokio::select! {
                 input = input_events.next() => RuntimeInput::Terminal(input),
-                result = &mut initial_thread_load, if initial_thread_load_pending => {
+                result = async { thread_load.as_mut().expect("thread load is pending").await },
+                    if thread_load.is_some() => {
                     RuntimeInput::ThreadsLoaded(result)
                 },
                 event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
@@ -262,7 +263,8 @@ async fn run_terminal(
             match event {
                 RuntimeInput::ThreadsLoaded(result) => {
                     initial_thread_load_pending = false;
-                    ui.app.complete_thread_refresh(result);
+                    thread_load = None;
+                    ui.complete_thread_refresh(result);
                 }
                 RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
                 RuntimeInput::RunUpdate(None) => {}
@@ -293,6 +295,17 @@ async fn run_terminal(
 
     ui.app.shutdown().await;
     result
+}
+
+async fn load_threads(working_dir: PathBuf, harness: &impl Harness) -> Result<Vec<HarnessThread>> {
+    tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_threads(&working_dir))
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "thread listing timed out after {} seconds",
+                THREAD_LOAD_TIMEOUT.as_secs()
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -549,6 +562,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
 
         assert_eq!(ui.screen, Screen::Conversation);
+        assert_eq!(ui.app.threads.items, [test_thread()]);
         assert_eq!(
             ui.app
                 .conversation
@@ -571,6 +585,73 @@ mod tests {
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &["n"]);
+    }
+
+    #[tokio::test]
+    async fn new_thread_is_visible_and_interactive_while_the_backend_listing_is_pending() {
+        use futures_util::FutureExt;
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let list_gate = Arc::new(Semaphore::new(0));
+        let created = HarnessThread {
+            id: "new-thread".to_owned(),
+            name: None,
+            preview: String::new(),
+            ..test_thread()
+        };
+        let harness = TestHarness {
+            created_thread: Some(created),
+            listed_threads: Some(vec![test_thread()]),
+            list_gate: Some(list_gate.clone()),
+            ..TestHarness::default()
+        };
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        ui.complete_thread_refresh(Ok(vec![test_thread()]));
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        ui.execute_thread_action(threads::ThreadAction::Create, &harness, &mut terminal)
+            .await
+            .unwrap();
+        let session_id = ui.app.conversation.focused_id().unwrap();
+        ui.conversation.input.insert_str("first message");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        // Returning must complete before the backend is allowed to answer.
+        dispatch(&mut ui, key(KeyCode::Left), &harness)
+            .now_or_never()
+            .expect("returning waited for the backend");
+        assert_eq!(ui.screen, Screen::Threads);
+        assert!(ui.threads.refresh_requested);
+        assert_eq!(ui.selected_thread().unwrap().id, "new-thread");
+        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("first message"));
+
+        let mut refresh = Box::pin(load_threads(ui.app.working_dir.clone(), &harness));
+        assert!(refresh.as_mut().now_or_never().is_none());
+        ui.apply_session_run_update(t2code_app::conversation::RunUpdate {
+            session_id,
+            event: Some(RunEvent::ThreadIdChanged("saved-thread".to_owned())),
+        });
+        assert_eq!(ui.selected_thread().unwrap().id, "saved-thread");
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
+
+        list_gate.add_permits(1);
+        ui.complete_thread_refresh(refresh.await);
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
+        assert_eq!(ui.app.threads.items.len(), 2);
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(ui.app.conversation.focused_id(), Some(session_id));
+        assert!(harness.loaded_threads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

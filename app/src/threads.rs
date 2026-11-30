@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::path::PathBuf;
 
-use super::App;
+use super::{App, conversation::ThreadSession};
 use t2code_harness::{Harness, HarnessThread};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +49,21 @@ impl Threads {
             ..Self::default()
         }
     }
+
+    pub(super) fn upsert_session_thread(&mut self, session: &ThreadSession) {
+        let Some(thread) = &session.current_thread else {
+            return;
+        };
+        let position = self
+            .items
+            .iter()
+            .position(|thread| session.matches_thread(thread))
+            .unwrap_or(0);
+        self.items.retain(|thread| !session.matches_thread(thread));
+        self.items
+            .insert(position.min(self.items.len()), thread.clone());
+        self.items = group_threads_by_directory(std::mem::take(&mut self.items));
+    }
 }
 
 fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread> {
@@ -75,8 +90,37 @@ impl App {
 
     pub fn complete_thread_refresh(&mut self, result: Result<Vec<HarnessThread>>) -> bool {
         match result {
-            Ok(items) => {
-                self.threads.items = group_threads_by_directory(items);
+            Ok(mut items) => {
+                let mut pending = Vec::new();
+                for (session_id, session) in self.conversation.sessions_mut() {
+                    let Some(current) = &session.current_thread else {
+                        continue;
+                    };
+                    // Old IDs can still appear while Codex lists the replacement thread.
+                    items.retain(|thread| {
+                        !session.matches_thread(thread) || thread.id == current.id
+                    });
+                    if let Some(thread) = items
+                        .iter_mut()
+                        .find(|thread| session.matches_thread(thread) && thread.id == current.id)
+                    {
+                        if thread.preview.trim().is_empty() {
+                            thread.preview.clone_from(&current.preview);
+                        }
+                        session.current_thread = Some(thread.clone());
+                        session.pending_listing = false;
+                    } else if session.pending_listing {
+                        pending.push((*session_id, current.clone()));
+                    }
+                }
+                pending.sort_by_key(|(session_id, _)| std::cmp::Reverse(*session_id));
+                self.threads.items = group_threads_by_directory(
+                    pending
+                        .into_iter()
+                        .map(|(_, thread)| thread)
+                        .chain(items)
+                        .collect(),
+                );
                 self.threads.status = None;
                 true
             }
@@ -89,12 +133,22 @@ impl App {
         }
     }
 
+    pub fn open_created_thread(&mut self, thread: HarnessThread) {
+        self.conversation.open(thread, Vec::new());
+        let session = self
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open");
+        session.pending_listing = true;
+        self.threads.upsert_session_thread(session);
+        self.threads.status = None;
+    }
+
     pub async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
         self.threads.status = Some(ThreadStatus::info("Creating thread"));
         match harness.create_thread(&self.working_dir).await {
             Ok(thread) => {
-                self.conversation.open(thread, Vec::new());
-                self.threads.status = None;
+                self.open_created_thread(thread);
                 Ok(())
             }
             Err(error) => {
@@ -209,6 +263,120 @@ mod tests {
             .map(|thread| thread.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["first-1", "first-2", "second"]);
+    }
+
+    #[tokio::test]
+    async fn new_threads_survive_delayed_listings_and_use_the_first_prompt_as_preview() {
+        let harness = TestHarness {
+            listed_threads: Some(Vec::new()),
+            ..TestHarness::default()
+        };
+        let mut app = App::new(PathBuf::from("workspace"));
+        let created = thread("new-thread", "workspace");
+        app.open_created_thread(created.clone());
+        assert_eq!(app.threads.items, [created]);
+
+        assert!(
+            app.submit_prompt("  first message\nmore text  ".to_owned(), &harness)
+                .await
+        );
+        assert_eq!(app.threads.items[0].preview, "first message");
+        for _ in 0..2 {
+            assert!(app.refresh_threads(&harness).await);
+            assert_eq!(app.threads.items.len(), 1);
+            assert_eq!(app.threads.items[0].id, "new-thread");
+            assert_eq!(app.threads.items[0].preview, "first message");
+        }
+
+        let mut listed = app.threads.items[0].clone();
+        listed.name = Some("Backend title".to_owned());
+        listed.preview = "Backend preview".to_owned();
+        assert!(app.complete_thread_refresh(Ok(vec![listed.clone()])));
+        assert_eq!(app.threads.items, [listed.clone()]);
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .unwrap()
+                .current_thread
+                .as_ref(),
+            Some(&listed)
+        );
+
+        // Once listed, a later omission can represent an archived thread.
+        assert!(app.refresh_threads(&harness).await);
+        assert!(app.threads.items.is_empty());
+    }
+
+    #[test]
+    fn replacement_ids_remove_aliases_and_wait_for_the_current_id_to_be_listed() {
+        use t2code_harness::RunEvent;
+
+        let mut app = App::new(PathBuf::from("workspace"));
+        let original = thread("turnless-thread", "workspace");
+        let other_directory = thread("turnless-thread", "other-workspace");
+        app.open_created_thread(original.clone());
+        let session_id = app.conversation.focused_id().unwrap();
+        app.complete_thread_refresh(Ok(vec![original.clone(), other_directory.clone()]));
+
+        // The event can arrive after the user focuses a different conversation.
+        app.conversation.open(other_directory.clone(), Vec::new());
+        let replacement = HarnessThread {
+            id: "persisted-thread".to_owned(),
+            ..original.clone()
+        };
+        app.threads.items.push(replacement.clone());
+        app.apply_session_run_update(
+            session_id,
+            Some(RunEvent::ThreadIdChanged(replacement.id.clone())),
+        );
+        assert_eq!(
+            app.threads.items,
+            [replacement.clone(), other_directory.clone()]
+        );
+
+        app.complete_thread_refresh(Ok(vec![original.clone(), other_directory.clone()]));
+        assert_eq!(
+            app.threads.items,
+            [replacement.clone(), other_directory.clone()]
+        );
+        app.complete_thread_refresh(Ok(vec![other_directory.clone()]));
+        assert_eq!(
+            app.threads.items,
+            [replacement.clone(), other_directory.clone()]
+        );
+
+        let listed = HarnessThread {
+            name: Some("Saved title".to_owned()),
+            ..replacement
+        };
+        app.complete_thread_refresh(Ok(vec![original, listed.clone(), other_directory.clone()]));
+        assert_eq!(app.threads.items, [listed.clone(), other_directory.clone()]);
+        app.complete_thread_refresh(Ok(vec![other_directory]));
+        assert!(
+            !app.threads
+                .items
+                .iter()
+                .any(|thread| thread.id == listed.id)
+        );
+    }
+
+    #[test]
+    fn pending_threads_keep_a_stable_order_and_survive_listing_errors() {
+        let mut app = App::new(PathBuf::from("workspace"));
+        let first = thread("first", "workspace");
+        let second = thread("second", "other-workspace");
+        let third = thread("third", "workspace");
+        app.open_created_thread(first.clone());
+        app.open_created_thread(second.clone());
+        app.open_created_thread(third.clone());
+        let expected = vec![third, first, second];
+
+        for _ in 0..2 {
+            app.complete_thread_refresh(Ok(Vec::new()));
+            assert_eq!(app.threads.items, expected);
+        }
+        assert!(!app.complete_thread_refresh(Err(anyhow::anyhow!("offline"))));
+        assert_eq!(app.threads.items, expected);
     }
 
     #[tokio::test]

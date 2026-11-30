@@ -259,7 +259,7 @@ impl Tui {
     async fn handle_conversation_key(&mut self, key: KeyEvent, harness: &impl Harness) {
         if key.code == KeyCode::Esc {
             if !self.app.cancel_run() {
-                self.show_threads(harness).await;
+                self.show_threads();
             }
             return;
         }
@@ -278,7 +278,7 @@ impl Tui {
                 .iter()
                 .all(|line| line.is_empty())
         {
-            self.show_threads(harness).await;
+            self.show_threads();
             return;
         }
 

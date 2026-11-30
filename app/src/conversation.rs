@@ -63,6 +63,7 @@ impl TranscriptEntry {
 
 pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
+    pub(super) pending_listing: bool,
     pub current_thread: Option<HarnessThread>,
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
@@ -76,6 +77,7 @@ impl ThreadSession {
     fn new() -> Self {
         Self {
             thread_id_aliases: HashSet::new(),
+            pending_listing: false,
             current_thread: None,
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
@@ -110,6 +112,12 @@ impl ThreadSession {
         self.approvals.clear();
         self.pending_follow_ups.clear();
         self.status = None;
+    }
+
+    pub(super) fn matches_thread(&self, thread: &HarnessThread) -> bool {
+        self.current_thread.as_ref().is_some_and(|current| {
+            current.working_dir == thread.working_dir && self.thread_id_aliases.contains(&thread.id)
+        })
     }
 
     fn push_entry(&mut self, entry: TranscriptEntry) {
@@ -148,6 +156,7 @@ impl ThreadSession {
             RunEvent::ThreadIdChanged(id) => {
                 self.thread_id_aliases.insert(id.clone());
                 if let Some(thread) = &mut self.current_thread {
+                    self.pending_listing |= thread.id != id;
                     thread.id = id;
                 }
             }
@@ -309,6 +318,11 @@ impl ThreadSession {
 
         self.approvals.clear();
         self.status = Some(AgentStatus::Starting);
+        if let Some(thread) = &mut self.current_thread
+            && thread.preview.trim().is_empty()
+        {
+            thread.preview = prompt.lines().next().unwrap_or_default().to_owned();
+        }
         self.transcript.push(TranscriptEntry {
             id: format!("local-user-{}", self.transcript.len()),
             content: TranscriptContent::User {
@@ -377,11 +391,10 @@ impl Conversation {
     }
 
     pub fn focus_thread(&mut self, thread: &HarnessThread) -> bool {
-        let candidate = self.sessions.iter().find_map(|(id, session)| {
-            let current = session.current_thread.as_ref()?;
-            let same_directory = current.working_dir == thread.working_dir;
-            (same_directory && session.thread_id_aliases.contains(&thread.id)).then_some(*id)
-        });
+        let candidate = self
+            .sessions
+            .iter()
+            .find_map(|(id, session)| session.matches_thread(thread).then_some(*id));
         if let Some(id) = candidate {
             self.focused = Some(id);
             true
@@ -391,13 +404,15 @@ impl Conversation {
     }
 
     pub fn thread_is_running(&self, thread: &HarnessThread) -> bool {
-        self.sessions.values().any(|session| {
-            session.active_run.is_some()
-                && session.current_thread.as_ref().is_some_and(|current| {
-                    current.working_dir == thread.working_dir
-                        && session.thread_id_aliases.contains(&thread.id)
-                })
-        })
+        self.sessions
+            .values()
+            .any(|session| session.active_run.is_some() && session.matches_thread(thread))
+    }
+
+    pub(super) fn sessions_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&SessionId, &mut ThreadSession)> {
+        self.sessions.iter_mut()
     }
 
     pub fn focused_id(&self) -> Option<SessionId> {
@@ -405,7 +420,11 @@ impl Conversation {
     }
 
     pub fn focused_session(&self) -> Option<&ThreadSession> {
-        self.focused.and_then(|id| self.sessions.get(&id))
+        self.focused.and_then(|id| self.session(id))
+    }
+
+    pub fn session(&self, id: SessionId) -> Option<&ThreadSession> {
+        self.sessions.get(&id)
     }
 
     pub fn focused_session_mut(&mut self) -> Option<&mut ThreadSession> {
@@ -451,9 +470,13 @@ impl App {
         let Some(session) = self.conversation.session_mut(session_id) else {
             return;
         };
+        let thread_id_changed = matches!(event, Some(RunEvent::ThreadIdChanged(_)));
         match event {
             Some(event) => session.apply_run_event(event),
             None => session.run_disconnected(),
+        }
+        if thread_id_changed {
+            self.threads.upsert_session_thread(session);
         }
     }
 
@@ -476,9 +499,7 @@ impl App {
     }
 
     pub fn apply_run_event(&mut self, event: RunEvent) {
-        if let Some(session) = self.conversation.focused_session_mut() {
-            session.apply_run_event(event);
-        }
+        self.apply_run_update(Some(event));
     }
 
     /// Returns whether the prompt was accepted for dispatch.
@@ -493,11 +514,15 @@ impl App {
             .as_ref()
             .and_then(|thread| thread.working_dir.clone())
             .unwrap_or_else(|| self.working_dir.clone());
-        self.conversation
+        let session = self
+            .conversation
             .focused_session_mut()
-            .expect("focused session remains available")
-            .submit_prompt(working_dir, prompt, harness)
-            .await
+            .expect("focused session remains available");
+        let accepted = session.submit_prompt(working_dir, prompt, harness).await;
+        if accepted {
+            self.threads.upsert_session_thread(session);
+        }
+        accepted
     }
 
     pub async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {

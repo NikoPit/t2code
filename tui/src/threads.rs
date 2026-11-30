@@ -27,6 +27,7 @@ pub(super) enum ThreadAction {
 #[derive(Default)]
 pub(super) struct ThreadListView {
     pub(super) selected: usize,
+    pub(super) refresh_requested: bool,
 }
 
 impl ThreadListView {
@@ -223,8 +224,7 @@ impl Tui {
                     .await?;
                 match result {
                     Ok(thread) => {
-                        self.app.conversation.open(thread, Vec::new());
-                        self.app.threads.status = None;
+                        self.app.open_created_thread(thread);
                         self.open_conversation();
                     }
                     Err(error) => {
@@ -296,34 +296,47 @@ impl Tui {
         self.app.threads.items.get(self.threads.selected)
     }
 
+    #[cfg(test)]
     pub(super) async fn refresh_threads(&mut self, harness: &impl Harness) {
-        let selected_id = self
+        self.complete_thread_refresh(harness.list_threads(&self.app.working_dir).await);
+    }
+
+    pub(super) fn complete_thread_refresh(&mut self, result: anyhow::Result<Vec<HarnessThread>>) {
+        let selected = self.selected_thread().cloned();
+        if self.app.complete_thread_refresh(result) {
+            self.restore_thread_selection(selected.as_ref());
+        }
+    }
+
+    pub(super) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
+        self.threads.selected = selected
+            .and_then(|selected| {
+                self.app.threads.items.iter().position(|thread| {
+                    thread.id == selected.id && thread.working_dir == selected.working_dir
+                })
+            })
+            .unwrap_or_else(|| {
+                self.threads
+                    .selected
+                    .min(self.app.threads.items.len().saturating_sub(1))
+            });
+    }
+
+    pub(super) fn show_threads(&mut self) {
+        self.screen = Screen::Threads;
+        if let Some(current) = self
             .app
             .conversation
             .focused_session()
             .and_then(|session| session.current_thread.as_ref())
-            .map(|thread| thread.id.clone())
-            .or_else(|| self.selected_thread().map(|thread| thread.id.clone()));
-        if self.app.refresh_threads(harness).await {
-            self.threads.selected = selected_id
-                .and_then(|id| {
-                    self.app
-                        .threads
-                        .items
-                        .iter()
-                        .position(|thread| thread.id == id)
-                })
-                .unwrap_or_else(|| {
-                    self.threads
-                        .selected
-                        .min(self.app.threads.items.len().saturating_sub(1))
-                });
+            && let Some(index) = self.app.threads.items.iter().position(|thread| {
+                thread.id == current.id && thread.working_dir == current.working_dir
+            })
+        {
+            self.threads.selected = index;
         }
-    }
-
-    pub(super) async fn show_threads(&mut self, harness: &impl Harness) {
-        self.screen = Screen::Threads;
-        self.refresh_threads(harness).await;
+        self.app.threads.status = Some(ThreadStatus::info("Loading threads"));
+        self.threads.refresh_requested = true;
     }
 
     pub(super) async fn handle_threads_event(&mut self, event: Event, harness: &impl Harness) {
