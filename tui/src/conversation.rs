@@ -20,7 +20,9 @@ use t2code_harness::{
     HarnessThread,
 };
 
-use super::wrapping::{ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent};
+use super::wrapping::{
+    ACTIVITY_INDENT, ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent,
+};
 use super::{Screen, Tui};
 
 pub(super) struct ConversationView {
@@ -171,7 +173,7 @@ impl ConversationView {
                     lines.extend(super::markdown::render(
                         text,
                         area.width,
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(Color::White),
                     ));
                     lines.push(Line::default());
                     continue;
@@ -351,7 +353,6 @@ fn draw_footer(
 }
 
 fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec<Line<'static>> {
-    let marker_style = Style::default().fg(Color::DarkGray);
     let action = activity_action(activity);
     let (label, input, output) = match &activity.kind {
         AgentActivityKind::CommandExecution {
@@ -370,7 +371,7 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
         }
         AgentActivityKind::FileChange { changes } => {
             let mut heading = activity_input_line(&format!("{action} files"), action);
-            heading.spans.insert(0, Span::styled("• ", marker_style));
+            heading.spans.insert(0, Span::raw(ACTIVITY_INDENT));
             let mut lines = vec![heading];
             for change in changes {
                 let (prefix, description) = match &change.kind {
@@ -381,16 +382,22 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
                         ("Renamed", format!("{} to {to}", change.path))
                     }
                 };
+                let description = truncate_with_ellipsis(
+                    &format!("{prefix} {description}"),
+                    width.saturating_sub(2),
+                );
                 lines.push(activity_input_line(
-                    &truncate_with_ellipsis(&format!("  {prefix} {description}"), width),
-                    &format!("  {prefix}"),
+                    &format!("{ACTIVITY_INDENT}{description}"),
+                    &format!("{ACTIVITY_INDENT}{prefix}"),
                 ));
                 if show_full && !change.diff.is_empty() {
                     lines.extend(
                         change
                             .diff
                             .lines()
-                            .flat_map(|line| wrap_with_indent(line, width, "  ", "  "))
+                            .flat_map(|line| {
+                                wrap_with_indent(line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+                            })
                             .map(|line| Line::from(Span::raw(line))),
                     );
                 }
@@ -423,11 +430,11 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
         format!("{label} {input}")
     };
     let mut lines = if matches!(activity.kind, AgentActivityKind::CommandExecution { .. }) {
-        render_command_input(&input, &label, width, show_full, marker_style)
+        render_command_input(&input, &label, width, show_full)
     } else if show_full {
-        render_full_input(&heading, action, width, marker_style)
+        render_full_input(&heading, action, width)
     } else {
-        render_compact_input(&heading, action, width, marker_style)
+        render_compact_input(&heading, action, width)
     };
 
     if !output.is_empty() {
@@ -439,7 +446,12 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
         let mut output_lines = Vec::new();
         for line in output.lines() {
             if show_full {
-                output_lines.extend(wrap_with_indent(line, width, "  ", "  "));
+                output_lines.extend(wrap_with_indent(
+                    line,
+                    width,
+                    ACTIVITY_INDENT,
+                    ACTIVITY_INDENT,
+                ));
             } else {
                 output_lines.push(truncate_with_ellipsis(line, width.saturating_sub(2)));
             }
@@ -454,7 +466,7 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
         }
         lines.extend(output_lines.into_iter().map(|line| {
             Line::from(vec![
-                Span::styled("  ", output_style),
+                Span::styled(ACTIVITY_INDENT, output_style),
                 Span::styled(line, output_style),
             ])
         }));
@@ -465,7 +477,7 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
                 "lines"
             };
             lines.push(Line::from(vec![
-                Span::styled("  ", output_style),
+                Span::styled(ACTIVITY_INDENT, output_style),
                 Span::styled(
                     format!("+ {hidden_line_count} {line_label} (ctrl+t to expand)"),
                     output_style,
@@ -526,24 +538,13 @@ fn activity_input_line(input: &str, prefix: &str) -> Line<'static> {
     ])
 }
 
-fn render_compact_input(
-    input: &str,
-    prefix: &str,
-    width: u16,
-    marker_style: Style,
-) -> Vec<Line<'static>> {
-    render_compact_styled_input(
-        &activity_input_line(input, prefix),
-        width,
-        marker_style,
-        false,
-    )
+fn render_compact_input(input: &str, prefix: &str, width: u16) -> Vec<Line<'static>> {
+    render_compact_styled_input(&activity_input_line(input, prefix), width, false)
 }
 
 fn render_compact_styled_input(
     input: &Line<'_>,
     width: u16,
-    marker_style: Style,
     has_more_lines: bool,
 ) -> Vec<Line<'static>> {
     let available_width = width.saturating_sub(2);
@@ -561,7 +562,7 @@ fn render_compact_styled_input(
     };
     let content_length = visible.len() - ellipsis_length;
     let mut remaining = content_length;
-    let mut spans = vec![Span::styled("• ", marker_style)];
+    let mut spans = vec![Span::raw(ACTIVITY_INDENT)];
     for span in &input.spans {
         let length = remaining.min(span.content.len());
         if length > 0 {
@@ -586,7 +587,6 @@ fn render_command_input(
     prefix: &str,
     width: u16,
     show_full: bool,
-    marker_style: Style,
 ) -> Vec<Line<'static>> {
     let mut source_lines = highlight_shell(command);
     if source_lines.is_empty() {
@@ -602,17 +602,14 @@ fn render_command_input(
     );
 
     if !show_full {
-        return render_compact_styled_input(
-            &source_lines[0],
-            width,
-            marker_style,
-            source_lines.len() > 1,
-        );
+        return render_compact_styled_input(&source_lines[0], width, source_lines.len() > 1);
     }
     source_lines
         .iter()
         .enumerate()
-        .flat_map(|(index, line)| wrap_styled_line(line, width, index == 0, marker_style))
+        .flat_map(|(index, line)| {
+            wrap_styled_line(line, width, index == 0, (ACTIVITY_INDENT, Style::default()))
+        })
         .collect()
 }
 
@@ -651,12 +648,7 @@ fn highlight_shell(command: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn render_full_input(
-    input: &str,
-    prefix: &str,
-    width: u16,
-    marker_style: Style,
-) -> Vec<Line<'static>> {
+fn render_full_input(input: &str, prefix: &str, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for (index, input_line) in input.lines().enumerate() {
         let source = if index == 0 {
@@ -664,7 +656,12 @@ fn render_full_input(
         } else {
             Line::raw(input_line.to_owned())
         };
-        lines.extend(wrap_styled_line(&source, width, index == 0, marker_style));
+        lines.extend(wrap_styled_line(
+            &source,
+            width,
+            index == 0,
+            (ACTIVITY_INDENT, Style::default()),
+        ));
     }
     lines
 }
@@ -697,8 +694,9 @@ mod tests {
         let command = "printf '%s' \"$HOME\" | cat";
         let lines = render_activity(&command_activity(command), 80, false);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].to_string(), format!("• Ran {command}"));
-        assert_eq!(lines[0].spans[0].style.fg, Some(Color::DarkGray));
+        assert_eq!(lines[0].to_string(), format!("  Ran {command}"));
+        assert_eq!(lines[0].spans[0].content, "  ");
+        assert_eq!(lines[0].spans[0].style, Style::default());
         assert_eq!(lines[0].spans[1].content, "Ran ");
         assert_eq!(
             lines[0].spans[1].style,
@@ -768,7 +766,7 @@ mod tests {
             .join(" ");
         assert_eq!(
             text.split_whitespace().collect::<Vec<_>>().join(" "),
-            format!("• Ran {command}")
+            format!("Ran {command}")
         );
     }
 
@@ -778,12 +776,12 @@ mod tests {
         let activity = command_activity(command);
         let compact = render_activity(&activity, 80, false);
         assert_eq!(compact.len(), 1);
-        assert_eq!(compact[0].to_string(), "• Ran printf '%s' \"first...");
+        assert_eq!(compact[0].to_string(), "  Ran printf '%s' \"first...");
 
         let full = render_activity(&activity, 80, true);
         assert_eq!(
             full.iter().map(Line::to_string).collect::<Vec<_>>(),
-            ["• Ran printf '%s' \"first", "  second\"", "  echo done"]
+            ["  Ran printf '%s' \"first", "  second\"", "  echo done"]
         );
         let quoted = full[0]
             .spans
@@ -1025,7 +1023,7 @@ mod tests {
                 .to_owned()
         };
 
-        assert!(row_text(0).starts_with("• Ran command"));
+        assert!(row_text(0).starts_with("  Ran command"));
         assert!(row_text(0).ends_with("..."));
         assert!(row_text(1).contains("first output line"));
         assert!(row_text(2).contains("second output line"));
@@ -1096,6 +1094,9 @@ mod tests {
         });
         let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), " ");
+        assert_eq!(terminal.backend().buffer()[(1, 0)].symbol(), " ");
+        assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "E");
         let text = |terminal: &Terminal<TestBackend>| {
             terminal
                 .backend()
@@ -1357,7 +1358,7 @@ mod tests {
         assert_eq!(row_text(3), "▎ keep errors");
         assert!(row_text(4).is_empty());
         assert_eq!(row_text(5), "• I will inspect it.");
-        assert_eq!(buffer[(0, 5)].fg, Color::DarkGray);
+        assert_eq!(buffer[(0, 5)].fg, Color::White);
         for y in 0..4 {
             assert_eq!(buffer[(0, y)].fg, Color::Cyan);
             for x in 0..22 {

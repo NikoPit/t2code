@@ -1,4 +1,4 @@
-use super::wrapping::wrap_styled_line;
+use super::wrapping::{ASSISTANT_MARKER, wrap_styled_line};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::Line,
@@ -50,7 +50,7 @@ pub(crate) fn render(text: &str, width: u16, marker_style: Style) -> Vec<Line<'s
             &source_line,
             width,
             first_message_line,
-            marker_style,
+            (ASSISTANT_MARKER, marker_style),
         ));
     }
 

@@ -5,6 +5,9 @@ use ratatui::{
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub(crate) const ASSISTANT_MARKER: &str = "• ";
+pub(crate) const ACTIVITY_INDENT: &str = "  ";
+
 pub(crate) fn wrap_with_indent(
     text: &str,
     width: u16,
@@ -50,7 +53,7 @@ pub(crate) fn wrap_styled_line(
     source: &Line<'_>,
     width: u16,
     first_message_line: bool,
-    marker_style: Style,
+    prefix: (&str, Style),
 ) -> Vec<Line<'static>> {
     let max_width = usize::from(width).max(3);
     let mut source_chars = Vec::new();
@@ -76,7 +79,7 @@ pub(crate) fn wrap_styled_line(
 
     let mut output = Vec::new();
     let mut current = Vec::<(String, Style)>::new();
-    let mut current_width = UnicodeWidthChar::width('•').unwrap_or(1) + 1;
+    let mut current_width = UnicodeWidthStr::width(prefix.0);
     let mut has_word = false;
     let mut first_wrapped_line = first_message_line;
     let mut pending_whitespace = Vec::<(char, Style)>::new();
@@ -107,7 +110,7 @@ pub(crate) fn wrap_styled_line(
         if has_word && current_width + whitespace_width + word_width > max_width {
             output.push(make_line(
                 first_wrapped_line,
-                marker_style,
+                prefix,
                 source.style,
                 std::mem::take(&mut current),
             ));
@@ -125,7 +128,7 @@ pub(crate) fn wrap_styled_line(
             if has_word && current_width + character_width > max_width {
                 output.push(make_line(
                     first_wrapped_line,
-                    marker_style,
+                    prefix,
                     source.style,
                     std::mem::take(&mut current),
                 ));
@@ -138,12 +141,7 @@ pub(crate) fn wrap_styled_line(
         }
     }
 
-    output.push(make_line(
-        first_wrapped_line,
-        marker_style,
-        source.style,
-        current,
-    ));
+    output.push(make_line(first_wrapped_line, prefix, source.style, current));
     output
 }
 
@@ -165,15 +163,18 @@ fn append_char(output: &mut Vec<(String, Style)>, character: char, style: Style)
 
 fn make_line(
     first_message_line: bool,
-    marker_style: Style,
+    prefix: (&str, Style),
     line_style: Style,
     content: Vec<(String, Style)>,
 ) -> Line<'static> {
-    let indent = if first_message_line { "• " } else { "  " };
-    let mut spans = vec![if first_message_line {
-        Span::styled(indent.to_owned(), marker_style)
+    let (indent, style) = if first_message_line {
+        (prefix.0.to_owned(), Some(prefix.1))
     } else {
-        Span::raw(indent.to_owned())
+        (" ".repeat(UnicodeWidthStr::width(prefix.0)), None)
+    };
+    let mut spans = vec![match style {
+        Some(style) => Span::styled(indent, style),
+        None => Span::raw(indent),
     }];
     spans.extend(
         content
