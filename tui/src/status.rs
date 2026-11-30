@@ -8,14 +8,19 @@ use ratatui::{
 use t2code_app::threads::{StatusKind, ThreadStatus};
 use t2code_harness::AgentStatus;
 
-pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, area: Rect, status: &ThreadStatus) {
-    let color = match status.kind {
-        StatusKind::Info => Color::DarkGray,
-        StatusKind::Error => Color::Red,
-    };
-    frame.render_widget(
-        Paragraph::new(status.text.as_str()).style(Style::default().fg(color)),
+pub(crate) fn draw_thread(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    status: &ThreadStatus,
+    spinner_frame: usize,
+) {
+    draw_status(
+        frame,
         area,
+        &status.text,
+        status.kind == StatusKind::Error,
+        status.show_spinner(),
+        spinner_frame,
     );
 }
 
@@ -25,27 +30,42 @@ pub(crate) fn draw_run(
     status: &AgentStatus,
     spinner_frame: usize,
 ) {
-    let text_color = if status.is_error() {
+    draw_status(
+        frame,
+        area,
+        status.text(),
+        status.is_error(),
+        status.show_spinner(),
+        spinner_frame,
+    );
+}
+
+fn draw_status(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    text: &str,
+    is_error: bool,
+    show_spinner: bool,
+    spinner_frame: usize,
+) {
+    let text_color = if is_error {
         Color::Red
     } else {
         Color::DarkGray
     };
-    if status.show_spinner() {
+    if show_spinner {
         const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let spinner = SPINNER[spinner_frame % SPINNER.len()];
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(spinner, Style::default().fg(Color::Cyan)),
-                Span::styled(
-                    format!(" {}", status.text()),
-                    Style::default().fg(text_color),
-                ),
+                Span::styled(format!(" {text}"), Style::default().fg(text_color)),
             ])),
             area,
         );
     } else {
         frame.render_widget(
-            Paragraph::new(status.text()).style(Style::default().fg(text_color)),
+            Paragraph::new(text).style(Style::default().fg(text_color)),
             area,
         );
     }

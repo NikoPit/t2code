@@ -30,6 +30,10 @@ impl ThreadStatus {
             kind: StatusKind::Error,
         }
     }
+
+    pub fn show_spinner(&self) -> bool {
+        self.kind == StatusKind::Info
+    }
 }
 
 #[derive(Default)]

@@ -52,11 +52,18 @@ impl Tui {
     }
 
     fn spinner_active(&self) -> bool {
-        self.screen == Screen::Conversation
-            && matches!(
+        match self.screen {
+            Screen::Threads => self
+                .app
+                .threads
+                .status
+                .as_ref()
+                .is_some_and(|status| status.show_spinner()),
+            Screen::Conversation => matches!(
                 self.app.conversation.status.as_ref(),
                 Some(status) if status.show_spinner()
-            )
+            ),
+        }
     }
 
     async fn handle_terminal_event(
@@ -98,7 +105,7 @@ impl Tui {
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
     match ui.screen {
-        Screen::Threads => ui.threads.draw(frame, &ui.app.threads),
+        Screen::Threads => ui.threads.draw(frame, &ui.app.threads, ui.spinner_frame),
         Screen::Conversation => ui.conversation.draw(
             frame,
             &ui.app.conversation,
@@ -158,7 +165,11 @@ async fn run_terminal(
                     ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
                 }
                 RuntimeInput::Terminal(Some(Ok(event))) => {
-                    if ui.handle_terminal_event(event, &harness).await.is_break() {
+                    if ui.is_thread_action_event(&event) {
+                        if let Some(action) = ui.thread_action_for_event(&event) {
+                            ui.execute_thread_action(action, &harness, terminal).await?;
+                        }
+                    } else if ui.handle_terminal_event(event, &harness).await.is_break() {
                         break;
                     }
                 }

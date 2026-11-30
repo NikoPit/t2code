@@ -1,5 +1,8 @@
-use crossterm::event::{Event, KeyCode, MouseEventKind};
+use std::{future::Future, time::Duration};
+
+use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
 use ratatui::{
+    backend::Backend,
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
@@ -7,11 +10,16 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use t2code_app::threads::Threads;
+use t2code_app::threads::{ThreadStatus, Threads};
 use t2code_harness::{Harness, HarnessThread};
 
 use super::wrapping::{truncate_with_ellipsis, wrap_with_indent};
 use super::{Screen, Tui};
+
+pub(super) enum ThreadAction {
+    Create,
+    Open(HarnessThread),
+}
 
 #[derive(Default)]
 pub(super) struct ThreadListView {
@@ -29,7 +37,12 @@ impl ThreadListView {
         }
     }
 
-    pub(super) fn draw(&self, frame: &mut ratatui::Frame<'_>, threads: &Threads) {
+    pub(super) fn draw(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        threads: &Threads,
+        spinner_frame: usize,
+    ) {
         let areas = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -121,12 +134,137 @@ impl ThreadListView {
             areas[1],
         );
         if let Some(status) = &threads.status {
-            super::status::draw(frame, areas[2], status);
+            super::status::draw_thread(frame, areas[2], status, spinner_frame);
         }
     }
 }
 
 impl Tui {
+    pub(super) fn is_thread_action_event(&self, event: &Event) -> bool {
+        if self.screen != Screen::Threads {
+            return false;
+        }
+        let Event::Key(key) = event else {
+            return false;
+        };
+        key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Enter | KeyCode::Char('n'))
+    }
+
+    pub(super) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
+        let Event::Key(key) = event else {
+            return None;
+        };
+        match key.code {
+            KeyCode::Enter => self.selected_thread().cloned().map(ThreadAction::Open),
+            KeyCode::Char('n') => Some(ThreadAction::Create),
+            _ => None,
+        }
+    }
+
+    async fn execute_thread_action_without_redraw(
+        &mut self,
+        action: ThreadAction,
+        harness: &impl Harness,
+    ) {
+        match action {
+            ThreadAction::Create => {
+                if self.app.create_thread(harness).await.is_ok() {
+                    self.open_conversation();
+                }
+            }
+            ThreadAction::Open(thread) => {
+                if self.app.open_thread(thread, harness).await.is_ok() {
+                    self.open_conversation();
+                }
+            }
+        }
+    }
+
+    pub(super) async fn execute_thread_action<B, H>(
+        &mut self,
+        action: ThreadAction,
+        harness: &H,
+        terminal: &mut ratatui::Terminal<B>,
+    ) -> anyhow::Result<()>
+    where
+        B: Backend,
+        H: Harness,
+    {
+        match action {
+            ThreadAction::Create => {
+                self.app.threads.status = Some(ThreadStatus::info("Creating thread"));
+                let working_dir = self.app.working_dir.clone();
+                let result = self
+                    .wait_for_future_with_redraw(terminal, async {
+                        harness.create_thread(&working_dir).await
+                    })
+                    .await?;
+                match result {
+                    Ok(thread) => {
+                        self.app.conversation.open(thread, Vec::new());
+                        self.app.threads.status = None;
+                        self.open_conversation();
+                    }
+                    Err(error) => {
+                        self.app.threads.status = Some(ThreadStatus::error(error.to_string()));
+                    }
+                }
+            }
+            ThreadAction::Open(thread) => {
+                let name = thread_title(&thread);
+                self.app.threads.status = Some(ThreadStatus::info(format!("Opening {name}")));
+                let working_dir = thread
+                    .working_dir
+                    .clone()
+                    .unwrap_or_else(|| self.app.working_dir.clone());
+                let result = self
+                    .wait_for_future_with_redraw(terminal, async {
+                        harness.load_thread(&working_dir, &thread.id).await
+                    })
+                    .await?;
+                match result {
+                    Ok(messages) => {
+                        self.app.conversation.open(thread, messages);
+                        self.app.threads.status = None;
+                        self.open_conversation();
+                    }
+                    Err(error) => {
+                        self.app.threads.status = Some(ThreadStatus::error(error.to_string()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn wait_for_future_with_redraw<B, F, O>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+        future: F,
+    ) -> anyhow::Result<O>
+    where
+        B: Backend,
+        F: Future<Output = O>,
+    {
+        let mut future = Box::pin(future);
+        tokio::select! {
+            result = &mut future => Ok(result),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                loop {
+                    terminal
+                        .draw(|frame| super::draw(frame, self))
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    tokio::select! {
+                        result = &mut future => return Ok(result),
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            self.spinner_frame = self.spinner_frame.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn selected_thread(&self) -> Option<&HarnessThread> {
         self.app.threads.items.get(self.threads.selected)
     }
@@ -183,15 +321,11 @@ impl Tui {
             KeyCode::Down => self
                 .threads
                 .move_selection_down(self.app.threads.items.len()),
-            KeyCode::Enter => {
-                if let Some(thread) = self.selected_thread().cloned()
-                    && self.app.open_thread(thread, harness).await.is_ok()
-                {
-                    self.open_conversation();
+            KeyCode::Enter | KeyCode::Char('n') => {
+                if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
+                    self.execute_thread_action_without_redraw(action, harness)
+                        .await;
                 }
-            }
-            KeyCode::Char('n') if self.app.create_thread(harness).await.is_ok() => {
-                self.open_conversation();
             }
             _ => {}
         }
@@ -349,5 +483,45 @@ mod tests {
         let list_text = (0..80).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
         assert!(list_text.starts_with("No threads"));
         assert!(!list_text.contains("Could not load threads"));
+    }
+
+    #[test]
+    fn thread_loading_status_uses_the_conversation_spinner() {
+        use ratatui::style::Color;
+
+        let mut ui = Tui::new(std::env::temp_dir());
+        ui.app.threads.status = Some(ThreadStatus::info("Opening Test thread"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let status_text = (0..80).map(|x| buffer[(x, 7)].symbol()).collect::<String>();
+        assert!(status_text.starts_with("⠋ Opening Test thread"));
+        assert_eq!(buffer[(0, 7)].fg, Color::Cyan);
+    }
+
+    #[tokio::test]
+    async fn slow_thread_operation_redraws_the_list_with_a_spinner() {
+        let mut ui = Tui::new(std::env::temp_dir());
+        ui.app.threads.items.push(test_thread());
+        ui.app.threads.status = Some(ThreadStatus::info("Opening Test thread"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+
+        ui.wait_for_future_with_redraw(&mut terminal, async {
+            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        })
+        .await
+        .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let status_text = (0..80).map(|x| buffer[(x, 7)].symbol()).collect::<String>();
+        assert!(status_text.contains("Opening Test thread"));
+        assert!(
+            ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+                .iter()
+                .any(|spinner| status_text.starts_with(spinner))
+        );
+        let list_text = (0..80).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        assert!(list_text.contains("Test thread"));
     }
 }
