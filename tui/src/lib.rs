@@ -78,6 +78,12 @@ impl Tui {
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 return ControlFlow::Break(());
             }
+            if self.screen == Screen::Threads
+                && key.code == KeyCode::Char('q')
+                && key.modifiers.is_empty()
+            {
+                return ControlFlow::Break(());
+            }
         }
 
         match self.screen {
@@ -384,6 +390,22 @@ mod tests {
         producer.await.unwrap();
         assert!(cancel.is_cancelled());
         assert!(ui.app.conversation.active_run.is_none());
+    }
+
+    #[tokio::test]
+    async fn q_quits_from_the_threads_menu_only() {
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir());
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()));
+
+        assert!(
+            ui.handle_terminal_event(quit.clone(), &harness)
+                .await
+                .is_break()
+        );
+
+        ui.screen = Screen::Conversation;
+        assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
     }
 
     #[test]
