@@ -183,6 +183,8 @@ mod tests {
             name: None,
             preview: String::new(),
             working_dir: Some(PathBuf::from(working_dir)),
+            model: "unknown".to_owned(),
+            reasoning_effort: "default".to_owned(),
         }
     }
 

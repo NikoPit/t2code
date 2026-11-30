@@ -1,14 +1,14 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use codex_codes::{
-    AsyncClient, SortDirection, Thread, ThreadItem, ThreadItemPayload, ThreadItemsListCursor,
-    ThreadItemsListParams, ThreadItemsListResponse, ThreadListParams, ThreadListResponse,
-    ThreadResumeParams, ThreadSortKey,
+    AsyncClient, ModelListParams, ModelListResponse, SortDirection, Thread, ThreadItem,
+    ThreadItemPayload, ThreadItemsListCursor, ThreadItemsListParams, ThreadItemsListResponse,
+    ThreadListParams, ThreadListResponse, ThreadResumeParams, ThreadSortKey,
 };
 use tokio::time::timeout;
 
@@ -49,12 +49,7 @@ async fn list_with_client(client: &mut AsyncClient) -> Result<Vec<HarnessThread>
         )
         .await
         .context("Codex thread listing timed out")??;
-        threads.extend(
-            page.data
-                .into_iter()
-                .filter(|thread| !thread.ephemeral)
-                .map(|thread| to_summary(thread, None)),
-        );
+        threads.extend(page.data.into_iter().filter(|thread| !thread.ephemeral));
 
         match page.next_cursor {
             Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
@@ -65,7 +60,29 @@ async fn list_with_client(client: &mut AsyncClient) -> Result<Vec<HarnessThread>
         }
     }
 
-    Ok(threads)
+    let providers = threads
+        .iter()
+        .map(|thread| thread.model_provider.clone())
+        .collect::<HashSet<_>>();
+    let mut display_names_by_provider = HashMap::new();
+    for provider in providers {
+        let provider_param = (!provider.is_empty()).then_some(provider.clone());
+        if let Ok(display_names) = model_display_names(client, provider_param).await {
+            display_names_by_provider.insert(provider, display_names);
+        }
+    }
+
+    Ok(threads
+        .into_iter()
+        .map(|thread| {
+            let provider = thread.model_provider.clone();
+            let mut summary = to_summary(thread, None);
+            if let Some(display_names) = display_names_by_provider.get(&provider) {
+                summary.model = display_model_name(&summary.model, display_names);
+            }
+            summary
+        })
+        .collect())
 }
 
 pub(super) async fn create(working_dir: &Path) -> Result<HarnessThread> {
@@ -75,11 +92,72 @@ pub(super) async fn create(working_dir: &Path) -> Result<HarnessThread> {
         let response = timeout(STARTUP_TIMEOUT, client.thread_start(&params))
             .await
             .context("Codex thread creation timed out")??;
-        Ok(to_summary(response.thread, Some(working_dir)))
+        let model_provider = response.model_provider.clone();
+        let mut summary = to_summary(response.thread, Some(working_dir));
+        if summary.model == "unknown" && !response.model.trim().is_empty() {
+            summary.model = response.model;
+        }
+        let provider = (!model_provider.is_empty()).then_some(model_provider);
+        if let Ok(display_names) = model_display_names(&mut client, provider).await {
+            summary.model = display_model_name(&summary.model, &display_names);
+        }
+        if summary.reasoning_effort == "default" {
+            summary.reasoning_effort = response
+                .reasoning_effort
+                .map(|effort| effort.0)
+                .filter(|effort| !effort.trim().is_empty())
+                .unwrap_or_else(|| "default".to_owned());
+        }
+        Ok(summary)
     }
     .await;
     let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
     result
+}
+
+async fn model_display_names(
+    client: &mut AsyncClient,
+    model_provider: Option<String>,
+) -> Result<HashMap<String, String>> {
+    let mut display_names = HashMap::new();
+    let mut cursor = None;
+    let mut seen_cursors = HashSet::new();
+    loop {
+        let params = ModelListParams {
+            cursor,
+            limit: Some(PAGE_SIZE),
+            model_provider: model_provider.clone(),
+            ..Default::default()
+        };
+        let page: ModelListResponse = timeout(
+            STARTUP_TIMEOUT,
+            client.request(codex_codes::protocol::methods::MODEL_LIST, &params),
+        )
+        .await
+        .context("Codex model listing timed out")??;
+        for model in page.data {
+            if model.display_name.trim().is_empty() {
+                continue;
+            }
+            display_names.insert(model.id, model.display_name.clone());
+            display_names.insert(model.model, model.display_name);
+        }
+        match page.next_cursor {
+            Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
+                cursor = Some(next_cursor);
+            }
+            Some(_) => bail!("Codex returned a repeated model-list cursor"),
+            None => break,
+        }
+    }
+    Ok(display_names)
+}
+
+fn display_model_name(model_id: &str, display_names: &HashMap<String, String>) -> String {
+    display_names
+        .get(model_id)
+        .cloned()
+        .unwrap_or_else(|| model_id.to_owned())
 }
 
 pub(super) async fn load(working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
@@ -150,6 +228,15 @@ fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThr
             .filter(|cwd| !cwd.is_empty())
             .map(PathBuf::from)
             .or_else(|| fallback_working_dir.map(Path::to_path_buf)),
+        model: thread
+            .model
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        reasoning_effort: thread
+            .reasoning_effort
+            .map(|effort| effort.0)
+            .filter(|effort| !effort.trim().is_empty())
+            .unwrap_or_else(|| "default".to_owned()),
     }
 }
 
@@ -254,8 +341,8 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
 mod tests {
     use super::*;
     use codex_codes::{
-        CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, Thread, ThreadItem,
-        ThreadItemPayload, UserInput,
+        CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, ReasoningEffort, Thread,
+        ThreadItem, ThreadItemPayload, UserInput,
     };
     use t2code_harness::{ActivityStatus, FileChange, FileChangeKind};
 
@@ -275,6 +362,34 @@ mod tests {
         assert_eq!(
             to_summary(thread_without_cwd, Some(&working_dir)).working_dir,
             Some(working_dir)
+        );
+    }
+
+    #[test]
+    fn thread_summary_preserves_model_and_reasoning_effort() {
+        let thread = Thread {
+            model: Some("gpt-6.1-sol".to_owned()),
+            reasoning_effort: Some(ReasoningEffort("xhigh".to_owned())),
+            ..Default::default()
+        };
+
+        let summary = to_summary(thread, None);
+
+        assert_eq!(summary.model, "gpt-6.1-sol");
+        assert_eq!(summary.reasoning_effort, "xhigh");
+    }
+
+    #[test]
+    fn model_names_use_the_codex_catalog_label_and_keep_unknown_ids() {
+        let display_names = HashMap::from([("gpt-6.1-sol".to_owned(), "GPT-6.1-Sol".to_owned())]);
+
+        assert_eq!(
+            display_model_name("gpt-6.1-sol", &display_names),
+            "GPT-6.1-Sol"
+        );
+        assert_eq!(
+            display_model_name("custom-model", &display_names),
+            "custom-model"
         );
     }
 

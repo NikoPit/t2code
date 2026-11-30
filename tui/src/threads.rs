@@ -352,13 +352,15 @@ mod tests {
     #[tokio::test]
     async fn mouse_wheel_moves_thread_selection() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.items = (0..6)
             .map(|index| HarnessThread {
                 id: format!("thread-{index}"),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
+                model: "unknown".to_owned(),
+                reasoning_effort: "default".to_owned(),
             })
             .collect();
 
@@ -371,7 +373,7 @@ mod tests {
 
     #[test]
     fn thread_screen_lists_threads_without_a_footer() {
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.items.push(test_thread());
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -399,25 +401,31 @@ mod tests {
 
         let first_directory = PathBuf::from("work").join("first");
         let second_directory = PathBuf::from("work").join("second");
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.items = vec![
             HarnessThread {
                 id: "first-1".to_owned(),
                 name: Some("First one".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
+                model: "unknown".to_owned(),
+                reasoning_effort: "default".to_owned(),
             },
             HarnessThread {
                 id: "second".to_owned(),
                 name: Some("Second directory".to_owned()),
                 preview: String::new(),
                 working_dir: Some(second_directory.clone()),
+                model: "unknown".to_owned(),
+                reasoning_effort: "default".to_owned(),
             },
             HarnessThread {
                 id: "first-2".to_owned(),
                 name: Some("First two".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
+                model: "unknown".to_owned(),
+                reasoning_effort: "default".to_owned(),
             },
         ];
 
@@ -443,12 +451,14 @@ mod tests {
 
     #[test]
     fn long_thread_titles_use_ellipsis_without_wrapping() {
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.items.push(HarnessThread {
             id: "thread-1".to_owned(),
             name: Some("I traced Ghostty. named".to_owned()),
             preview: String::new(),
             working_dir: Some(std::path::PathBuf::from("x")),
+            model: "unknown".to_owned(),
+            reasoning_effort: "default".to_owned(),
         });
         let mut terminal = Terminal::new(TestBackend::new(13, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -468,7 +478,7 @@ mod tests {
     fn thread_status_is_separate_from_the_list_and_errors_are_red() {
         use ratatui::style::Color;
 
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.status = Some(ThreadStatus::error("Could not load threads"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -489,7 +499,7 @@ mod tests {
     fn thread_loading_status_uses_the_conversation_spinner() {
         use ratatui::style::Color;
 
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -502,7 +512,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_thread_operation_redraws_the_list_with_a_spinner() {
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.items.push(test_thread());
         ui.app.threads.status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();

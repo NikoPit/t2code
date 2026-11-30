@@ -21,7 +21,7 @@ pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
 }
 
 pub(super) fn conversation_ui() -> Tui {
-    let mut ui = Tui::new(std::env::temp_dir());
+    let mut ui = Tui::new(std::env::temp_dir(), "Test");
     ui.app.conversation.open(test_thread(), Vec::new());
     ui.screen = Screen::Conversation;
     ui

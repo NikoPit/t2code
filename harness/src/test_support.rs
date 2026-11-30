@@ -22,6 +22,8 @@ pub fn test_thread() -> HarnessThread {
         name: Some("Test thread".to_owned()),
         preview: "First prompt".to_owned(),
         working_dir: Some(std::env::temp_dir()),
+        model: "unknown".to_owned(),
+        reasoning_effort: "default".to_owned(),
     }
 }
 
@@ -29,6 +31,10 @@ pub fn test_thread() -> HarnessThread {
 impl Harness for TestHarness {
     fn id(&self) -> &'static str {
         "test"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Test"
     }
 
     async fn list_threads(&self, _: &std::path::Path) -> Result<Vec<HarnessThread>> {

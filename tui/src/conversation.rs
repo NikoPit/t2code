@@ -65,6 +65,7 @@ impl ConversationView {
         conversation: &Conversation,
         working_dir: &Path,
         spinner_frame: usize,
+        harness_name: &str,
     ) {
         let has_approval = !conversation.approvals.is_empty();
         let status_height = u16::from(conversation.status.is_some());
@@ -147,6 +148,7 @@ impl ConversationView {
             areas[3],
             working_dir,
             conversation.current_thread.as_ref(),
+            harness_name,
         );
     }
 
@@ -328,6 +330,7 @@ fn draw_footer(
     area: Rect,
     working_dir: &Path,
     thread: Option<&HarnessThread>,
+    harness_name: &str,
 ) {
     let separator = Style::default().fg(Color::DarkGray);
     let value = Style::default().fg(Color::White);
@@ -341,15 +344,35 @@ fn draw_footer(
         })
         .unwrap_or("New thread");
 
+    let thread_name = thread_name.to_owned();
+    let details = harness_footer(thread, harness_name);
+    let details_width = details.len().saturating_add(1).min(usize::from(area.width)) as u16;
+    let footer = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(details_width), Constraint::Min(0)])
+        .split(area);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::raw(" "),
+            Span::styled(details, value),
+        ])),
+        footer[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" · ", separator),
             Span::styled(working_dir.display().to_string(), value),
             Span::styled(" · ", separator),
-            Span::styled(thread_name.to_owned(), value),
+            Span::styled(thread_name, value),
         ])),
-        area,
+        footer[1],
     );
+}
+
+fn harness_footer(thread: Option<&HarnessThread>, harness_name: &str) -> String {
+    let model = thread.map_or("unknown", |thread| thread.model.as_str());
+    let reasoning_effort = thread.map_or("default", |thread| thread.reasoning_effort.as_str());
+    format!("{harness_name} {model} {reasoning_effort}")
 }
 
 fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec<Line<'static>> {
@@ -811,10 +834,12 @@ mod tests {
             name: Some("New thread".to_owned()),
             preview: String::new(),
             working_dir: None,
+            model: "gpt-6.1-sol".to_owned(),
+            reasoning_effort: "xhigh".to_owned(),
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, Some(&thread)))
+            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, Some(&thread), "Codex"))
             .unwrap();
 
         let text = terminal
@@ -824,20 +849,22 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.starts_with(" workspace/t2code · New thread"));
+        assert!(
+            text.starts_with(" Codex gpt-6.1-sol xhigh · workspace/t2code · New thread"),
+            "footer text: {text:?}"
+        );
 
-        let path_width = working_dir.display().to_string().len() as u16;
-        assert_eq!(terminal.backend().buffer()[(1, 0)].fg, Color::White);
+        let separator_x = " Codex gpt-6.1-sol xhigh".len() as u16;
         assert_eq!(
-            terminal.backend().buffer()[(path_width + 2, 0)].symbol(),
+            terminal.backend().buffer()[(separator_x + 1, 0)].symbol(),
             "·"
         );
         assert_eq!(
-            terminal.backend().buffer()[(path_width + 2, 0)].fg,
+            terminal.backend().buffer()[(separator_x + 1, 0)].fg,
             Color::DarkGray
         );
         assert_eq!(
-            terminal.backend().buffer()[(path_width + 4, 0)].fg,
+            terminal.backend().buffer()[(separator_x + 3, 0)].fg,
             Color::White
         );
     }
@@ -1147,15 +1174,13 @@ mod tests {
     }
 
     #[test]
-    fn conversation_footer_shows_thread_without_model() {
+    fn conversation_footer_shows_thread_and_model_metadata() {
         let mut ui = conversation_ui();
         let thread_working_dir = std::path::PathBuf::from("workspace/thread");
-        ui.app
-            .conversation
-            .current_thread
-            .as_mut()
-            .unwrap()
-            .working_dir = Some(thread_working_dir.clone());
+        let thread = ui.app.conversation.current_thread.as_mut().unwrap();
+        thread.working_dir = Some(thread_working_dir.clone());
+        thread.model = "gpt-6.1-sol".to_owned();
+        thread.reasoning_effort = "xhigh".to_owned();
         let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
@@ -1168,7 +1193,7 @@ mod tests {
             .collect::<String>();
         assert!(text.contains(&thread_working_dir.display().to_string()));
         assert!(text.contains(" · Test thread"));
-        assert!(!text.contains("model"));
+        assert!(text.contains("Test gpt-6.1-sol xhigh"));
 
         let thread = ui.app.conversation.current_thread.as_mut().unwrap();
         thread.name = None;

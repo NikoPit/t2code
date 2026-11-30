@@ -35,16 +35,18 @@ enum Screen {
 struct Tui {
     app: App,
     screen: Screen,
+    harness_name: &'static str,
     threads: ThreadListView,
     conversation: ConversationView,
     spinner_frame: usize,
 }
 
 impl Tui {
-    fn new(working_dir: PathBuf) -> Self {
+    fn new(working_dir: PathBuf, harness_name: &'static str) -> Self {
         Self {
             app: App::new(working_dir),
             screen: Screen::Threads,
+            harness_name,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
             spinner_frame: 0,
@@ -117,6 +119,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             &ui.app.conversation,
             &ui.app.working_dir,
             ui.spinner_frame,
+            ui.harness_name,
         ),
     }
 }
@@ -148,7 +151,7 @@ async fn run_terminal(
     working_dir: PathBuf,
     harness: impl Harness,
 ) -> Result<()> {
-    let mut ui = Tui::new(working_dir);
+    let mut ui = Tui::new(working_dir, harness.display_name());
     terminal.draw(|frame| draw(frame, &ui))?;
     ui.app.initialize(&harness).await;
     let mut input_events = EventStream::new();
@@ -208,7 +211,7 @@ mod tests {
     #[tokio::test]
     async fn thread_menu_is_the_default_and_opening_a_thread_loads_its_history() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         assert_eq!(ui.screen, Screen::Threads);
         ui.refresh_threads(&harness).await;
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
@@ -265,24 +268,30 @@ mod tests {
             name: Some("First one".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir.clone()),
+            model: "unknown".to_owned(),
+            reasoning_effort: "default".to_owned(),
         };
         let second = HarnessThread {
             id: "second".to_owned(),
             name: Some("Second directory".to_owned()),
             preview: String::new(),
             working_dir: Some(second_dir.clone()),
+            model: "unknown".to_owned(),
+            reasoning_effort: "default".to_owned(),
         };
         let first_again = HarnessThread {
             id: "first-2".to_owned(),
             name: Some("First two".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir),
+            model: "unknown".to_owned(),
+            reasoning_effort: "default".to_owned(),
         };
         let harness = TestHarness {
             listed_threads: Some(vec![first, second, first_again]),
             ..TestHarness::default()
         };
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.refresh_threads(&harness).await;
         assert_eq!(ui.app.threads.items[0].id, "first-1");
         assert_eq!(ui.app.threads.items[1].id, "first-2");
@@ -305,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn creating_a_thread_opens_a_new_empty_conversation() {
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         let harness = TestHarness::default();
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
 
@@ -355,7 +364,7 @@ mod tests {
     #[tokio::test]
     async fn quit_is_global_and_shutdown_cancels_the_active_run() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(
             ui.handle_terminal_event(quit.clone(), &harness)
@@ -395,7 +404,7 @@ mod tests {
     #[tokio::test]
     async fn q_quits_from_the_threads_menu_only() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()));
 
         assert!(

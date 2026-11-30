@@ -358,6 +358,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: None,
+                model: "unknown".to_owned(),
+                reasoning_effort: "default".to_owned(),
             },
             vec![ThreadMessage {
                 id: "message-1".to_owned(),

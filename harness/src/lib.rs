@@ -22,6 +22,8 @@ pub struct HarnessThread {
     pub name: Option<String>,
     pub preview: String,
     pub working_dir: Option<PathBuf>,
+    pub model: String,
+    pub reasoning_effort: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +261,10 @@ impl Drop for RunHandle {
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn id(&self) -> &'static str;
+
+    fn display_name(&self) -> &'static str {
+        self.id()
+    }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>>;
 

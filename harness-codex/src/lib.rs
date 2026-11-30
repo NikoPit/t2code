@@ -25,6 +25,10 @@ impl Harness for CodexHarness {
         "codex"
     }
 
+    fn display_name(&self) -> &'static str {
+        "Codex"
+    }
+
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
         threads::list(working_dir).await
     }
