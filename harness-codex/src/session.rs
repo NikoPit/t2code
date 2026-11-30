@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -9,7 +9,7 @@ use codex_codes::{
     ServerMessage, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
     TurnSteerParams, UserInput,
 };
-use tokio::{sync::Mutex, time::timeout};
+use tokio::time::timeout;
 
 use super::events::ApprovalKind;
 use t2code_harness::ApprovalDecision;
@@ -48,7 +48,6 @@ pub(super) fn thread_params(directory: &Path) -> Result<ThreadStartParams> {
 
 #[async_trait]
 pub(super) trait CodexSession: Send {
-    fn is_alive(&mut self) -> bool;
     async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String>;
     async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError>;
     async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String>;
@@ -67,16 +66,11 @@ pub(super) trait CodexSession: Send {
     ) -> Result<()>;
     async fn reject_request(&mut self, id: RequestId, code: i64, message: &str) -> Result<()>;
     async fn interrupt(&mut self, turn: &TurnInterruptParams) -> Result<()>;
+    async fn shutdown(self: Box<Self>) -> Result<()>;
 }
-
-pub(super) type SharedClient = Arc<Mutex<Option<Box<dyn CodexSession>>>>;
 
 #[async_trait]
 impl CodexSession for AsyncClient {
-    fn is_alive(&mut self) -> bool {
-        AsyncClient::is_alive(self)
-    }
-
     async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String> {
         Ok(AsyncClient::thread_start(self, &params).await?.thread.id)
     }
@@ -189,6 +183,11 @@ impl CodexSession for AsyncClient {
 
     async fn interrupt(&mut self, turn: &TurnInterruptParams) -> Result<()> {
         AsyncClient::turn_interrupt(self, turn).await?;
+        Ok(())
+    }
+
+    async fn shutdown(self: Box<Self>) -> Result<()> {
+        AsyncClient::shutdown(*self).await?;
         Ok(())
     }
 }

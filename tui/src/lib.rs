@@ -64,7 +64,12 @@ impl Tui {
                 .as_ref()
                 .is_some_and(|status| status.show_spinner()),
             Screen::Conversation => matches!(
-                self.app.conversation.status.as_ref(),
+                self.app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .status
+                    .as_ref(),
                 Some(status) if status.show_spinner()
             ),
         }
@@ -97,6 +102,7 @@ impl Tui {
         ControlFlow::Continue(())
     }
 
+    #[cfg(test)]
     fn apply_run_update(&mut self, event: Option<RunEvent>) {
         if matches!(
             &event,
@@ -114,6 +120,28 @@ impl Tui {
         self.restore_unconfirmed_follow_up();
     }
 
+    fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
+        if self.app.conversation.focused_id() == Some(update.session_id)
+            && matches!(
+                &update.event,
+                Some(
+                    RunEvent::AssistantTextDelta { .. }
+                        | RunEvent::AssistantMessage { .. }
+                        | RunEvent::Activity { .. }
+                        | RunEvent::FollowUpAccepted { .. }
+                        | RunEvent::ApprovalRequired(_)
+                )
+            )
+        {
+            self.conversation.history_scroll = 0;
+        }
+        self.app
+            .apply_session_run_update(update.session_id, update.event);
+        if self.app.conversation.focused_id() == Some(update.session_id) {
+            self.restore_unconfirmed_follow_up();
+        }
+    }
+
     fn restore_unconfirmed_follow_up(&mut self) {
         if !self
             .conversation
@@ -127,13 +155,21 @@ impl Tui {
         let Some(index) = self
             .app
             .conversation
+            .focused_session()
+            .expect("thread is open")
             .pending_follow_ups
             .iter()
             .rposition(|pending| pending.error.is_some())
         else {
             return;
         };
-        let pending = self.app.conversation.pending_follow_ups.remove(index);
+        let pending = self
+            .app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .pending_follow_ups
+            .remove(index);
         self.conversation.input.insert_str(&pending.text);
         self.conversation.history_scroll = 0;
     }
@@ -141,10 +177,18 @@ impl Tui {
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
     match ui.screen {
-        Screen::Threads => ui.threads.draw(frame, &ui.app.threads, ui.spinner_frame),
+        Screen::Threads => ui.threads.draw(
+            frame,
+            &ui.app.threads,
+            &ui.app.conversation,
+            ui.spinner_frame,
+        ),
         Screen::Conversation => ui.conversation.draw(
             frame,
-            &ui.app.conversation,
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open"),
             &ui.app.working_dir,
             ui.spinner_frame,
             ui.harness_name,
@@ -155,7 +199,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
 enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
     ThreadsLoaded(Result<Vec<HarnessThread>>),
-    RunUpdate(Option<RunEvent>),
+    RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
 }
 
@@ -220,7 +264,8 @@ async fn run_terminal(
                     initial_thread_load_pending = false;
                     ui.app.complete_thread_refresh(result);
                 }
-                RuntimeInput::RunUpdate(event) => ui.apply_run_update(event),
+                RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
+                RuntimeInput::RunUpdate(None) => {}
                 RuntimeInput::AnimationTick => {
                     ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
                 }
@@ -281,12 +326,33 @@ mod tests {
 
         assert_eq!(ui.screen, Screen::Conversation);
         assert_eq!(
-            ui.app.conversation.current_thread.as_ref().unwrap().id,
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .current_thread
+                .as_ref()
+                .unwrap()
+                .id,
             "thread-2"
         );
-        assert_eq!(ui.app.conversation.transcript.len(), 1);
         assert_eq!(
-            primary_text(&ui.app.conversation.transcript[0]),
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .transcript
+                .len(),
+            1
+        );
+        assert_eq!(
+            primary_text(
+                &ui.app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .transcript[0]
+            ),
             "Saved prompt"
         );
     }
@@ -299,6 +365,109 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
 
         assert_eq!(ui.screen, Screen::Threads);
+    }
+
+    #[tokio::test]
+    async fn reopening_a_running_thread_reuses_its_session_without_loading_history() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let session_id = ui.app.conversation.focused_id().unwrap();
+        let (events, receiver) = mpsc::channel(4);
+        let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _) = mpsc::channel(1);
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
+            receiver,
+            CancellationToken::new(),
+            approvals,
+            follow_ups,
+        ));
+
+        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert_eq!(ui.app.conversation.focused_id(), Some(session_id));
+        assert!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .active_run
+                .is_some()
+        );
+        assert!(harness.loaded_threads.lock().unwrap().is_empty());
+
+        events
+            .send(RunEvent::AssistantMessage {
+                item_id: "message-1".to_owned(),
+                text: "still running".to_owned(),
+            })
+            .await
+            .unwrap();
+        let update = ui.app.next_run_event().await.unwrap();
+        ui.apply_session_run_update(update);
+        assert_eq!(
+            primary_text(
+                &ui.app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .transcript[0]
+            ),
+            "still running"
+        );
+    }
+
+    #[tokio::test]
+    async fn left_can_switch_threads_while_a_run_waits_for_approval() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let (_events, receiver) = mpsc::channel(4);
+        let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _) = mpsc::channel(1);
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
+            receiver,
+            CancellationToken::new(),
+            approvals,
+            follow_ups,
+        ));
+        ui.app.apply_run_event(RunEvent::ApprovalRequired(
+            t2code_harness::ApprovalRequest {
+                id: "approval-1".to_owned(),
+                description: "Run the command".to_owned(),
+            },
+        ));
+
+        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert_eq!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .approvals
+                .len(),
+            1
+        );
+        assert!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .active_run
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -357,7 +526,14 @@ mod tests {
         assert_eq!(ui.selected_thread().unwrap().id, "second");
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert_eq!(
-            ui.app.conversation.current_thread.as_ref().unwrap().id,
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .current_thread
+                .as_ref()
+                .unwrap()
+                .id,
             "second"
         );
         assert_eq!(
@@ -374,10 +550,24 @@ mod tests {
 
         assert_eq!(ui.screen, Screen::Conversation);
         assert_eq!(
-            ui.app.conversation.current_thread.as_ref().unwrap().id,
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .current_thread
+                .as_ref()
+                .unwrap()
+                .id,
             "thread-1"
         );
-        assert!(ui.app.conversation.transcript.is_empty());
+        assert!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .transcript
+                .is_empty()
+        );
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &["n"]);
@@ -391,7 +581,11 @@ mod tests {
         let (approvals, _) = mpsc::channel(1);
         let (follow_ups, _follow_up_requests) = mpsc::channel(1);
         let cancel = CancellationToken::new();
-        ui.app.conversation.active_run = Some(RunHandle::new(
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
             receiver,
             cancel.clone(),
             approvals,
@@ -402,7 +596,11 @@ mod tests {
         assert!(cancel.is_cancelled());
         assert_eq!(ui.screen, Screen::Conversation);
         assert_eq!(
-            ui.app.conversation.status,
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .status,
             Some(t2code_harness::AgentStatus::Cancelling)
         );
 
@@ -428,12 +626,17 @@ mod tests {
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &[""]);
 
+        ui.app.conversation.open(test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
         let (events, receiver) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
         let (follow_ups, _follow_up_requests) = mpsc::channel(1);
         let cancel = CancellationToken::new();
-        ui.app.conversation.active_run = Some(RunHandle::new(
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
             receiver,
             cancel.clone(),
             approvals,
@@ -452,7 +655,14 @@ mod tests {
         ui.app.shutdown().await;
         producer.await.unwrap();
         assert!(cancel.is_cancelled());
-        assert!(ui.app.conversation.active_run.is_none());
+        assert!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .active_run
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -467,6 +677,7 @@ mod tests {
                 .is_break()
         );
 
+        ui.app.conversation.open(test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
         assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
     }
@@ -493,6 +704,15 @@ mod tests {
         assert_eq!(ui.conversation.history_scroll, 0);
         assert_eq!(ui.conversation.input.lines(), &["draft"]);
         assert!(ui.conversation.full_activity_details);
-        assert_eq!(primary_text(&ui.app.conversation.transcript[0]), "Hello");
+        assert_eq!(
+            primary_text(
+                &ui.app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .transcript[0]
+            ),
+            "Hello"
+        );
     }
 }

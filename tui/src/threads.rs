@@ -10,7 +10,10 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use t2code_app::threads::{ThreadStatus, Threads};
+use t2code_app::{
+    conversation::Conversation,
+    threads::{ThreadStatus, Threads},
+};
 use t2code_harness::{Harness, HarnessThread};
 
 use super::wrapping::{truncate_with_ellipsis, wrap_with_indent};
@@ -41,6 +44,7 @@ impl ThreadListView {
         &self,
         frame: &mut ratatui::Frame<'_>,
         threads: &Threads,
+        conversations: &Conversation,
         spinner_frame: usize,
     ) {
         let areas = Layout::default()
@@ -95,7 +99,6 @@ impl ThreadListView {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
-                let title = thread_title(thread);
                 let title_style = if selected {
                     Style::default().add_modifier(Modifier::BOLD)
                 } else {
@@ -103,16 +106,30 @@ impl ThreadListView {
                 };
                 let marker = if selected { "› " } else { "  " };
                 let initial_indent = format!("  {marker}");
-                let title_width = areas[1]
-                    .width
-                    .saturating_sub(UnicodeWidthStr::width(initial_indent.as_str()) as u16);
-                let title =
-                    truncate_with_ellipsis(title.lines().next().unwrap_or_default(), title_width);
-                lines.push(Line::from(vec![
+                let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
+                let running_label = "(Running)";
+                let running_label_width = UnicodeWidthStr::width(running_label) as u16;
+                let running = conversations.thread_is_running(thread)
+                    && areas[1].width >= prefix_width + running_label_width + 2;
+                let title_width = areas[1].width.saturating_sub(
+                    prefix_width + if running { running_label_width + 2 } else { 0 },
+                );
+                let title = truncate_with_ellipsis(thread_title(thread), title_width);
+                let title_width = UnicodeWidthStr::width(title.as_str()) as u16;
+                let mut row = vec![
                     Span::raw("  "),
                     Span::styled(marker, marker_style),
                     Span::styled(title, title_style),
-                ]));
+                ];
+                if running {
+                    let spacer_width = areas[1]
+                        .width
+                        .saturating_sub(prefix_width + title_width + running_label_width);
+                    row.push(Span::raw(" ".repeat(spacer_width as usize)));
+                    let label_style = Style::default().fg(Color::Green);
+                    row.push(Span::styled(running_label, label_style));
+                }
+                lines.push(Line::from(row));
             }
             if group_index + 1 < group_count {
                 lines.push(Line::default());
@@ -173,6 +190,11 @@ impl Tui {
                 }
             }
             ThreadAction::Open(thread) => {
+                if self.app.conversation.focus_thread(&thread) {
+                    self.app.threads.status = None;
+                    self.open_conversation();
+                    return;
+                }
                 if self.app.open_thread(thread, harness).await.is_ok() {
                     self.open_conversation();
                 }
@@ -211,6 +233,11 @@ impl Tui {
                 }
             }
             ThreadAction::Open(thread) => {
+                if self.app.conversation.focus_thread(&thread) {
+                    self.app.threads.status = None;
+                    self.open_conversation();
+                    return Ok(());
+                }
                 let name = thread_title(&thread);
                 self.app.threads.status = Some(ThreadStatus::info(format!("Opening {name}")));
                 let working_dir = thread
@@ -273,8 +300,8 @@ impl Tui {
         let selected_id = self
             .app
             .conversation
-            .current_thread
-            .as_ref()
+            .focused_session()
+            .and_then(|session| session.current_thread.as_ref())
             .map(|thread| thread.id.clone())
             .or_else(|| self.selected_thread().map(|thread| thread.id.clone()));
         if self.app.refresh_threads(harness).await {
@@ -347,7 +374,12 @@ mod tests {
     use crate::test_support::{dispatch, mouse_scroll};
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_app::threads::ThreadStatus;
-    use t2code_harness::test_support::{TestHarness, test_thread};
+    use t2code_harness::{
+        RunHandle,
+        test_support::{TestHarness, test_thread},
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
     async fn mouse_wheel_moves_thread_selection() {
@@ -393,6 +425,39 @@ mod tests {
         assert!(!text.contains("ctrl+c quit"));
         assert!(!text.contains("Ask Codex"));
         assert!(!text.contains("shift+enter"));
+    }
+
+    #[test]
+    fn running_label_is_parenthesized_and_right_aligned() {
+        let thread = test_thread();
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        ui.app.threads.items.push(thread.clone());
+        ui.app.conversation.open(thread, Vec::new());
+
+        let (_event_tx, events) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _) = mpsc::channel(1);
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
+            events,
+            CancellationToken::new(),
+            approvals,
+            follow_ups,
+        ));
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let row = (0..60)
+            .map(|x| terminal.backend().buffer()[(x, 2)].symbol())
+            .collect::<String>();
+
+        assert_eq!(
+            row,
+            format!("  › Test thread{}(Running)", " ".repeat(60 - 4 - 11 - 9))
+        );
     }
 
     #[test]

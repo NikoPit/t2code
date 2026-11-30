@@ -14,7 +14,7 @@ use syntect::{
     parsing::SyntaxSet,
 };
 
-use t2code_app::conversation::{Conversation, TranscriptContent};
+use t2code_app::conversation::{ThreadSession, TranscriptContent};
 use t2code_harness::{
     ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, FileChangeKind, Harness,
     HarnessThread,
@@ -63,7 +63,7 @@ impl ConversationView {
     pub(super) fn draw(
         &self,
         frame: &mut ratatui::Frame<'_>,
-        conversation: &Conversation,
+        conversation: &ThreadSession,
         working_dir: &Path,
         spinner_frame: usize,
         harness_name: &str,
@@ -166,7 +166,7 @@ impl ConversationView {
         &self,
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
-        conversation: &Conversation,
+        conversation: &ThreadSession,
     ) {
         let mut lines = Vec::new();
         for entry in &conversation.transcript {
@@ -241,7 +241,15 @@ impl Tui {
                 MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
                 _ => {}
             },
-            Event::Paste(text) if self.app.conversation.approvals.is_empty() => {
+            Event::Paste(text)
+                if self
+                    .app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .approvals
+                    .is_empty() =>
+            {
                 self.conversation.input.insert_str(text);
             }
             _ => {}
@@ -261,11 +269,6 @@ impl Tui {
             return;
         }
 
-        if !self.app.conversation.approvals.is_empty() {
-            self.handle_approval_key(key).await;
-            return;
-        }
-
         if key.code == KeyCode::Left
             && key.modifiers.is_empty()
             && self
@@ -276,6 +279,18 @@ impl Tui {
                 .all(|line| line.is_empty())
         {
             self.show_threads(harness).await;
+            return;
+        }
+
+        if !self
+            .app
+            .conversation
+            .focused_session()
+            .expect("thread is open")
+            .approvals
+            .is_empty()
+        {
+            self.handle_approval_key(key).await;
             return;
         }
 
@@ -312,9 +327,15 @@ impl Tui {
             KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),
             _ => None,
         };
-        if let (Some(decision), Some(approval)) =
-            (decision, self.app.conversation.approvals.front())
-        {
+        if let (Some(decision), Some(approval)) = (
+            decision,
+            self.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .approvals
+                .front(),
+        ) {
             let id = approval.id.clone();
             self.app.respond_to_approval(id, decision).await;
         }
@@ -335,7 +356,7 @@ fn prompt_editor() -> TextArea<'static> {
     input
 }
 
-fn pending_follow_up_lines(conversation: &Conversation, width: u16) -> Vec<Line<'static>> {
+fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line<'static>> {
     if conversation.pending_follow_ups.is_empty() || width == 0 {
         return Vec::new();
     }
@@ -1018,7 +1039,11 @@ mod tests {
         let (_events, receiver) = mpsc::channel(1);
         let (approvals, mut responses) = mpsc::channel(1);
         let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        ui.app.conversation.active_run = Some(RunHandle::new(
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
             receiver,
             CancellationToken::new(),
             approvals,
@@ -1040,7 +1065,15 @@ mod tests {
             dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
             assert_eq!(ui.conversation.history_scroll, 0);
             assert_eq!(ui.conversation.input.lines(), &[""]);
-            assert_eq!(ui.app.conversation.approvals.len(), 1);
+            assert_eq!(
+                ui.app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .approvals
+                    .len(),
+                1
+            );
 
             dispatch(&mut ui, key(KeyCode::Char(answer)), &harness).await;
             let response = responses.try_recv().unwrap();
@@ -1050,7 +1083,14 @@ mod tests {
                 (ApprovalDecision::Allow, ApprovalDecision::Allow)
                     | (ApprovalDecision::Deny, ApprovalDecision::Deny)
             ));
-            assert!(ui.app.conversation.approvals.is_empty());
+            assert!(
+                ui.app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .approvals
+                    .is_empty()
+            );
             assert_eq!(ui.screen, Screen::Conversation);
         }
 
@@ -1080,6 +1120,8 @@ mod tests {
         assert!(
             !ui.app
                 .conversation
+                .focused_session()
+                .expect("thread is open")
                 .transcript
                 .iter()
                 .any(|entry| primary_text(entry) == "Working")
@@ -1128,12 +1170,17 @@ mod tests {
     #[test]
     fn wrapped_transcript_continuations_indent_under_the_marker() {
         let mut ui = conversation_ui();
-        ui.app.conversation.transcript.push(TranscriptEntry {
-            id: "message-1".to_owned(),
-            content: TranscriptContent::Assistant {
-                text: "I traced Ghostty. named".to_owned(),
-            },
-        });
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "message-1".to_owned(),
+                content: TranscriptContent::Assistant {
+                    text: "I traced Ghostty. named".to_owned(),
+                },
+            });
         let mut terminal = Terminal::new(TestBackend::new(13, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         let row_text = |row| {
@@ -1154,7 +1201,7 @@ mod tests {
         use ratatui::style::Color;
 
         let mut ui = conversation_ui();
-        ui.app.conversation.transcript.push(TranscriptEntry {
+        ui.app.conversation.focused_session_mut().expect("thread is open").transcript.push(TranscriptEntry {
             id: "tool-1".to_owned(),
             content: TranscriptContent::Activity(AgentActivity {
                 status: Some(ActivityStatus::Completed),
@@ -1194,7 +1241,7 @@ mod tests {
 
         let mut ui = conversation_ui();
         ui.conversation.full_activity_details = true;
-        ui.app.conversation.transcript.push(TranscriptEntry {
+        ui.app.conversation.focused_session_mut().expect("thread is open").transcript.push(TranscriptEntry {
             id: "tool-1".to_owned(),
             content: TranscriptContent::Activity(AgentActivity {
                 status: Some(ActivityStatus::Completed),
@@ -1245,10 +1292,15 @@ mod tests {
             },
         };
         let mut ui = conversation_ui();
-        ui.app.conversation.transcript.push(TranscriptEntry {
-            id: "file-change-1".to_owned(),
-            content: TranscriptContent::Activity(activity()),
-        });
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "file-change-1".to_owned(),
+                content: TranscriptContent::Activity(activity()),
+            });
         let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), " ");
@@ -1277,18 +1329,23 @@ mod tests {
     #[test]
     fn mcp_calls_are_rendered_as_mcp_activities() {
         let mut ui = conversation_ui();
-        ui.app.conversation.transcript.push(TranscriptEntry {
-            id: "mcp-call-1".to_owned(),
-            content: TranscriptContent::Activity(AgentActivity {
-                status: Some(ActivityStatus::Completed),
-                kind: AgentActivityKind::McpCall {
-                    server: "docs".to_owned(),
-                    tool: "search".to_owned(),
-                    input: serde_json::json!({"query": "rust enum"}),
-                    output: Some("Found two useful pages".to_owned()),
-                },
-            }),
-        });
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "mcp-call-1".to_owned(),
+                content: TranscriptContent::Activity(AgentActivity {
+                    status: Some(ActivityStatus::Completed),
+                    kind: AgentActivityKind::McpCall {
+                        server: "docs".to_owned(),
+                        tool: "search".to_owned(),
+                        input: serde_json::json!({"query": "rust enum"}),
+                        output: Some("Found two useful pages".to_owned()),
+                    },
+                }),
+            });
         let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         let text = terminal
@@ -1307,7 +1364,14 @@ mod tests {
     fn conversation_footer_shows_thread_and_model_metadata() {
         let mut ui = conversation_ui();
         let thread_working_dir = std::path::PathBuf::from("workspace/thread");
-        let thread = ui.app.conversation.current_thread.as_mut().unwrap();
+        let thread = ui
+            .app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .current_thread
+            .as_mut()
+            .unwrap();
         thread.working_dir = Some(thread_working_dir.clone());
         thread.model = "gpt-6.1-sol".to_owned();
         thread.reasoning_effort = "xhigh".to_owned();
@@ -1325,7 +1389,14 @@ mod tests {
         assert!(text.contains(" · Test thread"));
         assert!(text.contains("Test gpt-6.1-sol xhigh"));
 
-        let thread = ui.app.conversation.current_thread.as_mut().unwrap();
+        let thread = ui
+            .app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .current_thread
+            .as_mut()
+            .unwrap();
         thread.name = None;
         thread.preview.clear();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -1399,7 +1470,13 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &[""]);
         assert_eq!(
-            primary_text(&ui.app.conversation.transcript[0]),
+            primary_text(
+                &ui.app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .transcript[0]
+            ),
             "plain prompt"
         );
         assert_eq!(&*harness.started_threads.lock().unwrap(), &["thread-1"]);
@@ -1453,7 +1530,11 @@ mod tests {
         let (events, receiver) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
         let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        ui.app.conversation.active_run = Some(RunHandle::new(
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
             receiver,
             CancellationToken::new(),
             approvals,
@@ -1482,7 +1563,11 @@ mod tests {
         use ratatui::style::Color;
 
         let mut ui = conversation_ui();
-        ui.app.conversation.transcript = vec![
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .transcript = vec![
             TranscriptEntry {
                 id: "user".to_owned(),
                 content: TranscriptContent::User {
@@ -1547,7 +1632,11 @@ mod tests {
         let (_events, event_rx) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
         let (follow_ups, mut requests) = mpsc::channel(1);
-        ui.app.conversation.active_run = Some(RunHandle::new(
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
             event_rx,
             CancellationToken::new(),
             approvals,
@@ -1564,9 +1653,30 @@ mod tests {
 
         let id = backend.await.unwrap();
         assert_eq!(ui.conversation.input.lines(), &[""]);
-        assert!(ui.app.conversation.transcript.is_empty());
-        assert_eq!(ui.app.conversation.pending_follow_ups.len(), 1);
-        let lines = pending_follow_up_lines(&ui.app.conversation, 60);
+        assert!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .transcript
+                .is_empty()
+        );
+        assert_eq!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .pending_follow_ups
+                .len(),
+            1
+        );
+        let lines = pending_follow_up_lines(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open"),
+            60,
+        );
         assert_eq!(lines.len(), 1);
         let row = lines[0].to_string();
         assert!(row.starts_with("› please check this"));
@@ -1580,10 +1690,23 @@ mod tests {
             },
         );
         assert_eq!(
-            primary_text(&ui.app.conversation.transcript[0]),
+            primary_text(
+                &ui.app
+                    .conversation
+                    .focused_session()
+                    .expect("thread is open")
+                    .transcript[0]
+            ),
             "please check this"
         );
-        assert!(ui.app.conversation.pending_follow_ups.is_empty());
+        assert!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .pending_follow_ups
+                .is_empty()
+        );
         assert!(harness.started_prompts.lock().unwrap().is_empty());
     }
 
@@ -1593,6 +1716,8 @@ mod tests {
         ui.conversation.input.insert_str("another draft");
         ui.app
             .conversation
+            .focused_session_mut()
+            .expect("thread is open")
             .pending_follow_ups
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
@@ -1609,7 +1734,13 @@ mod tests {
         );
 
         assert_eq!(ui.conversation.input.lines(), &["another draft"]);
-        let lines = pending_follow_up_lines(&ui.app.conversation, 60);
+        let lines = pending_follow_up_lines(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open"),
+            60,
+        );
         assert_eq!(lines.len(), 2);
         let row = lines[0].to_string();
         assert!(row.starts_with("› please check this"));
@@ -1623,6 +1754,8 @@ mod tests {
         let mut ui = conversation_ui();
         ui.app
             .conversation
+            .focused_session_mut()
+            .expect("thread is open")
             .pending_follow_ups
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
@@ -1639,9 +1772,20 @@ mod tests {
         );
 
         assert_eq!(ui.conversation.input.lines(), &["please check this"]);
-        assert!(ui.app.conversation.pending_follow_ups.is_empty());
+        assert!(
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .pending_follow_ups
+                .is_empty()
+        );
         assert!(matches!(
-            ui.app.conversation.status,
+            ui.app
+                .conversation
+                .focused_session()
+                .expect("thread is open")
+                .status,
             Some(t2code_harness::AgentStatus::Error(_))
         ));
     }

@@ -109,6 +109,10 @@ impl App {
         thread: HarnessThread,
         harness: &impl Harness,
     ) -> Result<()> {
+        if self.conversation.focus_thread(&thread) {
+            self.threads.status = None;
+            return Ok(());
+        }
         self.threads.status = Some(ThreadStatus::info("Loading conversation"));
         let working_dir = thread.working_dir.as_deref().unwrap_or(&self.working_dir);
         match harness.load_thread(working_dir, &thread.id).await {
@@ -230,25 +234,59 @@ mod tests {
         assert_eq!(status.text, "create failed");
         assert_eq!(status.kind, StatusKind::Error);
         assert_eq!(
-            app.conversation.current_thread.as_ref().unwrap().id,
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .current_thread
+                .as_ref()
+                .unwrap()
+                .id,
             "thread-1"
         );
-        assert_eq!(app.conversation.transcript[0].primary_text(), "keep this");
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .transcript[0]
+                .primary_text(),
+            "keep this"
+        );
 
         let load_harness = FailingHarness {
             failure: Failure::Load,
             inner: TestHarness::default(),
         };
-        let previous_thread = app.conversation.current_thread.as_ref().unwrap().clone();
-        assert!(app.open_thread(test_thread(), &load_harness).await.is_err());
+        let previous_thread = app
+            .conversation
+            .focused_session()
+            .expect("thread is open")
+            .current_thread
+            .as_ref()
+            .unwrap()
+            .clone();
+        let mut other_thread = test_thread();
+        other_thread.id = "thread-2".to_owned();
+        assert!(app.open_thread(other_thread, &load_harness).await.is_err());
         let status = app.threads.status.as_ref().unwrap();
         assert_eq!(status.text, "load failed");
         assert_eq!(status.kind, StatusKind::Error);
         assert_eq!(
-            app.conversation.current_thread.as_ref().unwrap(),
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .current_thread
+                .as_ref()
+                .unwrap(),
             &previous_thread
         );
-        assert_eq!(app.conversation.transcript[0].primary_text(), "keep this");
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .transcript[0]
+                .primary_text(),
+            "keep this"
+        );
 
         let list_harness = FailingHarness {
             failure: Failure::List,

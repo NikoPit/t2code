@@ -39,15 +39,31 @@ mod tests {
         assert_eq!(app.threads.items, vec![test_thread()]);
 
         app.create_thread(&harness).await.unwrap();
-        assert_eq!(app.conversation.current_thread, Some(test_thread()));
-        assert!(app.conversation.transcript.is_empty());
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .current_thread,
+            Some(test_thread())
+        );
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .transcript
+                .is_empty()
+        );
 
         let mut thread = test_thread();
         let working_dir = PathBuf::from("workspace/thread");
         thread.working_dir = Some(working_dir.clone());
         app.open_thread(thread, &harness).await.unwrap();
         assert_eq!(
-            app.conversation.transcript[0].primary_text(),
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .transcript[0]
+                .primary_text(),
             "Saved prompt"
         );
         assert_eq!(
