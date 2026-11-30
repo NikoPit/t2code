@@ -19,6 +19,7 @@ use t2code_harness::{
     ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, FileChangeKind, Harness,
     HarnessThread,
 };
+use unicode_width::UnicodeWidthStr;
 
 use super::wrapping::{
     ACTIVITY_INDENT, ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent,
@@ -69,11 +70,13 @@ impl ConversationView {
     ) {
         let has_approval = !conversation.approvals.is_empty();
         let status_height = u16::from(conversation.status.is_some());
+        let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
+        let pending_height = pending_lines.len().min(5) as u16;
         let footer_height = 1;
         let max_composer_height = frame
             .area()
             .height
-            .saturating_sub(status_height + footer_height + 1);
+            .saturating_sub(status_height + pending_height + footer_height + 1);
         let composer_height = if has_approval {
             6.min(max_composer_height)
         } else {
@@ -90,6 +93,7 @@ impl ConversationView {
             .constraints([
                 Constraint::Min(1),
                 Constraint::Length(status_height),
+                Constraint::Length(pending_height),
                 Constraint::Length(composer_height),
                 Constraint::Length(footer_height),
             ])
@@ -98,6 +102,12 @@ impl ConversationView {
         self.draw_transcript(frame, areas[0], conversation);
         if let Some(status) = conversation.status.as_ref() {
             super::status::draw_run(frame, areas[1], status, spinner_frame);
+        }
+        if pending_height > 0 {
+            frame.render_widget(
+                Paragraph::new(pending_lines).wrap(Wrap { trim: false }),
+                areas[2],
+            );
         }
         if let Some(approval) = conversation.approvals.front() {
             frame.render_widget(
@@ -108,10 +118,10 @@ impl ConversationView {
                             .borders(Borders::ALL)
                             .border_style(Style::default().fg(Color::Yellow)),
                     ),
-                areas[2],
+                areas[3],
             );
         } else {
-            let input_area = areas[2].inner(Margin {
+            let input_area = areas[3].inner(Margin {
                 horizontal: 0,
                 vertical: 1,
             });
@@ -145,7 +155,7 @@ impl ConversationView {
             .unwrap_or(working_dir);
         draw_footer(
             frame,
-            areas[3],
+            areas[4],
             working_dir,
             conversation.current_thread.as_ref(),
             harness_name,
@@ -323,6 +333,77 @@ fn prompt_editor() -> TextArea<'static> {
     input.set_cursor_line_style(Style::default());
     input.set_block(ratatui::widgets::Block::default());
     input
+}
+
+fn pending_follow_up_lines(conversation: &Conversation, width: u16) -> Vec<Line<'static>> {
+    if conversation.pending_follow_ups.is_empty() || width == 0 {
+        return Vec::new();
+    }
+
+    let pending = &conversation.pending_follow_ups;
+    let mut lines = Vec::new();
+    let first_visible = pending.len().saturating_sub(2);
+    if first_visible > 0 {
+        let noun = if first_visible == 1 {
+            "follow-up"
+        } else {
+            "follow-ups"
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_with_ellipsis(&format!("{first_visible} earlier {noun}"), width),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    for follow_up in &pending[first_visible..] {
+        let label = if follow_up.error.is_some() {
+            "(Send failed)"
+        } else {
+            "(Follow-up)"
+        };
+        let label_width = UnicodeWidthStr::width(label) as u16;
+        let show_label = width >= label_width + 4;
+        let text_width = if show_label {
+            width - label_width - 1
+        } else {
+            width
+        };
+        let preview = follow_up
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let marker = if text_width == 1 { "›" } else { "› " };
+        let marker_width = UnicodeWidthStr::width(marker) as u16;
+        let text = truncate_with_ellipsis(&preview, text_width.saturating_sub(marker_width));
+        let style = if follow_up.error.is_some() {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let padding = usize::from(width).saturating_sub(
+            usize::from(marker_width)
+                + UnicodeWidthStr::width(text.as_str())
+                + usize::from(label_width),
+        );
+        let mut line = Line::from(vec![
+            Span::styled(marker, style),
+            Span::styled(text, style),
+        ]);
+        if show_label {
+            line.push_span(Span::styled(
+                format!("{}{label}", " ".repeat(padding)),
+                style,
+            ));
+        }
+        lines.push(line);
+        if let Some(error) = &follow_up.error {
+            lines.push(Line::from(Span::styled(
+                truncate_with_ellipsis(&format!("  {error}"), width),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+    lines
 }
 
 fn draw_footer(
@@ -696,7 +777,7 @@ mod tests {
         apply_run_event, conversation_ui, dispatch, key, mouse_scroll, primary_text,
     };
     use ratatui::{Terminal, backend::TestBackend};
-    use t2code_app::conversation::TranscriptEntry;
+    use t2code_app::conversation::{PendingFollowUp, TranscriptEntry};
     use t2code_harness::{ApprovalRequest, RunEvent, RunHandle, test_support::TestHarness};
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -1426,18 +1507,93 @@ mod tests {
         let backend = tokio::spawn(async move {
             let request = requests.recv().await.unwrap();
             assert_eq!(request.text, "please check this");
-            request.complete(Ok(()));
+            request.id
         });
         ui.conversation.input.insert_str("please check this");
 
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
-        backend.await.unwrap();
+        let id = backend.await.unwrap();
         assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert!(ui.app.conversation.transcript.is_empty());
+        assert_eq!(ui.app.conversation.pending_follow_ups.len(), 1);
+        let lines = pending_follow_up_lines(&ui.app.conversation, 60);
+        assert_eq!(lines.len(), 1);
+        let row = lines[0].to_string();
+        assert!(row.starts_with("› please check this"));
+        assert!(row.ends_with("(Follow-up)"));
+        assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
+        apply_run_event(
+            &mut ui,
+            RunEvent::FollowUpAccepted {
+                id,
+                text: "please check this".to_owned(),
+            },
+        );
         assert_eq!(
             primary_text(&ui.app.conversation.transcript[0]),
             "please check this"
         );
+        assert!(ui.app.conversation.pending_follow_ups.is_empty());
         assert!(harness.started_prompts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejected_follow_up_stays_visible_above_the_composer() {
+        let mut ui = conversation_ui();
+        ui.conversation.input.insert_str("another draft");
+        ui.app
+            .conversation
+            .pending_follow_ups
+            .push(PendingFollowUp {
+                id: "follow-up-1".to_owned(),
+                text: "please check this".to_owned(),
+                error: Some("turn already completed".to_owned()),
+            });
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::FollowUpRejected {
+                id: "follow-up-1".to_owned(),
+                error: "turn already completed".to_owned(),
+            },
+        );
+
+        assert_eq!(ui.conversation.input.lines(), &["another draft"]);
+        let lines = pending_follow_up_lines(&ui.app.conversation, 60);
+        assert_eq!(lines.len(), 2);
+        let row = lines[0].to_string();
+        assert!(row.starts_with("› please check this"));
+        assert!(row.ends_with("(Send failed)"));
+        assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
+        assert_eq!(lines[1].to_string(), "  turn already completed");
+    }
+
+    #[test]
+    fn rejected_follow_up_returns_to_an_empty_composer() {
+        let mut ui = conversation_ui();
+        ui.app
+            .conversation
+            .pending_follow_ups
+            .push(PendingFollowUp {
+                id: "follow-up-1".to_owned(),
+                text: "please check this".to_owned(),
+                error: None,
+            });
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::FollowUpRejected {
+                id: "follow-up-1".to_owned(),
+                error: "turn already completed".to_owned(),
+            },
+        );
+
+        assert_eq!(ui.conversation.input.lines(), &["please check this"]);
+        assert!(ui.app.conversation.pending_follow_ups.is_empty());
+        assert!(matches!(
+            ui.app.conversation.status,
+            Some(t2code_harness::AgentStatus::Error(_))
+        ));
     }
 }

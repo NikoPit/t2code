@@ -121,12 +121,17 @@ async fn drive<C: CodexSession + ?Sized>(
         tokio::select! {
             biased;
             Some(follow_up) = follow_ups.recv() => {
+                let id = follow_up.id;
                 let text = follow_up.text.clone();
                 let result = client
-                    .steer_turn(thread_id.clone(), expected_turn_id.clone(), text)
+                    .steer_turn(thread_id.clone(), expected_turn_id.clone(), text.clone())
                     .await
                     .map_err(|error| format!("{error:#}"));
-                follow_up.complete(result);
+                let event = match result {
+                    Ok(()) => RunEvent::FollowUpAccepted { id, text },
+                    Err(error) => RunEvent::FollowUpRejected { id, error },
+                };
+                events.send(event).await?;
             }
             message = client.next_message() => {
                 match message?.context("Codex disconnected before the run completed")? {
@@ -186,7 +191,7 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    use t2code_harness::ApprovalDecision;
+    use t2code_harness::{ApprovalDecision, RunHandle};
 
     struct FakeSession {
         messages: mpsc::UnboundedReceiver<ServerMessage>,
@@ -535,11 +540,22 @@ mod tests {
             approvals: Vec::new(),
             steers: Vec::new(),
         };
-        let (events, _received_events) = mpsc::channel(8);
-        let (_approval_tx, approval_rx) = mpsc::channel(1);
+        let (events, mut received_events) = mpsc::channel(8);
+        let (run_event_tx, run_event_rx) = mpsc::channel(1);
+        let (approval_tx, approval_rx) = mpsc::channel(1);
         let (follow_up_tx, follow_up_rx) = mpsc::channel(1);
-        let (follow_up, result) = FollowUpRequest::new("Please check the tests".to_owned());
-        follow_up_tx.send(follow_up).await.unwrap();
+        let handle = RunHandle::new(
+            run_event_rx,
+            CancellationToken::new(),
+            approval_tx,
+            follow_up_tx,
+        );
+        handle
+            .queue_follow_up(
+                "follow-up-1".to_owned(),
+                "Please check the tests".to_owned(),
+            )
+            .unwrap();
         let mut active_turn = None;
         let mut drive = Box::pin(drive(
             &mut client,
@@ -558,7 +574,11 @@ mod tests {
             result = &mut drive => panic!("run ended before steering: {result:?}"),
             result = steer_was_recorded => result.unwrap(),
         }
-        assert!(matches!(result.await.unwrap(), Ok(())));
+        assert!(matches!(
+            received_events.recv().await,
+            Some(RunEvent::FollowUpAccepted { id, text })
+                if id == "follow-up-1" && text == "Please check the tests"
+        ));
         drop(drive);
         assert_eq!(
             client.steers,
@@ -568,5 +588,6 @@ mod tests {
                 "Please check the tests".to_owned(),
             )]
         );
+        drop(run_event_tx);
     }
 }

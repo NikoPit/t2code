@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -113,8 +113,9 @@ pub struct ApprovalResponse {
 
 /// A message sent to an active run as a follow-up.
 pub struct FollowUpRequest {
+    /// Identifies the submission for its acceptance or rejection event.
+    pub id: String,
     pub text: String,
-    response: oneshot::Sender<std::result::Result<(), String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,19 +155,6 @@ impl AgentStatus {
     }
 }
 
-impl FollowUpRequest {
-    /// Creates a follow-up request and the receiver for its backend result.
-    pub fn new(text: String) -> (Self, oneshot::Receiver<std::result::Result<(), String>>) {
-        let (response, result) = oneshot::channel();
-        (Self { text, response }, result)
-    }
-
-    /// Reports whether the backend accepted this follow-up.
-    pub fn complete(self, result: std::result::Result<(), String>) {
-        let _ = self.response.send(result);
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(AgentStatus),
@@ -184,6 +172,16 @@ pub enum RunEvent {
     Activity {
         item_id: String,
         activity: AgentActivity,
+    },
+    /// The backend accepted a follow-up for the active run.
+    FollowUpAccepted {
+        id: String,
+        text: String,
+    },
+    /// The backend rejected a follow-up for the active run.
+    FollowUpRejected {
+        id: String,
+        error: String,
     },
     Diagnostic(String),
     ApprovalRequired(ApprovalRequest),
@@ -231,24 +229,25 @@ impl RunHandle {
         self.cancel.cancel();
     }
 
+    /// Queues a tracked follow-up without waiting for the backend response.
+    pub fn queue_follow_up(&self, id: String, text: String) -> Result<()> {
+        self.follow_ups
+            .try_send(FollowUpRequest { id, text })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Closed(_) => {
+                    anyhow::anyhow!("the run has already ended")
+                }
+                mpsc::error::TrySendError::Full(_) => {
+                    anyhow::anyhow!("too many follow-ups are queued")
+                }
+            })
+    }
+
     pub async fn respond(&self, id: String, decision: ApprovalDecision) -> Result<()> {
         self.approvals
             .send(ApprovalResponse { id, decision })
             .await
             .map_err(|_| anyhow::anyhow!("the run has already ended"))
-    }
-
-    /// Sends a follow-up to the active run and waits for the backend response.
-    pub async fn send_follow_up(&self, text: String) -> Result<()> {
-        let (request, response) = FollowUpRequest::new(text);
-        self.follow_ups
-            .send(request)
-            .await
-            .map_err(|_| anyhow::anyhow!("the run has already ended"))?;
-        response
-            .await
-            .map_err(|_| anyhow::anyhow!("the run ended before sending the follow-up"))?
-            .map_err(anyhow::Error::msg)
     }
 }
 

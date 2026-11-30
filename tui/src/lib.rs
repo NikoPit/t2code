@@ -102,12 +102,38 @@ impl Tui {
                 RunEvent::AssistantTextDelta { .. }
                     | RunEvent::AssistantMessage { .. }
                     | RunEvent::Activity { .. }
+                    | RunEvent::FollowUpAccepted { .. }
                     | RunEvent::ApprovalRequired(_)
             )
         ) {
             self.conversation.history_scroll = 0;
         }
         self.app.apply_run_update(event);
+        self.restore_unconfirmed_follow_up();
+    }
+
+    fn restore_unconfirmed_follow_up(&mut self) {
+        if !self
+            .conversation
+            .input
+            .lines()
+            .iter()
+            .all(|line| line.is_empty())
+        {
+            return;
+        }
+        let Some(index) = self
+            .app
+            .conversation
+            .pending_follow_ups
+            .iter()
+            .rposition(|pending| pending.error.is_some())
+        else {
+            return;
+        };
+        let pending = self.app.conversation.pending_follow_ups.remove(index);
+        self.conversation.input.insert_str(&pending.text);
+        self.conversation.history_scroll = 0;
     }
 }
 

@@ -14,6 +14,13 @@ pub struct TranscriptEntry {
     pub content: TranscriptContent,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingFollowUp {
+    pub id: String,
+    pub text: String,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum TranscriptContent {
     User { text: String },
@@ -45,9 +52,11 @@ impl TranscriptEntry {
 pub struct Conversation {
     pub current_thread: Option<HarnessThread>,
     pub transcript: Vec<TranscriptEntry>,
+    pub pending_follow_ups: Vec<PendingFollowUp>,
     pub active_run: Option<RunHandle>,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
+    next_follow_up_id: u64,
 }
 
 impl Conversation {
@@ -55,9 +64,11 @@ impl Conversation {
         Self {
             current_thread: None,
             transcript: Vec::new(),
+            pending_follow_ups: Vec::new(),
             active_run: None,
             status: None,
             approvals: VecDeque::new(),
+            next_follow_up_id: 0,
         }
     }
 
@@ -82,6 +93,7 @@ impl Conversation {
             })
             .collect();
         self.approvals.clear();
+        self.pending_follow_ups.clear();
         self.status = None;
     }
 
@@ -138,6 +150,31 @@ impl Conversation {
                     content: TranscriptContent::Activity(activity),
                 });
             }
+            RunEvent::FollowUpAccepted { id, text } => {
+                if self
+                    .pending_follow_ups
+                    .iter()
+                    .any(|pending| pending.id == id)
+                {
+                    self.pending_follow_ups.retain(|pending| pending.id != id);
+                    self.push_entry(TranscriptEntry {
+                        id: format!("accepted-{id}"),
+                        content: TranscriptContent::User { text },
+                    });
+                }
+            }
+            RunEvent::FollowUpRejected { id, error } => {
+                if let Some(pending) = self
+                    .pending_follow_ups
+                    .iter_mut()
+                    .find(|pending| pending.id == id)
+                {
+                    pending.error = Some(error.clone());
+                    self.status = Some(AgentStatus::Error(format!(
+                        "Could not send follow-up: {error}"
+                    )));
+                }
+            }
             RunEvent::Diagnostic(message) => {
                 self.status = Some(AgentStatus::Error(message));
             }
@@ -158,6 +195,11 @@ impl Conversation {
                 }
             }
             RunEvent::Finished(outcome) => {
+                for pending in &mut self.pending_follow_ups {
+                    if pending.error.is_none() {
+                        pending.error = Some("Run ended before delivery was confirmed".to_owned());
+                    }
+                }
                 self.status = match outcome {
                     RunOutcome::Succeeded => None,
                     RunOutcome::Failed(message) => Some(AgentStatus::Error(message)),
@@ -170,6 +212,11 @@ impl Conversation {
     }
 
     fn run_disconnected(&mut self) {
+        for pending in &mut self.pending_follow_ups {
+            if pending.error.is_none() {
+                pending.error = Some("Run ended before delivery was confirmed".to_owned());
+            }
+        }
         self.active_run = None;
         self.approvals.clear();
         self.status = Some(AgentStatus::Error(
@@ -231,23 +278,23 @@ impl Conversation {
                 return false;
             }
 
-            let result = {
-                let Some(run) = self.active_run.as_ref() else {
-                    return false;
-                };
-                run.send_follow_up(prompt.clone()).await
+            let Some(run) = self.active_run.as_ref() else {
+                return false;
             };
-            match result {
+            self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
+            let id = format!("local-follow-up-{}", self.next_follow_up_id);
+            match run.queue_follow_up(id.clone(), prompt.clone()) {
                 Ok(()) => {
-                    self.transcript.push(TranscriptEntry {
-                        id: format!("local-user-{}", self.transcript.len()),
-                        content: TranscriptContent::User { text: prompt },
+                    self.pending_follow_ups.push(PendingFollowUp {
+                        id,
+                        text: prompt,
+                        error: None,
                     });
                     return true;
                 }
                 Err(error) => {
                     self.status = Some(AgentStatus::Error(format!(
-                        "Could not send follow-up: {error}"
+                        "Could not queue follow-up: {error}"
                     )));
                     return false;
                 }
@@ -309,7 +356,9 @@ impl App {
         self.conversation.apply_run_event(event);
     }
 
-    /// Returns whether the prompt was accepted and appended to the transcript.
+    /// Returns whether the prompt was accepted for dispatch.
+    ///
+    /// Follow-ups stay pending until the run reports that the backend accepted them.
     pub async fn submit_prompt(&mut self, prompt: String, harness: &impl Harness) -> bool {
         let working_dir = self
             .conversation
@@ -457,14 +506,24 @@ mod tests {
         let backend = tokio::spawn(async move {
             let request = requests.recv().await.unwrap();
             assert_eq!(request.text, "check this result");
-            request.complete(Ok(()));
+            request.id
         });
 
         assert!(
             app.submit_prompt("  check this result  ".to_owned(), &harness)
                 .await
         );
-        backend.await.unwrap();
+        assert!(app.conversation.transcript.is_empty());
+        assert_eq!(app.conversation.pending_follow_ups.len(), 1);
+        assert_eq!(
+            app.conversation.pending_follow_ups[0].text,
+            "check this result"
+        );
+        let id = backend.await.unwrap();
+        app.apply_run_event(RunEvent::FollowUpAccepted {
+            id,
+            text: "check this result".to_owned(),
+        });
         assert_eq!(app.conversation.transcript.len(), 1);
         assert_eq!(
             app.conversation.transcript[0].primary_text(),
@@ -474,6 +533,7 @@ mod tests {
             app.conversation.status.as_ref(),
             Some(&AgentStatus::Working)
         );
+        assert!(app.conversation.pending_follow_ups.is_empty());
         assert!(AgentStatus::Working.show_spinner());
         assert!(harness.started_prompts.lock().unwrap().is_empty());
         drop(events);
@@ -493,19 +553,29 @@ mod tests {
             follow_ups,
         ));
         let backend = tokio::spawn(async move {
-            requests
-                .recv()
-                .await
-                .unwrap()
-                .complete(Err("turn already completed".to_owned()));
+            let request = requests.recv().await.unwrap();
+            request.id
         });
 
         assert!(
-            !app.submit_prompt("please continue".to_owned(), &harness)
+            app.submit_prompt("please continue".to_owned(), &harness)
                 .await
         );
-        backend.await.unwrap();
+        let id = backend.await.unwrap();
+        assert_eq!(app.conversation.pending_follow_ups.len(), 1);
+        app.apply_run_event(RunEvent::FollowUpRejected {
+            id,
+            error: "turn already completed".to_owned(),
+        });
         assert!(app.conversation.transcript.is_empty());
+        assert_eq!(
+            app.conversation.pending_follow_ups[0].text,
+            "please continue"
+        );
+        assert_eq!(
+            app.conversation.pending_follow_ups[0].error.as_deref(),
+            Some("turn already completed")
+        );
         assert_eq!(
             app.conversation.status,
             Some(AgentStatus::Error(
