@@ -16,7 +16,7 @@ use t2code_app::{
 };
 use t2code_harness::{Harness, HarnessThread};
 
-use super::wrapping::{truncate_with_ellipsis, wrap_with_indent};
+use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 use super::{Screen, Tui};
 
 pub(super) enum ThreadAction {
@@ -78,7 +78,7 @@ impl ThreadListView {
         for (group_index, (directory, thread_indices)) in groups.into_iter().enumerate() {
             let heading = directory
                 .as_deref()
-                .map(|path| path.display().to_string())
+                .map(display_path)
                 .unwrap_or_else(|| "Unknown working directory".to_owned());
             let heading_style = Style::default()
                 .fg(Color::DarkGray)
@@ -525,6 +525,33 @@ mod tests {
         assert!(rows[4].is_empty());
         assert_eq!(rows[5], second_directory.display().to_string());
         assert!(rows[6].contains("Second directory"));
+    }
+
+    #[test]
+    fn thread_list_shortens_home_directory() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let directory = std::path::PathBuf::from(home).join("projects/t2code");
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        ui.app.threads.items.push(HarnessThread {
+            id: "thread-1".to_owned(),
+            name: Some("Test thread".to_owned()),
+            preview: String::new(),
+            working_dir: Some(directory),
+            model: "unknown".to_owned(),
+            reasoning_effort: "default".to_owned(),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let row = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+
+        assert_eq!(row, "~/projects/t2code");
     }
 
     #[test]

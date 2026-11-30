@@ -1,3 +1,8 @@
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
+
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -7,6 +12,22 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) const ASSISTANT_MARKER: &str = "• ";
 pub(crate) const ACTIVITY_INDENT: &str = "  ";
+
+pub(crate) fn display_path(path: &Path) -> String {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let Some(home) = home.as_deref() else {
+        return path.display().to_string();
+    };
+
+    let Ok(relative) = path.strip_prefix(home) else {
+        return path.display().to_string();
+    };
+    if relative.as_os_str().is_empty() {
+        "~".to_owned()
+    } else {
+        Path::new("~").join(relative).display().to_string()
+    }
+}
 
 pub(crate) fn wrap_with_indent(
     text: &str,
@@ -186,7 +207,8 @@ fn make_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{ellipsis_line, truncate_with_ellipsis, wrap_with_indent};
+    use super::{display_path, ellipsis_line, truncate_with_ellipsis, wrap_with_indent};
+    use std::path::Path;
     use unicode_width::UnicodeWidthStr;
 
     #[test]
@@ -224,6 +246,23 @@ mod tests {
             assert_eq!(truncated, expected);
             assert!(UnicodeWidthStr::width(truncated.as_str()) <= usize::from(width));
         }
+    }
+
+    #[test]
+    fn display_path_shortens_the_home_directory() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let home = Path::new(&home);
+        assert_eq!(display_path(home), "~");
+        assert_eq!(
+            display_path(&home.join("projects/t2code")),
+            "~/projects/t2code"
+        );
+        assert_eq!(
+            display_path(Path::new("workspace/t2code")),
+            "workspace/t2code"
+        );
     }
 
     #[test]

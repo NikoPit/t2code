@@ -22,7 +22,8 @@ use t2code_harness::{
 use unicode_width::UnicodeWidthStr;
 
 use super::wrapping::{
-    ACTIVITY_INDENT, ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent,
+    ACTIVITY_INDENT, display_path, ellipsis_line, truncate_with_ellipsis, wrap_styled_line,
+    wrap_with_indent,
 };
 use super::{Screen, Tui};
 
@@ -460,7 +461,7 @@ fn draw_footer(
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" · ", separator),
-            Span::styled(working_dir.display().to_string(), value),
+            Span::styled(display_path(working_dir), value),
             Span::styled(" · ", separator),
             Span::styled(thread_name, value),
         ])),
@@ -1002,6 +1003,29 @@ mod tests {
             terminal.backend().buffer()[(separator_x + 3, 0)].fg,
             Color::White
         );
+    }
+
+    #[test]
+    fn footer_shortens_home_directory() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let working_dir = std::path::PathBuf::from(home).join("projects/t2code");
+        let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        terminal
+            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, None, "Codex"))
+            .unwrap();
+
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains(" · ~/projects/t2code · New thread"));
     }
 
     #[tokio::test]
