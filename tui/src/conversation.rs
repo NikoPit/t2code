@@ -385,10 +385,7 @@ fn pending_follow_up_lines(conversation: &Conversation, width: u16) -> Vec<Line<
                 + UnicodeWidthStr::width(text.as_str())
                 + usize::from(label_width),
         );
-        let mut line = Line::from(vec![
-            Span::styled(marker, style),
-            Span::styled(text, style),
-        ]);
+        let mut line = Line::from(vec![Span::styled(marker, style), Span::styled(text, style)]);
         if show_label {
             line.push_span(Span::styled(
                 format!("{}{label}", " ".repeat(padding)),
@@ -461,6 +458,7 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
     let (label, input, output) = match &activity.kind {
         AgentActivityKind::CommandExecution {
             command,
+            display_command,
             output,
             exit_code,
         } => {
@@ -471,7 +469,9 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
                 }
                 output.push_str(&format!("Exit code: {exit_code}"));
             }
-            (action.to_owned(), command.clone(), output)
+            // The adapter owns display formatting. Other backends can use the original.
+            let input = display_command.as_ref().unwrap_or(command).clone();
+            (action.to_owned(), input, output)
         }
         AgentActivityKind::FileChange { changes } => {
             let mut heading = activity_input_line(&format!("{action} files"), action);
@@ -787,9 +787,40 @@ mod tests {
             status: Some(ActivityStatus::Completed),
             kind: AgentActivityKind::CommandExecution {
                 command: command.to_owned(),
+                display_command: None,
                 output: None,
                 exit_code: Some(0),
             },
+        }
+    }
+
+    #[test]
+    fn adapter_display_text_controls_command_rendering() {
+        let command = "/bin/zsh -lc 'printf \"hello world\"'";
+        let display = "printf \"hello world\"";
+        let activity = AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::CommandExecution {
+                command: command.to_owned(),
+                display_command: Some(display.to_owned()),
+                output: None,
+                exit_code: Some(0),
+            },
+        };
+        for show_full in [false, true] {
+            assert_eq!(
+                render_activity(&activity, 24, show_full),
+                render_activity(&command_activity(display), 24, show_full)
+            );
+        }
+    }
+
+    #[test]
+    fn shell_wrappers_stay_visible_without_an_adapter_display_override() {
+        let command = "/bin/zsh -lc 'echo hello'";
+        for show_full in [false, true] {
+            let lines = render_activity(&command_activity(command), 80, show_full);
+            assert_eq!(lines[0].to_string(), format!("  Ran {command}"));
         }
     }
 
@@ -1113,6 +1144,7 @@ mod tests {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::CommandExecution {
                     command: "command --a-very-long-argument-that-does-not-wrap".to_owned(),
+                    display_command: None,
                     output: Some(
                         "first output line\nsecond output line\nthird output line\nfourth output line"
                             .to_owned(),
@@ -1152,6 +1184,7 @@ mod tests {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::CommandExecution {
                     command: "command --a-very-long-argument-that-wraps-when-full".to_owned(),
+                    display_command: None,
                     output: Some(
                         "first output line\nsecond output line\nthird output line\nfourth output line"
                             .to_owned(),

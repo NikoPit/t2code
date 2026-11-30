@@ -2,7 +2,9 @@ use codex_codes::{Notification, ServerRequest, ThreadItem, ThreadItemPayload};
 
 use t2code_harness::{AgentActivity, AgentActivityKind, AgentStatus, RunEvent};
 
-use super::activity::{command_status, file_change_status, file_changes, mcp_output, mcp_status};
+use super::activity::{
+    command_status, display_command, file_change_status, file_changes, mcp_output, mcp_status,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum ApprovalKind {
@@ -52,6 +54,8 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
             activity: AgentActivity {
                 status: Some(command_status(status)),
                 kind: AgentActivityKind::CommandExecution {
+                    // Keep Codex's wrapper out of the display without replacing the original.
+                    display_command: display_command(&command),
                     command,
                     output: aggregated_output.filter(|output| !output.is_empty()),
                     exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
@@ -207,6 +211,7 @@ mod tests {
                     status: Some(ActivityStatus::Completed),
                     kind: AgentActivityKind::CommandExecution {
                         command,
+                        display_command: None,
                         output: Some(output),
                         exit_code: Some(0),
                     },
@@ -214,6 +219,43 @@ mod tests {
                 ..
             } if command == "cargo test --all" && output == "first\nsecond"
         ));
+    }
+
+    #[test]
+    fn preserves_original_commands_and_derives_display_for_live_events() {
+        let command = "/bin/zsh -lc 'cargo test --all'";
+        for (method, status) in [
+            ("item/started", "inProgress"),
+            ("item/completed", "completed"),
+        ] {
+            let event = normalize_notification(notification(
+                method,
+                json!({"item": {
+                    "id": "tool-1",
+                    "type": "commandExecution",
+                    "command": command,
+                    "commandActions": [],
+                    "cwd": null,
+                    "status": status
+                }}),
+            ))
+            .unwrap();
+
+            assert!(matches!(
+                event,
+                RunEvent::Activity {
+                    activity: AgentActivity {
+                        kind: AgentActivityKind::CommandExecution {
+                            command: original,
+                            display_command: Some(display),
+                            ..
+                        },
+                        ..
+                    },
+                    ..
+                } if original == command && display == "cargo test --all"
+            ));
+        }
     }
 
     #[test]

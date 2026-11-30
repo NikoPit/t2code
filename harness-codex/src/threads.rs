@@ -16,7 +16,9 @@ use t2code_harness::{
     AgentActivity, AgentActivityKind, HarnessThread, ThreadMessage, ThreadMessageContent,
 };
 
-use super::activity::{command_status, file_change_status, file_changes, mcp_output, mcp_status};
+use super::activity::{
+    command_status, display_command, file_change_status, file_changes, mcp_output, mcp_status,
+};
 use super::session::{STARTUP_TIMEOUT, connect, thread_params};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -267,6 +269,8 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
             let content = ThreadMessageContent::Activity(AgentActivity {
                 status: Some(command_status(status)),
                 kind: AgentActivityKind::CommandExecution {
+                    // Saved commands use the same display rules as live events.
+                    display_command: display_command(&command),
                     command,
                     output: aggregated_output.filter(|output| !output.is_empty()),
                     exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
@@ -460,11 +464,39 @@ mod tests {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::CommandExecution {
                     command: "cargo test --all".to_owned(),
+                    display_command: None,
                     output: Some("first\nsecond".to_owned()),
                     exit_code: Some(0),
                 },
             })
         );
+    }
+
+    #[test]
+    fn preserves_original_commands_and_derives_display_for_history() {
+        let command = "/bin/zsh -lc 'cargo test --all'";
+        let item = serde_json::from_value::<ThreadItem>(serde_json::json!({
+            "id": "tool-1",
+            "type": "commandExecution",
+            "command": command,
+            "commandActions": [],
+            "cwd": null,
+            "status": "completed"
+        }))
+        .unwrap();
+        let message = normalize_history_item(item).unwrap();
+
+        assert!(matches!(
+            message.content,
+            ThreadMessageContent::Activity(AgentActivity {
+                kind: AgentActivityKind::CommandExecution {
+                    command: original,
+                    display_command: Some(display),
+                    ..
+                },
+                ..
+            }) if original == command && display == "cargo test --all"
+        ));
     }
 
     #[test]

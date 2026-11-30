@@ -56,7 +56,10 @@ pub enum ActivityStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentActivityKind {
     CommandExecution {
+        /// Original command reported by the backend, including execution wrappers.
         command: String,
+        /// Optional backend-provided display text. Use `command` when absent.
+        display_command: Option<String>,
         output: Option<String>,
         exit_code: Option<i32>,
     },
