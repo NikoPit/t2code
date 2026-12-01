@@ -32,6 +32,9 @@ pub(super) struct ConversationView {
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
+    prompt_history: Vec<String>,
+    prompt_history_index: Option<usize>,
+    prompt_history_draft: Option<String>,
 }
 
 impl Default for ConversationView {
@@ -41,6 +44,9 @@ impl Default for ConversationView {
             history_scroll: 0,
             full_activity_details: false,
             selection: RefCell::default(),
+            prompt_history: Vec::new(),
+            prompt_history_index: None,
+            prompt_history_draft: None,
         }
     }
 }
@@ -50,6 +56,14 @@ impl ConversationView {
         self.selection.get_mut().clear();
         self.input = prompt_editor();
         self.history_scroll = 0;
+        self.prompt_history.clear();
+        self.prompt_history_index = None;
+        self.prompt_history_draft = None;
+    }
+
+    fn set_input_text(&mut self, text: &str) {
+        self.input = prompt_editor();
+        self.input.insert_str(text);
     }
 
     pub(super) fn toggle_activity_details(&mut self) {
@@ -325,7 +339,7 @@ impl Tui {
             return;
         }
 
-        if !self.handle_history_scroll_key(key.code) {
+        if !self.handle_history_scroll_key(key.code) && !self.handle_prompt_history_key(key) {
             self.conversation.input.input(key);
         }
     }
@@ -338,6 +352,72 @@ impl Tui {
         };
         self.conversation.scroll_history_lines(lines);
         true
+    }
+
+    fn handle_prompt_history_key(&mut self, key: KeyEvent) -> bool {
+        if !key.modifiers.is_empty() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Up if self.conversation.input.cursor().0 == 0 => {
+                if self.conversation.prompt_history_index.is_none() {
+                    let history = self
+                        .app
+                        .conversation
+                        .focused_session()
+                        .expect("thread is open")
+                        .transcript
+                        .iter()
+                        .filter_map(|entry| match &entry.content {
+                            TranscriptContent::User { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    if history.is_empty() {
+                        return false;
+                    }
+                    self.conversation.prompt_history = history;
+                    self.conversation.prompt_history_draft =
+                        Some(self.conversation.input.lines().join("\n"));
+                    self.conversation.prompt_history_index =
+                        Some(self.conversation.prompt_history.len() - 1);
+                } else if let Some(index) = self.conversation.prompt_history_index.as_mut() {
+                    *index = index.saturating_sub(1);
+                }
+
+                if let Some(index) = self.conversation.prompt_history_index {
+                    let prompt = self.conversation.prompt_history[index].clone();
+                    self.conversation.set_input_text(&prompt);
+                }
+                true
+            }
+            KeyCode::Down
+                if self.conversation.prompt_history_index.is_some()
+                    && self.conversation.input.cursor().0 + 1
+                        >= self.conversation.input.lines().len() =>
+            {
+                let index = self
+                    .conversation
+                    .prompt_history_index
+                    .expect("history navigation is active");
+                if index + 1 < self.conversation.prompt_history.len() {
+                    self.conversation.prompt_history_index = Some(index + 1);
+                    let prompt = self.conversation.prompt_history[index + 1].clone();
+                    self.conversation.set_input_text(&prompt);
+                } else {
+                    let draft = self
+                        .conversation
+                        .prompt_history_draft
+                        .take()
+                        .unwrap_or_default();
+                    self.conversation.prompt_history.clear();
+                    self.conversation.prompt_history_index = None;
+                    self.conversation.set_input_text(&draft);
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     async fn handle_approval_key(&mut self, key: KeyEvent) {
@@ -1093,6 +1173,72 @@ mod tests {
 
         dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollDown), &harness).await;
         assert_eq!(ui.conversation.history_scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn up_and_down_navigate_prompt_history_and_restore_the_draft() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let session = ui
+            .app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open");
+        session.transcript.extend([
+            TranscriptEntry {
+                id: "user-1".to_owned(),
+                content: TranscriptContent::User {
+                    text: "first prompt".to_owned(),
+                },
+            },
+            TranscriptEntry {
+                id: "user-2".to_owned(),
+                content: TranscriptContent::User {
+                    text: "second prompt".to_owned(),
+                },
+            },
+        ]);
+        ui.conversation.input.insert_str("unfinished draft");
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["first prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["unfinished draft"]);
+    }
+
+    #[tokio::test]
+    async fn up_moves_within_a_multiline_draft_before_recalling_history() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "user-1".to_owned(),
+                content: TranscriptContent::User {
+                    text: "previous prompt".to_owned(),
+                },
+            });
+        ui.conversation.input.insert_str("draft line one");
+        ui.conversation.input.insert_newline();
+        ui.conversation.input.insert_str("draft line two");
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+
+        assert_eq!(
+            ui.conversation.input.lines(),
+            &["draft line one", "draft line two"]
+        );
+        assert_eq!(ui.conversation.input.cursor().0, 0);
     }
 
     #[tokio::test]
