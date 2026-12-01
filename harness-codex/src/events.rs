@@ -21,6 +21,12 @@ pub(super) fn normalize_notification(notification: Notification) -> Vec<RunEvent
         }],
         Notification::ItemStarted(event) => normalize_item(event.item, false),
         Notification::ItemCompleted(event) => normalize_item(event.item, true),
+        Notification::Error(error) if error.will_retry => {
+            vec![RunEvent::Status(AgentStatus::Custom {
+                text: error.error.message,
+                show_spinner: true,
+            })]
+        }
         Notification::Error(error) => vec![RunEvent::Diagnostic(error.error.message)],
         _ => Vec::new(),
     }
@@ -162,6 +168,43 @@ mod tests {
             matches!(message, Some(RunEvent::AssistantMessage { item_id, text })
             if item_id == "1" && text == "hello!")
         );
+    }
+
+    #[test]
+    fn retryable_codex_errors_are_in_progress_statuses() {
+        let event = normalize_notification(notification(
+            "error",
+            json!({
+                "error": {"message": "Reconnecting 1/5"},
+                "threadId": "thread",
+                "turnId": "turn",
+                "willRetry": true
+            }),
+        ))
+        .pop();
+
+        assert!(matches!(
+            event,
+            Some(RunEvent::Status(AgentStatus::Custom {
+                text,
+                show_spinner: true
+            })) if text == "Reconnecting 1/5"
+        ));
+
+        let event = normalize_notification(notification(
+            "error",
+            json!({
+                "error": {"message": "Request failed"},
+                "threadId": "thread",
+                "turnId": "turn",
+                "willRetry": false
+            }),
+        ))
+        .pop();
+        assert!(matches!(
+            event,
+            Some(RunEvent::Diagnostic(message)) if message == "Request failed"
+        ));
     }
 
     #[test]
