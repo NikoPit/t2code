@@ -228,14 +228,19 @@ impl Tui {
         let Event::Key(key) = event else {
             return false;
         };
-        if key.kind != KeyEventKind::Press {
+        if key.kind == KeyEventKind::Release {
             return false;
+        }
+        if key.kind == KeyEventKind::Repeat {
+            return self.threads.pending_delete.is_none()
+                && (matches!(key.code, KeyCode::Enter | KeyCode::Right)
+                    || (key.code == KeyCode::Char('l') && key.modifiers.is_empty()));
         }
         if self.threads.pending_delete.is_some() {
             return matches!(key.code, KeyCode::Esc | KeyCode::Char('y' | 'Y'));
         }
-        key.code == KeyCode::Enter
-            || (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('n' | 'd')))
+        matches!(key.code, KeyCode::Enter | KeyCode::Right)
+            || (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('l' | 'n' | 'd')))
     }
 
     pub(super) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
@@ -250,7 +255,12 @@ impl Tui {
             };
         }
         match key.code {
-            KeyCode::Enter => self.selected_thread().cloned().map(ThreadAction::Open),
+            KeyCode::Enter | KeyCode::Right => {
+                self.selected_thread().cloned().map(ThreadAction::Open)
+            }
+            KeyCode::Char('l') if key.modifiers.is_empty() => {
+                self.selected_thread().cloned().map(ThreadAction::Open)
+            }
             KeyCode::Char('n') if key.modifiers.is_empty() => Some(ThreadAction::Create),
             KeyCode::Char('d') if key.modifiers.is_empty() => self
                 .selected_thread()
@@ -517,7 +527,7 @@ impl Tui {
             KeyCode::Char('j') if key.modifiers.is_empty() => self
                 .threads
                 .move_selection_down(self.app.threads.items.len()),
-            KeyCode::Enter | KeyCode::Char('n' | 'd') => {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'n' | 'd') => {
                 if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
                     self.execute_thread_action_without_redraw(action, harness)
                         .await;
@@ -550,6 +560,40 @@ mod tests {
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn opening_keys_work_after_returning_left_during_a_refresh() {
+        let harness = TestHarness::default();
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        for code in [KeyCode::Enter, KeyCode::Right, KeyCode::Char('l')] {
+            for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+                let mut ui = crate::test_support::conversation_ui();
+                dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+                assert_eq!(ui.screen, Screen::Threads);
+                assert!(ui.threads.refresh_requested);
+
+                let event = Event::Key(crossterm::event::KeyEvent::new_with_kind(
+                    code,
+                    KeyModifiers::empty(),
+                    kind,
+                ));
+                assert!(ui.is_thread_action_event(&event), "{code:?} {kind:?}");
+                ui.execute_thread_action(
+                    ui.thread_action_for_event(&event).unwrap(),
+                    &harness,
+                    &mut terminal,
+                )
+                .await
+                .unwrap();
+                assert_eq!(ui.screen, Screen::Conversation);
+
+                // A refresh completing after opening must preserve the screen.
+                ui.complete_thread_refresh(Ok(vec![test_thread()]));
+                assert_eq!(ui.screen, Screen::Conversation);
+            }
+        }
+        assert!(harness.loaded_threads.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn mouse_wheel_moves_thread_selection() {

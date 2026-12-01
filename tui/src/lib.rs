@@ -81,7 +81,7 @@ impl Tui {
         harness: &impl Harness,
     ) -> ControlFlow<()> {
         if let Event::Key(key) = &event {
-            if key.kind != KeyEventKind::Press {
+            if key.kind != KeyEventKind::Press && !self.is_thread_action_event(&event) {
                 return ControlFlow::Continue(());
             }
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
