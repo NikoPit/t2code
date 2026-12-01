@@ -1,5 +1,6 @@
 mod conversation;
 mod markdown;
+mod selection;
 mod status;
 mod threads;
 mod wrapping;
@@ -10,6 +11,7 @@ mod test_support;
 use std::{ops::ControlFlow, path::PathBuf, time::Duration};
 
 use anyhow::Result;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -84,8 +86,26 @@ impl Tui {
             if key.kind != KeyEventKind::Press && !self.is_thread_action_event(&event) {
                 return ControlFlow::Continue(());
             }
-            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                return ControlFlow::Break(());
+            if is_copy_key(key.code, key.modifiers) {
+                if self.screen == Screen::Conversation
+                    && let Some(text) = self.conversation.selection.borrow().text()
+                {
+                    let payload = BASE64_STANDARD.encode(text);
+                    let sequence = if std::env::var_os("TMUX").is_some() {
+                        format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")
+                    } else {
+                        format!("\x1b]52;c;{payload}\x07")
+                    };
+                    use std::io::Write;
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = stdout.write_all(sequence.as_bytes());
+                    let _ = stdout.flush();
+                    return ControlFlow::Continue(());
+                }
+                if key.modifiers == KeyModifiers::CONTROL {
+                    return ControlFlow::Break(());
+                }
+                return ControlFlow::Continue(());
             }
             if self.screen == Screen::Threads
                 && key.code == KeyCode::Char('q')
@@ -137,6 +157,7 @@ impl Tui {
                         | RunEvent::ApprovalRequired(_)
                 )
             )
+            && !self.conversation.selection.borrow().active()
         {
             self.conversation.history_scroll = 0;
         }
@@ -188,6 +209,13 @@ impl Tui {
         self.conversation.input.insert_str(&pending.text);
         self.conversation.history_scroll = 0;
     }
+}
+
+fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    matches!(code, KeyCode::Char('c' | 'C'))
+        && (modifiers == KeyModifiers::CONTROL
+            || modifiers == KeyModifiers::SUPER
+            || modifiers == (KeyModifiers::SUPER | KeyModifiers::SHIFT))
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
@@ -342,6 +370,60 @@ mod tests {
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn copy_shortcut_accepts_command_c_for_macos_and_control_c_elsewhere() {
+        assert!(is_copy_key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(is_copy_key(KeyCode::Char('c'), KeyModifiers::SUPER));
+        assert!(is_copy_key(
+            KeyCode::Char('C'),
+            KeyModifiers::SUPER | KeyModifiers::SHIFT
+        ));
+        assert!(!is_copy_key(KeyCode::Char('c'), KeyModifiers::ALT));
+    }
+
+    #[tokio::test]
+    async fn escape_clears_a_mouse_selection_without_leaving_the_conversation() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+        use t2code_app::conversation::TranscriptEntry;
+
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.app
+            .conversation
+            .focused_session_mut()
+            .unwrap()
+            .transcript
+            .push(TranscriptEntry {
+                id: "selection-test".into(),
+                content: t2code_app::conversation::TranscriptContent::System {
+                    text: "hello 你好".into(),
+                },
+            });
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        for (kind, column) in [
+            (MouseEventKind::Down(MouseButton::Left), 0),
+            (MouseEventKind::Drag(MouseButton::Left), 5),
+            (MouseEventKind::Up(MouseButton::Left), 5),
+        ] {
+            dispatch(
+                &mut ui,
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row: 0,
+                    modifiers: KeyModifiers::empty(),
+                }),
+                &harness,
+            )
+            .await;
+        }
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert!(!ui.conversation.selection.borrow().active());
+    }
 
     #[tokio::test]
     async fn thread_menu_is_the_default_and_opening_a_thread_loads_its_history() {

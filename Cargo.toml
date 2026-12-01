@@ -13,6 +13,7 @@ t2code-app = { path = "app", version = "0.1.0" }
 t2code-tui = { path = "tui", version = "0.1.0" }
 
 anyhow = "1"
+base64 = "0.23"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 codex-codes = { version = "0.169.14", default-features = false, features = ["async-client"] }
@@ -30,4 +31,5 @@ serde_json = "1"
 shlex = "2"
 unicode-truncate = "2"
 unicode-width = "0.2"
+unicode-segmentation = "1"
 tempfile = "3"

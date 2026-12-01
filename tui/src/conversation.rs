@@ -1,4 +1,4 @@
-use std::{path::Path, sync::LazyLock};
+use std::{cell::RefCell, path::Path, sync::LazyLock};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::{
@@ -31,6 +31,7 @@ pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
+    pub(super) selection: RefCell<super::selection::Selection>,
 }
 
 impl Default for ConversationView {
@@ -39,12 +40,14 @@ impl Default for ConversationView {
             input: prompt_editor(),
             history_scroll: 0,
             full_activity_details: false,
+            selection: RefCell::default(),
         }
     }
 }
 
 impl ConversationView {
     pub(super) fn clear_prompt(&mut self) {
+        self.selection.get_mut().clear();
         self.input = prompt_editor();
         self.history_scroll = 0;
     }
@@ -54,6 +57,10 @@ impl ConversationView {
     }
 
     pub(super) fn scroll_history_lines(&mut self, lines: i16) {
+        if self.selection.borrow().active() {
+            self.selection.get_mut().scroll_lines(lines);
+            return;
+        }
         if lines > 0 {
             self.history_scroll = self.history_scroll.saturating_add(lines as u16);
         } else {
@@ -170,6 +177,7 @@ impl ConversationView {
         conversation: &ThreadSession,
     ) {
         let mut lines = Vec::new();
+        let mut content_starts = Vec::new();
         for entry in &conversation.transcript {
             let (text, marker, text_style) = match &entry.content {
                 TranscriptContent::User { text } => (
@@ -188,7 +196,9 @@ impl ConversationView {
                         area.width,
                         Style::default().fg(Color::White),
                     ));
+                    content_starts.resize(lines.len(), 2);
                     lines.push(Line::default());
+                    content_starts.push(0);
                     continue;
                 }
                 TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
@@ -198,7 +208,9 @@ impl ConversationView {
                         area.width,
                         self.full_activity_details,
                     ));
+                    content_starts.resize(lines.len(), 0);
                     lines.push(Line::default());
+                    content_starts.push(0);
                     continue;
                 }
             };
@@ -214,17 +226,18 @@ impl ConversationView {
                     }
                     spans.push(Span::styled(content.to_owned(), text_style));
                     lines.push(Line::from(spans));
+                    content_starts.push(UnicodeWidthStr::width(indent));
                 }
             }
             lines.push(Line::default());
+            content_starts.push(0);
         }
+        let mut selection = self.selection.borrow_mut();
+        let scroll = selection.update(&lines, area, self.history_scroll);
+        selection.set_content_starts(content_starts);
         let paragraph = Paragraph::new(Text::from(lines));
-        let total_lines = paragraph.line_count(area.width);
-        let max_scroll = total_lines.saturating_sub(area.height as usize);
-        let scroll = max_scroll
-            .saturating_sub(self.history_scroll as usize)
-            .min(u16::MAX as usize) as u16;
         frame.render_widget(paragraph.scroll((scroll, 0)), area);
+        selection.highlight(frame);
     }
 }
 
@@ -241,7 +254,7 @@ impl Tui {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.conversation.scroll_history_lines(3),
                 MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
-                _ => {}
+                _ => self.conversation.selection.get_mut().mouse(mouse),
             },
             Event::Paste(text)
                 if self
@@ -259,6 +272,10 @@ impl Tui {
     }
 
     async fn handle_conversation_key(&mut self, key: KeyEvent, harness: &impl Harness) {
+        if key.code == KeyCode::Esc && self.conversation.selection.borrow().active() {
+            self.conversation.selection.get_mut().clear();
+            return;
+        }
         if key.code == KeyCode::Esc {
             if !self.app.cancel_run() {
                 self.show_threads();
@@ -513,8 +530,15 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
                     .lines()
                     .filter(|line| show_full || !line.starts_with("@@"))
                     .collect::<Vec<_>>();
-                let hidden = if show_full { 0 } else { diff_lines.len().saturating_sub(3) };
-                for diff_line in diff_lines.iter().take(if show_full { usize::MAX } else { 3 }) {
+                let hidden = if show_full {
+                    0
+                } else {
+                    diff_lines.len().saturating_sub(3)
+                };
+                for diff_line in diff_lines
+                    .iter()
+                    .take(if show_full { usize::MAX } else { 3 })
+                {
                     let style = diff_line_style(diff_line);
                     let rendered = if show_full {
                         wrap_with_indent(diff_line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
@@ -522,14 +546,20 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
                         vec![truncate_with_ellipsis(diff_line, width.saturating_sub(2))]
                     };
                     lines.extend(rendered.into_iter().map(|line| {
-                        Line::from(vec![Span::styled(ACTIVITY_INDENT, Style::default()), Span::styled(line, style)])
+                        Line::from(vec![
+                            Span::styled(ACTIVITY_INDENT, Style::default()),
+                            Span::styled(line, style),
+                        ])
                     }));
                 }
                 if hidden > 0 {
                     let line_label = if hidden == 1 { "line" } else { "lines" };
                     lines.push(Line::from(vec![
                         Span::raw(ACTIVITY_INDENT),
-                        Span::styled(format!("+ {hidden} {line_label} (ctrl+t to expand)"), Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!("+ {hidden} {line_label} (ctrl+t to expand)"),
+                            Style::default().fg(Color::DarkGray),
+                        ),
                     ]));
                 }
             }

@@ -1280,6 +1280,7 @@ name = "t2code-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "crossterm",
  "futures-util",
  "ratatui",
@@ -1294,6 +1295,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tui-markdown",
+ "unicode-segmentation",
  "unicode-truncate",
  "unicode-width",
 ]
