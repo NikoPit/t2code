@@ -21,12 +21,14 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::ConversationView;
 use t2code_app::App;
 use t2code_harness::{Harness, HarnessThread, RunEvent};
 use threads::ThreadListView;
+
+const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 const THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -43,6 +45,7 @@ struct Tui {
     threads: ThreadListView,
     conversation: ConversationView,
     spinner_frame: usize,
+    quit_deadline: Option<Instant>,
 }
 
 impl Tui {
@@ -54,6 +57,7 @@ impl Tui {
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
             spinner_frame: 0,
+            quit_deadline: None,
         }
     }
 
@@ -77,11 +81,26 @@ impl Tui {
         }
     }
 
+    fn reset_quit_on_input(&mut self, event: &Event) {
+        match event {
+            Event::Key(key)
+                if key.kind != KeyEventKind::Release
+                    && !(is_copy_key(key.code, key.modifiers)
+                        && key.modifiers == KeyModifiers::CONTROL) =>
+            {
+                self.quit_deadline = None;
+            }
+            Event::Paste(_) => self.quit_deadline = None,
+            _ => {}
+        }
+    }
+
     async fn handle_terminal_event(
         &mut self,
         event: Event,
         harness: &impl Harness,
     ) -> ControlFlow<()> {
+        self.reset_quit_on_input(&event);
         if let Event::Key(key) = &event {
             if key.kind != KeyEventKind::Press && !self.is_thread_action_event(&event) {
                 return ControlFlow::Continue(());
@@ -90,6 +109,7 @@ impl Tui {
                 if self.screen == Screen::Conversation
                     && let Some(text) = self.conversation.selection.borrow().text()
                 {
+                    self.quit_deadline = None;
                     let payload = BASE64_STANDARD.encode(text);
                     let sequence = if std::env::var_os("TMUX").is_some() {
                         format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")
@@ -103,7 +123,11 @@ impl Tui {
                     return ControlFlow::Continue(());
                 }
                 if key.modifiers == KeyModifiers::CONTROL {
-                    return ControlFlow::Break(());
+                    let now = Instant::now();
+                    if self.quit_deadline.is_some_and(|deadline| now < deadline) {
+                        return ControlFlow::Break(());
+                    }
+                    self.quit_deadline = Some(now + QUIT_CONFIRMATION_TIMEOUT);
                 }
                 return ControlFlow::Continue(());
             }
@@ -225,6 +249,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             &ui.app.threads,
             &ui.app.conversation,
             ui.spinner_frame,
+            ui.quit_deadline.is_some(),
         ),
         Screen::Conversation => ui.conversation.draw(
             frame,
@@ -234,6 +259,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 .expect("thread is open"),
             &ui.app.working_dir,
             ui.spinner_frame,
+            ui.quit_deadline.is_some(),
             ui.harness_name,
         ),
     }
@@ -244,6 +270,7 @@ enum RuntimeInput {
     ThreadsLoaded(Result<Vec<HarnessThread>>),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
+    QuitConfirmationExpired,
 }
 
 pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
@@ -292,6 +319,9 @@ async fn run_terminal(
             terminal.draw(|frame| draw(frame, &ui))?;
 
             let event = tokio::select! {
+                _ = async {
+                    tokio::time::sleep_until(ui.quit_deadline.expect("quit confirmation is pending")).await;
+                }, if ui.quit_deadline.is_some() => RuntimeInput::QuitConfirmationExpired,
                 input = input_events.next() => RuntimeInput::Terminal(input),
                 result = async { thread_load.as_mut().expect("thread load is pending").await },
                     if thread_load.is_some() => {
@@ -309,10 +339,12 @@ async fn run_terminal(
                 }
                 RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
                 RuntimeInput::RunUpdate(None) => {}
+                RuntimeInput::QuitConfirmationExpired => ui.quit_deadline = None,
                 RuntimeInput::AnimationTick => {
                     ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
                 }
                 RuntimeInput::Terminal(Some(Ok(event))) => {
+                    ui.reset_quit_on_input(&event);
                     if initial_thread_load_pending && ui.is_thread_action_event(&event) {
                         continue;
                     }
@@ -807,7 +839,7 @@ mod tests {
         assert!(
             ui.handle_terminal_event(quit.clone(), &harness)
                 .await
-                .is_break()
+                .is_continue()
         );
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &[""]);
@@ -837,6 +869,12 @@ mod tests {
                 .unwrap();
         });
 
+        assert!(
+            ui.handle_terminal_event(quit.clone(), &harness)
+                .await
+                .is_continue()
+        );
+        assert!(!cancel.is_cancelled());
         assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
         ui.app.shutdown().await;
         producer.await.unwrap();
@@ -849,6 +887,80 @@ mod tests {
                 .active_run
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn quit_confirmation_resets_on_other_input_and_expiry() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        dispatch(&mut ui, quit.clone(), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('x')), &harness).await;
+        assert!(ui.quit_deadline.is_none());
+        assert_eq!(ui.conversation.input.lines(), &["x"]);
+        dispatch(&mut ui, quit.clone(), &harness).await;
+        ui.quit_deadline = Some(Instant::now() - Duration::from_millis(1));
+        dispatch(&mut ui, quit.clone(), &harness).await;
+        assert!(ui.quit_deadline.unwrap() > Instant::now());
+        let repeat = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        ));
+        dispatch(&mut ui, repeat, &harness).await;
+        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+    }
+
+    #[tokio::test]
+    async fn quit_hint_replaces_status_and_restores_it_on_both_screens() {
+        use ratatui::{Terminal, backend::TestBackend, style::Color};
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.app.conversation.focused_session_mut().unwrap().status =
+            Some(t2code_harness::AgentStatus::Working);
+        ui.app.threads.status = Some(t2code_app::threads::ThreadStatus::info("Loading threads"));
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        for screen in [Screen::Conversation, Screen::Threads] {
+            ui.screen = screen;
+            ui.quit_deadline = None;
+            dispatch(
+                &mut ui,
+                Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                &harness,
+            )
+            .await;
+            terminal.draw(|frame| draw(frame, &ui)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+            let hint_y = if screen == Screen::Conversation {
+                7
+            } else {
+                11
+            };
+            assert!(row(hint_y).starts_with("Press Ctrl+C again to quit"));
+            assert_eq!(buffer[(0, hint_y)].fg, Color::Yellow);
+            let status_text = if screen == Screen::Conversation {
+                "Working"
+            } else {
+                "Loading threads"
+            };
+            assert!(!(0..12).any(|y| row(y).contains(status_text)));
+            dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+            terminal.draw(|frame| draw(frame, &ui)).unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(!text.contains("Press Ctrl+C again to quit"));
+            let buffer = terminal.backend().buffer();
+            let restored_status = (0..80)
+                .map(|x| buffer[(x, hint_y)].symbol())
+                .collect::<String>();
+            assert!(restored_status.contains(status_text));
+        }
     }
 
     #[tokio::test]

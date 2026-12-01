@@ -51,13 +51,14 @@ impl ThreadListView {
         threads: &Threads,
         conversations: &Conversation,
         spinner_frame: usize,
+        quit_pending: bool,
     ) {
         let areas = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
-                Constraint::Length(if threads.status.is_some() { 1 } else { 0 }),
+                Constraint::Length(u16::from(quit_pending || threads.status.is_some())),
             ])
             .split(frame.area());
 
@@ -164,12 +165,15 @@ impl ThreadListView {
             Paragraph::new(Text::from(lines)).scroll((offset.min(u16::MAX as usize) as u16, 0)),
             areas[1],
         );
-        if let Some(status) = &threads.status {
+        if !quit_pending && let Some(status) = &threads.status {
             super::status::draw_thread(frame, areas[2], status, spinner_frame);
         }
         if let Some(thread) = &self.pending_delete {
             let area = frame.area();
             draw_delete_confirmation(frame, area, thread);
+        }
+        if quit_pending {
+            super::status::draw_quit_confirmation(frame, areas[2]);
         }
     }
 }
@@ -676,6 +680,7 @@ mod tests {
             KeyModifiers::CONTROL,
         ));
         assert!(!ui.is_thread_action_event(&quit));
+        dispatch(&mut ui, quit.clone(), &harness).await;
         assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
 
         let cancel = key(KeyCode::Esc);
@@ -834,6 +839,15 @@ mod tests {
                 .is_none()
         );
         assert!(path.exists());
+        dispatch(
+            &mut ui,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )),
+            &harness,
+        )
+        .await;
         assert!(
             ui.handle_terminal_event(
                 Event::Key(crossterm::event::KeyEvent::new(
