@@ -504,6 +504,10 @@ impl Tui {
             KeyCode::Down => self
                 .threads
                 .move_selection_down(self.app.threads.items.len()),
+            KeyCode::Char('k') if key.modifiers.is_empty() => self.threads.move_selection_up(),
+            KeyCode::Char('j') if key.modifiers.is_empty() => self
+                .threads
+                .move_selection_down(self.app.threads.items.len()),
             KeyCode::Enter | KeyCode::Char('n' | 'd') => {
                 if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
                     self.execute_thread_action_without_redraw(action, harness)
