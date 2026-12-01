@@ -7,7 +7,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
-use ratatui_textarea::TextArea;
+use ratatui_textarea::{TextArea, WrapMode};
 use syntect::{
     easy::HighlightLines,
     highlighting::{FontStyle, ThemeSet},
@@ -103,11 +103,8 @@ impl ConversationView {
         let composer_height = if has_approval {
             6.min(max_composer_height)
         } else {
-            let input_height = self
-                .input
-                .lines()
-                .len()
-                .max(1)
+            let input_width = frame.area().width.saturating_sub(2);
+            let input_height = wrapped_input_line_count(self.input.lines(), input_width)
                 .min(usize::from(u16::MAX - 2)) as u16;
             input_height.saturating_add(2).min(max_composer_height)
         };
@@ -453,9 +450,35 @@ impl Tui {
 
 fn prompt_editor() -> TextArea<'static> {
     let mut input = TextArea::default();
+    input.set_wrap_mode(WrapMode::WordOrGlyph);
     input.set_cursor_line_style(Style::default());
     input.set_block(ratatui::widgets::Block::default());
     input
+}
+
+fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
+    let width = usize::from(width.max(1));
+    lines
+        .iter()
+        .map(|line| {
+            let display_width = line
+                .split('\t')
+                .enumerate()
+                .fold(0, |width, (index, part)| {
+                    let width = if index == 0 {
+                        width
+                    } else {
+                        width + (4 - width % 4)
+                    };
+                    width + UnicodeWidthStr::width(part)
+                });
+            let minimum_rows = display_width.max(1).div_ceil(width);
+            let wrapped_rows =
+                textwrap::wrap(line, textwrap::Options::new(width).break_words(true)).len();
+            minimum_rows.max(wrapped_rows)
+        })
+        .sum::<usize>()
+        .max(1)
 }
 
 fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line<'static>> {
@@ -1772,6 +1795,52 @@ mod tests {
             "plain prompt"
         );
         assert_eq!(&*harness.started_threads.lock().unwrap(), &["thread-1"]);
+    }
+
+    #[test]
+    fn long_prompt_lines_wrap_and_expand_the_composer() {
+        let mut ui = conversation_ui();
+        let prompt = "1234567890123456789012345";
+        ui.conversation.input.insert_str(prompt);
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+
+        let rows = (0..10)
+            .map(|y| {
+                (0..20)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+
+        assert!(rows.iter().any(|row| row == "› 123456789012345678"));
+        assert!(rows.iter().any(|row| row == "  9012345"));
+        assert_eq!(ui.conversation.input.lines(), &[prompt]);
+    }
+
+    #[test]
+    fn word_wrapped_prompt_rows_remain_visible() {
+        let mut ui = conversation_ui();
+        ui.conversation
+            .input
+            .insert_str("1234567890 1234567890 1234567890");
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+
+        let rows = (0..10)
+            .map(|y| {
+                (0..20)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("1234567890")).count(),
+            3
+        );
     }
 
     #[test]
