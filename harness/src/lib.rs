@@ -276,6 +276,8 @@ pub trait Harness: Send + Sync {
 
     async fn create_thread(&self, working_dir: &Path) -> Result<HarnessThread>;
 
+    async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
+
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>>;
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle>;

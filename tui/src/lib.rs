@@ -275,6 +275,16 @@ async fn run_terminal(
                     if initial_thread_load_pending && ui.is_thread_action_event(&event) {
                         continue;
                     }
+                    let confirming_delete = matches!(
+                        &event,
+                        Event::Key(key)
+                            if key.kind == KeyEventKind::Press
+                                && ui.threads.pending_delete.is_some()
+                                && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                    );
+                    if confirming_delete {
+                        thread_load = None;
+                    }
                     if ui.is_thread_action_event(&event) {
                         if let Some(action) = ui.thread_action_for_event(&event) {
                             ui.execute_thread_action(action, &harness, terminal).await?;

@@ -40,6 +40,12 @@ impl Harness for CodexHarness {
             .map_err(|error| error::normalize(error).into())
     }
 
+    async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
+        threads::delete(working_dir, thread_id)
+            .await
+            .map_err(|error| error::normalize(error).into())
+    }
+
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
         threads::load(working_dir, thread_id)
             .await

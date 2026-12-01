@@ -3,10 +3,10 @@ use std::{future::Future, time::Duration};
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
 use ratatui::{
     backend::Backend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::Paragraph,
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -22,12 +22,16 @@ use super::{Screen, Tui};
 pub(super) enum ThreadAction {
     Create,
     Open(HarnessThread),
+    RequestDelete(HarnessThread),
+    Delete(HarnessThread),
+    CancelDelete,
 }
 
 #[derive(Default)]
 pub(super) struct ThreadListView {
     pub(super) selected: usize,
     pub(super) refresh_requested: bool,
+    pub(super) pending_delete: Option<HarnessThread>,
 }
 
 impl ThreadListView {
@@ -154,7 +158,57 @@ impl ThreadListView {
         if let Some(status) = &threads.status {
             super::status::draw_thread(frame, areas[2], status, spinner_frame);
         }
+        if let Some(thread) = &self.pending_delete {
+            let area = frame.area();
+            draw_delete_confirmation(frame, area, thread);
+        }
     }
+}
+
+fn draw_delete_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread: &HarnessThread) {
+    let width = area.width.min(64);
+    let height = area.height.min(4);
+    let dialog = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, dialog);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red));
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+
+    let title_width = inner.width.saturating_sub(10);
+    let title = truncate_with_ellipsis(thread_title(thread), title_width);
+    let prompt = Line::from(vec![
+        Span::raw("Delete "),
+        Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw("?"),
+    ]);
+    let actions = Line::from(vec![
+        Span::styled(
+            "y",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Delete    ", Style::default().fg(Color::Red)),
+        Span::styled(
+            "Esc",
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" Cancel", Style::default().fg(Color::Gray)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(vec![prompt, actions])
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 impl Tui {
@@ -165,16 +219,34 @@ impl Tui {
         let Event::Key(key) = event else {
             return false;
         };
-        key.kind == KeyEventKind::Press && matches!(key.code, KeyCode::Enter | KeyCode::Char('n'))
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        if self.threads.pending_delete.is_some() {
+            return matches!(key.code, KeyCode::Esc | KeyCode::Char('y' | 'Y'));
+        }
+        key.code == KeyCode::Enter
+            || (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('n' | 'd')))
     }
 
     pub(super) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
         let Event::Key(key) = event else {
             return None;
         };
+        if let Some(thread) = &self.threads.pending_delete {
+            return match (key.code, key.modifiers.is_empty()) {
+                (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Delete(thread.clone())),
+                (KeyCode::Esc, _) => Some(ThreadAction::CancelDelete),
+                _ => None,
+            };
+        }
         match key.code {
             KeyCode::Enter => self.selected_thread().cloned().map(ThreadAction::Open),
-            KeyCode::Char('n') => Some(ThreadAction::Create),
+            KeyCode::Char('n') if key.modifiers.is_empty() => Some(ThreadAction::Create),
+            KeyCode::Char('d') if key.modifiers.is_empty() => self
+                .selected_thread()
+                .cloned()
+                .map(ThreadAction::RequestDelete),
             _ => None,
         }
     }
@@ -199,6 +271,29 @@ impl Tui {
                 if self.app.open_thread(thread, harness).await.is_ok() {
                     self.open_conversation();
                 }
+            }
+            ThreadAction::RequestDelete(thread) => {
+                if self.app.conversation.is_thread_open(&thread) {
+                    self.app.threads.status = Some(ThreadStatus::error(
+                        "Close this conversation before deleting it.",
+                    ));
+                    return;
+                }
+                self.threads.pending_delete = Some(thread);
+                self.app.threads.status = None;
+            }
+            ThreadAction::Delete(thread) => {
+                self.threads.pending_delete = None;
+                if self.app.delete_thread(&thread, harness).await.is_ok() {
+                    self.threads.selected = self
+                        .threads
+                        .selected
+                        .min(self.app.threads.items.len().saturating_sub(1));
+                }
+            }
+            ThreadAction::CancelDelete => {
+                self.threads.pending_delete = None;
+                self.app.threads.status = None;
             }
         }
     }
@@ -259,6 +354,44 @@ impl Tui {
                         self.app.threads.status = Some(ThreadStatus::error(error.to_string()));
                     }
                 }
+            }
+            ThreadAction::RequestDelete(thread) => {
+                self.execute_thread_action_without_redraw(
+                    ThreadAction::RequestDelete(thread),
+                    harness,
+                )
+                .await;
+            }
+            ThreadAction::Delete(thread) => {
+                self.threads.pending_delete = None;
+                if self.app.conversation.is_thread_open(&thread) {
+                    self.app.threads.status = Some(ThreadStatus::error(
+                        "Close this conversation before deleting it.",
+                    ));
+                    return Ok(());
+                }
+                self.app.threads.status = Some(ThreadStatus::info("Deleting thread"));
+                let working_dir = thread
+                    .working_dir
+                    .clone()
+                    .unwrap_or_else(|| self.app.working_dir.clone());
+                let thread_id = thread.id.clone();
+                let result = self
+                    .wait_for_future_with_redraw(terminal, async {
+                        harness.delete_thread(&working_dir, &thread_id).await
+                    })
+                    .await?;
+                let result = self.app.complete_thread_deletion(&thread, result);
+                if result.is_ok() {
+                    self.threads.selected = self
+                        .threads
+                        .selected
+                        .min(self.app.threads.items.len().saturating_sub(1));
+                }
+            }
+            ThreadAction::CancelDelete => {
+                self.execute_thread_action_without_redraw(ThreadAction::CancelDelete, harness)
+                    .await;
             }
         }
         Ok(())
@@ -343,6 +476,9 @@ impl Tui {
         let key = match event {
             Event::Key(key) => key,
             Event::Mouse(mouse) => {
+                if self.threads.pending_delete.is_some() {
+                    return;
+                }
                 for _ in 0..3 {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => self.threads.move_selection_up(),
@@ -356,12 +492,19 @@ impl Tui {
             }
             _ => return,
         };
+        if self.threads.pending_delete.is_some() {
+            if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
+                self.execute_thread_action_without_redraw(action, harness)
+                    .await;
+            }
+            return;
+        }
         match key.code {
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self
                 .threads
                 .move_selection_down(self.app.threads.items.len()),
-            KeyCode::Enter | KeyCode::Char('n') => {
+            KeyCode::Enter | KeyCode::Char('n' | 'd') => {
                 if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
                     self.execute_thread_action_without_redraw(action, harness)
                         .await;
@@ -384,7 +527,8 @@ fn thread_title(thread: &HarnessThread) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{dispatch, mouse_scroll};
+    use crate::test_support::{dispatch, key, mouse_scroll};
+    use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_app::threads::ThreadStatus;
     use t2code_harness::{
@@ -414,6 +558,147 @@ mod tests {
 
         dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollUp), &harness).await;
         assert_eq!(ui.threads.selected, 0);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_thread_requires_confirmation_and_can_be_cancelled() {
+        let thread = test_thread();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        ui.app.threads.items.push(thread.clone());
+        ui.app.threads.items.push(HarnessThread {
+            id: "thread-2".to_owned(),
+            ..test_thread()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+
+        let request = key(KeyCode::Char('d'));
+        assert!(ui.is_thread_action_event(&request));
+        ui.execute_thread_action(
+            ui.thread_action_for_event(&request).unwrap(),
+            &harness,
+            &mut terminal,
+        )
+        .await
+        .unwrap();
+        assert!(ui.threads.pending_delete.is_some());
+        assert!(ui.app.threads.status.is_none());
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let row_text = |row| {
+            (0..80)
+                .map(|x| terminal.backend().buffer()[(x, row)].symbol())
+                .collect::<String>()
+        };
+        assert!(row_text(4).contains("Delete Test thread?"));
+        assert!(!row_text(4).contains('"'));
+        assert!(row_text(5).contains("y Delete    Esc Cancel"));
+        assert!(!row_text(5).contains(['[', ']']));
+        let buffer = terminal.backend().buffer();
+        let confirm_key = buffer[(29, 5)].style();
+        let delete_text = buffer[(31, 5)].style();
+        let cancel_key = buffer[(41, 5)].style();
+        let cancel_text = buffer[(45, 5)].style();
+        assert_eq!(confirm_key.fg, Some(Color::Red));
+        assert_eq!(delete_text.fg, confirm_key.fg);
+        assert!(confirm_key.add_modifier.contains(Modifier::BOLD));
+        assert!(!confirm_key.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!delete_text.add_modifier.contains(Modifier::BOLD));
+        assert!(!delete_text.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(cancel_key.fg, Some(Color::Gray));
+        assert_eq!(cancel_text.fg, cancel_key.fg);
+        assert!(cancel_key.add_modifier.contains(Modifier::BOLD));
+        assert!(!cancel_key.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!cancel_text.add_modifier.contains(Modifier::BOLD));
+        assert!(!cancel_text.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!row_text(9).contains("Delete"));
+        assert!(harness.deleted_threads.lock().unwrap().is_empty());
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
+        dispatch(
+            &mut ui,
+            crate::test_support::mouse_scroll(MouseEventKind::ScrollDown),
+            &harness,
+        )
+        .await;
+        assert!(ui.threads.pending_delete.as_ref() == Some(&thread));
+        assert_eq!(ui.threads.selected, 0);
+        assert!(ui.app.threads.status.is_none());
+        let quit = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(!ui.is_thread_action_event(&quit));
+        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+
+        let cancel = key(KeyCode::Esc);
+        assert!(ui.is_thread_action_event(&cancel));
+        ui.execute_thread_action(
+            ui.thread_action_for_event(&cancel).unwrap(),
+            &harness,
+            &mut terminal,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ui.app.threads.items.as_slice(),
+            &[
+                thread.clone(),
+                HarnessThread {
+                    id: "thread-2".to_owned(),
+                    ..test_thread()
+                },
+            ]
+        );
+        assert!(ui.app.threads.status.is_none());
+
+        let request = key(KeyCode::Char('d'));
+        ui.execute_thread_action(
+            ui.thread_action_for_event(&request).unwrap(),
+            &harness,
+            &mut terminal,
+        )
+        .await
+        .unwrap();
+        let confirm = key(KeyCode::Char('y'));
+        assert!(ui.is_thread_action_event(&confirm));
+        ui.execute_thread_action(
+            ui.thread_action_for_event(&confirm).unwrap(),
+            &harness,
+            &mut terminal,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ui.app.threads.items,
+            [HarnessThread {
+                id: "thread-2".to_owned(),
+                ..test_thread()
+            }]
+        );
+        assert_eq!(
+            &*harness.deleted_threads.lock().unwrap(),
+            &[(std::env::temp_dir(), thread.id)]
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_an_open_thread_is_rejected() {
+        let thread = test_thread();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        ui.app.threads.items.push(thread.clone());
+        ui.app.conversation.open(thread, Vec::new());
+
+        dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
+
+        assert_eq!(
+            ui.app.threads.status.as_ref().unwrap().kind,
+            t2code_app::threads::StatusKind::Error
+        );
+        assert!(ui.threads.pending_delete.is_none());
+        assert!(harness.deleted_threads.lock().unwrap().is_empty());
     }
 
     #[test]

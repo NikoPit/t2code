@@ -6,9 +6,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use codex_codes::{
-    AsyncClient, ModelListParams, ModelListResponse, SortDirection, Thread, ThreadItem,
-    ThreadItemPayload, ThreadItemsListCursor, ThreadItemsListParams, ThreadItemsListResponse,
-    ThreadListParams, ThreadListResponse, ThreadResumeParams, ThreadSortKey,
+    AsyncClient, ModelListParams, ModelListResponse, SortDirection, Thread, ThreadDeleteParams,
+    ThreadItem, ThreadItemPayload, ThreadItemsListCursor, ThreadItemsListParams,
+    ThreadItemsListResponse, ThreadListParams, ThreadListResponse, ThreadResumeParams,
+    ThreadSortKey,
 };
 use tokio::time::timeout;
 
@@ -111,6 +112,24 @@ pub(super) async fn create(working_dir: &Path) -> Result<HarnessThread> {
                 .unwrap_or_else(|| "default".to_owned());
         }
         Ok(summary)
+    }
+    .await;
+    let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
+    result
+}
+
+pub(super) async fn delete(working_dir: &Path, thread_id: &str) -> Result<()> {
+    let mut client = connect(working_dir).await?;
+    let result = async {
+        timeout(
+            STARTUP_TIMEOUT,
+            client.thread_delete(&ThreadDeleteParams {
+                thread_id: thread_id.to_owned(),
+            }),
+        )
+        .await
+        .context("Codex thread deletion timed out")??;
+        Ok(())
     }
     .await;
     let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;

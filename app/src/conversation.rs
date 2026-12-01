@@ -403,6 +403,12 @@ impl Conversation {
         }
     }
 
+    pub fn is_thread_open(&self, thread: &HarnessThread) -> bool {
+        self.sessions
+            .values()
+            .any(|session| session.matches_thread(thread))
+    }
+
     pub fn thread_is_running(&self, thread: &HarnessThread) -> bool {
         self.sessions
             .values()

@@ -158,6 +158,46 @@ impl App {
         }
     }
 
+    pub async fn delete_thread(
+        &mut self,
+        thread: &HarnessThread,
+        harness: &impl Harness,
+    ) -> Result<()> {
+        if self.conversation.is_thread_open(thread) {
+            let error = anyhow::anyhow!("Close this conversation before deleting it.");
+            self.threads.status = Some(ThreadStatus::error(error.to_string()));
+            return Err(error);
+        }
+
+        self.threads.status = Some(ThreadStatus::info("Deleting thread"));
+        let working_dir = thread
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| self.working_dir.clone());
+        let result = harness.delete_thread(&working_dir, &thread.id).await;
+        self.complete_thread_deletion(thread, result)
+    }
+
+    pub fn complete_thread_deletion(
+        &mut self,
+        thread: &HarnessThread,
+        result: Result<()>,
+    ) -> Result<()> {
+        match result {
+            Ok(()) => {
+                self.threads.items.retain(|listed| {
+                    listed.id != thread.id || listed.working_dir != thread.working_dir
+                });
+                self.threads.status = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.threads.status = Some(ThreadStatus::error(error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
     pub async fn open_thread(
         &mut self,
         thread: HarnessThread,
@@ -195,6 +235,7 @@ mod tests {
     enum Failure {
         List,
         Create,
+        Delete,
         Load,
     }
 
@@ -221,6 +262,13 @@ mod tests {
                 anyhow::bail!("create failed");
             }
             self.inner.create_thread(working_dir).await
+        }
+
+        async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
+            if matches!(self.failure, Failure::Delete) {
+                anyhow::bail!("delete failed");
+            }
+            self.inner.delete_thread(working_dir, thread_id).await
         }
 
         async fn load_thread(
@@ -465,5 +513,60 @@ mod tests {
         assert_eq!(status.text, "Could not load threads: list failed");
         assert_eq!(status.kind, StatusKind::Error);
         assert_eq!(app.threads.items, vec![test_thread()]);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_thread_removes_it_after_backend_success() {
+        let thread = thread("delete-me", "workspace");
+        let harness = TestHarness {
+            listed_threads: Some(vec![thread.clone()]),
+            ..TestHarness::default()
+        };
+        let mut app = App::new(PathBuf::from("workspace"));
+        assert!(app.refresh_threads(&harness).await);
+
+        app.delete_thread(&thread, &harness).await.unwrap();
+
+        assert!(app.threads.items.is_empty());
+        assert_eq!(
+            &*harness.deleted_threads.lock().unwrap(),
+            &[(PathBuf::from("workspace"), "delete-me".to_owned())]
+        );
+        assert!(app.refresh_threads(&harness).await);
+        assert!(app.threads.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_an_open_thread_is_rejected_without_calling_the_backend() {
+        let thread = thread("open-thread", "workspace");
+        let harness = TestHarness::default();
+        let mut app = App::new(PathBuf::from("workspace"));
+        app.open_thread(thread.clone(), &harness).await.unwrap();
+
+        let error = app.delete_thread(&thread, &harness).await.unwrap_err();
+
+        assert!(error.to_string().contains("Close this conversation"));
+        assert!(harness.deleted_threads.lock().unwrap().is_empty());
+        assert_eq!(app.threads.status.as_ref().unwrap().kind, StatusKind::Error);
+    }
+
+    #[tokio::test]
+    async fn delete_failure_keeps_the_thread_listed_and_reports_the_error() {
+        let thread = thread("delete-me", "workspace");
+        let harness = FailingHarness {
+            failure: Failure::Delete,
+            inner: TestHarness {
+                listed_threads: Some(vec![thread.clone()]),
+                ..TestHarness::default()
+            },
+        };
+        let mut app = App::new(PathBuf::from("workspace"));
+        assert!(app.refresh_threads(&harness).await);
+
+        assert!(app.delete_thread(&thread, &harness).await.is_err());
+
+        assert_eq!(app.threads.items, [thread]);
+        assert_eq!(app.threads.status.as_ref().unwrap().text, "delete failed");
+        assert_eq!(app.threads.status.as_ref().unwrap().kind, StatusKind::Error);
     }
 }

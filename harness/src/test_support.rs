@@ -13,6 +13,7 @@ pub struct TestHarness {
     pub started_prompts: Mutex<Vec<String>>,
     pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+    pub deleted_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
@@ -43,14 +44,30 @@ impl Harness for TestHarness {
         if let Some(gate) = &self.list_gate {
             gate.acquire().await?.forget();
         }
+        let deleted = self.deleted_threads.lock().unwrap();
         Ok(self
             .listed_threads
             .clone()
-            .unwrap_or_else(|| vec![test_thread()]))
+            .unwrap_or_else(|| vec![test_thread()])
+            .into_iter()
+            .filter(|thread| {
+                !deleted.iter().any(|(working_dir, thread_id)| {
+                    thread.id == *thread_id && thread.working_dir.as_ref() == Some(working_dir)
+                })
+            })
+            .collect())
     }
 
     async fn create_thread(&self, _: &std::path::Path) -> Result<HarnessThread> {
         Ok(self.created_thread.clone().unwrap_or_else(test_thread))
+    }
+
+    async fn delete_thread(&self, working_dir: &std::path::Path, thread_id: &str) -> Result<()> {
+        self.deleted_threads
+            .lock()
+            .unwrap()
+            .push((working_dir.to_owned(), thread_id.to_owned()));
+        Ok(())
     }
 
     async fn load_thread(
