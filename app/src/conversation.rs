@@ -463,8 +463,21 @@ impl Conversation {
         self.focused.and_then(|id| self.sessions.get_mut(&id))
     }
 
-    fn session_mut(&mut self, id: SessionId) -> Option<&mut ThreadSession> {
+    pub(super) fn session_mut(&mut self, id: SessionId) -> Option<&mut ThreadSession> {
         self.sessions.get_mut(&id)
+    }
+
+    pub(super) fn session_id_for_thread(&self, thread: &HarnessThread) -> Option<SessionId> {
+        self.sessions
+            .iter()
+            .find_map(|(id, session)| session.matches_thread(thread).then_some(*id))
+    }
+
+    pub(super) fn remove_session(&mut self, session_id: SessionId) {
+        self.sessions.remove(&session_id);
+        if self.focused == Some(session_id) {
+            self.focused = self.sessions.keys().next().copied();
+        }
     }
 
     fn active_run_count(&self) -> usize {

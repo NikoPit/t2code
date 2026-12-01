@@ -292,12 +292,6 @@ impl Tui {
                 }
             }
             ThreadAction::RequestDelete(thread) => {
-                if self.app.conversation.is_thread_open(&thread) {
-                    self.app.threads.status = Some(ThreadStatus::error(
-                        "Close this conversation before deleting it.",
-                    ));
-                    return;
-                }
                 self.threads.pending_delete = Some(thread);
                 self.app.threads.status = None;
             }
@@ -383,13 +377,8 @@ impl Tui {
             }
             ThreadAction::Delete(thread) => {
                 self.threads.pending_delete = None;
-                if self.app.conversation.is_thread_open(&thread) {
-                    self.app.threads.status = Some(ThreadStatus::error(
-                        "Close this conversation before deleting it.",
-                    ));
-                    return Ok(());
-                }
                 self.app.threads.status = Some(ThreadStatus::info("Deleting thread"));
+                self.app.shutdown_thread_session(&thread).await;
                 let working_dir = thread
                     .working_dir
                     .clone()
@@ -620,6 +609,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_thread_requires_confirmation_and_can_be_cancelled() {
         let thread = test_thread();
+        let thread_id = thread.id.clone();
         let harness = TestHarness::default();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.items.push(thread.clone());
@@ -736,26 +726,30 @@ mod tests {
         );
         assert_eq!(
             &*harness.deleted_threads.lock().unwrap(),
-            &[(std::env::temp_dir(), thread.id)]
+            &[(std::env::temp_dir(), thread_id)]
         );
     }
 
     #[tokio::test]
-    async fn deleting_an_open_thread_is_rejected() {
+    async fn deleting_an_open_thread_can_be_confirmed() {
         let thread = test_thread();
+        let thread_id = thread.id.clone();
         let harness = TestHarness::default();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.threads.items.push(thread.clone());
-        ui.app.conversation.open(thread, Vec::new());
+        ui.app.conversation.open(thread.clone(), Vec::new());
 
         dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
 
-        assert_eq!(
-            ui.app.threads.status.as_ref().unwrap().kind,
-            t2code_app::threads::StatusKind::Error
-        );
+        assert!(ui.threads.pending_delete.is_some());
+        dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
         assert!(ui.threads.pending_delete.is_none());
-        assert!(harness.deleted_threads.lock().unwrap().is_empty());
+        assert!(!ui.app.conversation.is_thread_open(&thread));
+        assert_eq!(ui.app.threads.items, []);
+        assert_eq!(
+            &*harness.deleted_threads.lock().unwrap(),
+            &[(std::env::temp_dir(), thread_id)]
+        );
     }
 
     #[test]

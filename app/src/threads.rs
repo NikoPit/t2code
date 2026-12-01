@@ -1,5 +1,6 @@
 use anyhow::Result;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use super::{App, conversation::ThreadSession};
 use t2code_harness::{Harness, HarnessThread};
@@ -163,19 +164,40 @@ impl App {
         thread: &HarnessThread,
         harness: &impl Harness,
     ) -> Result<()> {
-        if self.conversation.is_thread_open(thread) {
-            let error = anyhow::anyhow!("Close this conversation before deleting it.");
-            self.threads.status = Some(ThreadStatus::error(error.to_string()));
-            return Err(error);
-        }
-
         self.threads.status = Some(ThreadStatus::info("Deleting thread"));
+        self.shutdown_thread_session(thread).await;
         let working_dir = thread
             .working_dir
             .clone()
             .unwrap_or_else(|| self.working_dir.clone());
         let result = harness.delete_thread(&working_dir, &thread.id).await;
         self.complete_thread_deletion(thread, result)
+    }
+
+    pub async fn shutdown_thread_session(&mut self, thread: &HarnessThread) {
+        let Some(session_id) = self.conversation.session_id_for_thread(thread) else {
+            return;
+        };
+        if let Some(session) = self.conversation.session_mut(session_id)
+            && let Some(run) = &session.active_run
+        {
+            run.cancel();
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while self
+                .conversation
+                .session(session_id)
+                .is_some_and(|session| session.active_run.is_some())
+            {
+                let Some(update) = self.next_run_event().await else {
+                    break;
+                };
+                self.apply_session_run_update(update.session_id, update.event);
+            }
+        })
+        .await;
+        self.conversation.remove_session(session_id);
     }
 
     pub fn complete_thread_deletion(
@@ -537,17 +559,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_an_open_thread_is_rejected_without_calling_the_backend() {
+    async fn deleting_an_open_thread_shuts_down_the_session_first() {
         let thread = thread("open-thread", "workspace");
-        let harness = TestHarness::default();
+        let harness = TestHarness {
+            listed_threads: Some(vec![thread.clone()]),
+            ..TestHarness::default()
+        };
         let mut app = App::new(PathBuf::from("workspace"));
+        app.refresh_threads(&harness).await;
         app.open_thread(thread.clone(), &harness).await.unwrap();
 
-        let error = app.delete_thread(&thread, &harness).await.unwrap_err();
+        app.delete_thread(&thread, &harness).await.unwrap();
 
-        assert!(error.to_string().contains("Close this conversation"));
-        assert!(harness.deleted_threads.lock().unwrap().is_empty());
-        assert_eq!(app.threads.status.as_ref().unwrap().kind, StatusKind::Error);
+        assert!(!app.conversation.is_thread_open(&thread));
+        assert_eq!(
+            &*harness.deleted_threads.lock().unwrap(),
+            &[(PathBuf::from("workspace"), "open-thread".to_owned())]
+        );
+        assert!(app.threads.status.is_none());
     }
 
     #[tokio::test]
