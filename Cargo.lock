@@ -1242,7 +1242,9 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures-util",
+ "serde_json",
  "t2code-harness",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]
@@ -1287,6 +1289,7 @@ dependencies = [
  "syntect",
  "t2code-app",
  "t2code-harness",
+ "tempfile",
  "textwrap",
  "tokio",
  "tokio-util",

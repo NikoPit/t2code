@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 t2code-harness.workspace = true
 tokio.workspace = true
 

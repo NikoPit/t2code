@@ -142,6 +142,13 @@ impl Tui {
         }
         self.app
             .apply_session_run_update(update.session_id, update.event);
+        if self.screen == Screen::Conversation
+            && self.app.conversation.focused_id() == Some(update.session_id)
+        {
+            // Output arriving in the visible conversation counts as viewed.
+            // A focused thread can also be hidden behind the threads menu.
+            self.app.conversation.mark_focused_completion_seen();
+        }
         if let Some(selected) = selection_after_id_change {
             self.restore_thread_selection(Some(&selected));
         }
@@ -233,6 +240,7 @@ async fn run_terminal(
     harness: impl Harness,
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
+    ui.app.load_state(&harness)?;
     terminal.draw(|frame| draw(frame, &ui))?;
     let mut thread_load = Some(Box::pin(load_threads(ui.app.working_dir.clone(), &harness)));
     let mut initial_thread_load_pending = true;
@@ -242,6 +250,11 @@ async fn run_terminal(
 
     let result = async {
         loop {
+            if let Some(error) = ui.app.conversation.take_unread_thread_store_error() {
+                ui.app.threads.status = Some(t2code_app::threads::ThreadStatus::error(format!(
+                    "{error:#}"
+                )));
+            }
             if ui.threads.refresh_requested && thread_load.is_none() {
                 ui.threads.refresh_requested = false;
                 ui.app.threads.status =

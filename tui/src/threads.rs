@@ -112,12 +112,21 @@ impl ThreadListView {
                 let marker = if selected { "› " } else { "  " };
                 let initial_indent = format!("  {marker}");
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
-                let running_label = "(Running)";
-                let running_label_width = UnicodeWidthStr::width(running_label) as u16;
-                let running = conversations.thread_is_running(thread)
-                    && areas[1].width >= prefix_width + running_label_width + 2;
+                let status = if conversations.thread_is_running(thread) {
+                    Some(("(Running)", Color::Green))
+                } else if conversations.thread_has_unread_completion(thread) {
+                    Some(("(Unread)", Color::Blue))
+                } else {
+                    None
+                };
+                let status = status.filter(|(label, _)| {
+                    areas[1].width >= prefix_width + UnicodeWidthStr::width(*label) as u16 + 2
+                });
+                let label_width = status
+                    .map(|(label, _)| UnicodeWidthStr::width(label) as u16)
+                    .unwrap_or(0);
                 let title_width = areas[1].width.saturating_sub(
-                    prefix_width + if running { running_label_width + 2 } else { 0 },
+                    prefix_width + if status.is_some() { label_width + 2 } else { 0 },
                 );
                 let title = truncate_with_ellipsis(thread_title(thread), title_width);
                 let title_width = UnicodeWidthStr::width(title.as_str()) as u16;
@@ -126,13 +135,13 @@ impl ThreadListView {
                     Span::styled(marker, marker_style),
                     Span::styled(title, title_style),
                 ];
-                if running {
+                if let Some((label, color)) = status {
                     let spacer_width = areas[1]
                         .width
-                        .saturating_sub(prefix_width + title_width + running_label_width);
+                        .saturating_sub(prefix_width + title_width + label_width);
                     row.push(Span::raw(" ".repeat(spacer_width as usize)));
-                    let label_style = Style::default().fg(Color::Green);
-                    row.push(Span::styled(running_label, label_style));
+                    let label_style = Style::default().fg(color);
+                    row.push(Span::styled(label, label_style));
                 }
                 lines.push(Line::from(row));
             }
@@ -760,6 +769,155 @@ mod tests {
             row,
             format!("  › Test thread{}(Running)", " ".repeat(60 - 4 - 11 - 9))
         );
+    }
+
+    #[tokio::test]
+    async fn unread_label_survives_ctrl_c_and_menu_reload() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state/unread-threads.json");
+        let harness = TestHarness::default();
+        let thread = test_thread();
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        ui.app
+            .conversation
+            .load_unread_thread_store(path.clone())
+            .unwrap();
+        ui.app.open_created_thread(thread.clone());
+        ui.open_conversation();
+        ui.app.submit_prompt("work".to_owned(), &harness).await;
+        ui.show_threads();
+        ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
+            t2code_harness::RunOutcome::Succeeded,
+        )));
+        assert!(
+            ui.app
+                .conversation
+                .take_unread_thread_store_error()
+                .is_none()
+        );
+        assert!(path.exists());
+        assert!(
+            ui.handle_terminal_event(
+                Event::Key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL
+                )),
+                &harness
+            )
+            .await
+            .is_break()
+        );
+        ui.app.shutdown().await;
+        drop(ui);
+
+        let mut reopened = Tui::new(std::env::temp_dir(), "Test");
+        reopened
+            .app
+            .conversation
+            .load_unread_thread_store(path)
+            .unwrap();
+        reopened.refresh_threads(&harness).await;
+        assert!(
+            reopened
+                .app
+                .conversation
+                .thread_has_unread_completion(&thread)
+        );
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal
+            .draw(|frame| crate::draw(frame, &reopened))
+            .unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("(Unread)")
+        );
+    }
+
+    #[tokio::test]
+    async fn unread_completion_is_blue_and_clears_when_opened() {
+        let thread = test_thread();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        ui.app.open_created_thread(thread.clone());
+        assert!(!ui.app.conversation.thread_has_unread_completion(&thread));
+        ui.app.submit_prompt("work".to_owned(), &harness).await;
+        ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
+            t2code_harness::RunOutcome::Succeeded,
+        )));
+        // The focused thread can finish while the threads menu is visible.
+        ui.complete_thread_refresh(Ok(vec![thread.clone()]));
+        assert!(ui.app.conversation.thread_has_unread_completion(&thread));
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        assert_eq!(
+            row,
+            format!("  › Test thread{}(Unread)", " ".repeat(60 - 4 - 11 - 8))
+        );
+        for x in 52..60 {
+            assert_eq!(buffer[(x, 2)].fg, Color::Blue);
+        }
+
+        ui.execute_thread_action_without_redraw(ThreadAction::Open(thread.clone()), &harness)
+            .await;
+        ui.show_threads();
+        assert!(!ui.app.conversation.thread_has_unread_completion(&thread));
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        assert!(
+            !terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .contains("(Unread)")
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_is_unread_only_when_its_conversation_is_hidden() {
+        let harness = TestHarness::default();
+        for viewing_completed_thread in [true, false] {
+            let thread = test_thread();
+            let mut ui = Tui::new(std::env::temp_dir(), "Test");
+            ui.app.open_created_thread(thread.clone());
+            ui.open_conversation();
+            ui.app.submit_prompt("work".to_owned(), &harness).await;
+            let session_id = ui.app.conversation.focused_id().unwrap();
+            if !viewing_completed_thread {
+                let other = HarnessThread {
+                    id: "other".to_owned(),
+                    ..thread.clone()
+                };
+                ui.app.open_created_thread(other);
+                ui.open_conversation();
+            }
+            ui.apply_session_run_update(t2code_app::conversation::RunUpdate {
+                session_id,
+                event: Some(t2code_harness::RunEvent::Finished(
+                    t2code_harness::RunOutcome::Succeeded,
+                )),
+            });
+            assert_eq!(
+                ui.app.conversation.thread_has_unread_completion(&thread),
+                !viewing_completed_thread
+            );
+            if !viewing_completed_thread {
+                ui.app.conversation.focus_thread(&thread);
+                ui.app.submit_prompt("more work".to_owned(), &harness).await;
+                assert!(ui.app.conversation.thread_is_running(&thread));
+                assert!(!ui.app.conversation.thread_has_unread_completion(&thread));
+            }
+        }
     }
 
     #[test]

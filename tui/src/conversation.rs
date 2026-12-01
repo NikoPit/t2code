@@ -230,6 +230,7 @@ impl ConversationView {
 
 impl Tui {
     pub(super) fn open_conversation(&mut self) {
+        self.app.conversation.mark_focused_completion_seen();
         self.conversation = ConversationView::default();
         self.screen = Screen::Conversation;
     }

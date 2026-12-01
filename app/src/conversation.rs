@@ -354,6 +354,7 @@ impl ThreadSession {
 }
 
 pub struct Conversation {
+    unread_threads: super::unread_thread_store::UnreadThreadStore,
     sessions: HashMap<SessionId, ThreadSession>,
     focused: Option<SessionId>,
     next_session_id: SessionId,
@@ -362,6 +363,7 @@ pub struct Conversation {
 impl Conversation {
     pub(crate) fn new() -> Self {
         Self {
+            unread_threads: Default::default(),
             sessions: HashMap::new(),
             focused: None,
             next_session_id: 0,
@@ -413,6 +415,33 @@ impl Conversation {
         self.sessions
             .values()
             .any(|session| session.active_run.is_some() && session.matches_thread(thread))
+    }
+
+    /// Whether an ended run has an unviewed result and should display `(Unread)`.
+    /// An ended run may have succeeded, failed, been cancelled, or disconnected.
+    pub fn thread_has_unread_completion(&self, thread: &HarnessThread) -> bool {
+        !self.thread_is_running(thread) && self.unread_threads.contains(thread)
+    }
+
+    /// Clears the focused thread's `(Unread)` status and saves that it has been viewed.
+    /// The UI calls this when opening the conversation or receiving updates while viewing it.
+    pub fn mark_focused_completion_seen(&mut self) {
+        if let Some(thread) = self
+            .focused_session()
+            .and_then(|session| session.current_thread.clone())
+        {
+            self.unread_threads.set(&thread, false);
+        }
+    }
+
+    /// Restores which ended runs still have unviewed results after an app restart.
+    pub fn load_unread_thread_store(&mut self, path: PathBuf) -> anyhow::Result<()> {
+        self.unread_threads = super::unread_thread_store::UnreadThreadStore::load(path)?;
+        Ok(())
+    }
+
+    pub fn take_unread_thread_store_error(&mut self) -> Option<anyhow::Error> {
+        self.unread_threads.pending_save_error.take()
     }
 
     pub(super) fn sessions_mut(
@@ -477,12 +506,27 @@ impl App {
             return;
         };
         let thread_id_changed = matches!(event, Some(RunEvent::ThreadIdChanged(_)));
+        let finished = matches!(event, Some(RunEvent::Finished(_)) | None);
+        let previous_thread = session.current_thread.clone();
         match event {
             Some(event) => session.apply_run_event(event),
             None => session.run_disconnected(),
         }
         if thread_id_changed {
             self.threads.upsert_session_thread(session);
+        }
+        let current_thread = session.current_thread.clone();
+        if let Some(thread) = current_thread {
+            if thread_id_changed && let Some(previous) = previous_thread {
+                let unread = self.conversation.unread_threads.contains(&previous);
+                if unread {
+                    self.conversation.unread_threads.set(&thread, true);
+                    self.conversation.unread_threads.set(&previous, false);
+                }
+            }
+            if finished {
+                self.conversation.unread_threads.set(&thread, true);
+            }
         }
     }
 
@@ -527,6 +571,7 @@ impl App {
         let accepted = session.submit_prompt(working_dir, prompt, harness).await;
         if accepted {
             self.threads.upsert_session_thread(session);
+            self.conversation.mark_focused_completion_seen();
         }
         accepted
     }
@@ -562,6 +607,56 @@ mod tests {
         let mut app = App::new(std::env::temp_dir());
         app.conversation.open(test_thread(), Vec::new());
         app
+    }
+
+    #[test]
+    fn unread_completion_survives_restarts_until_viewed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("unread.json");
+        let thread = test_thread();
+        let mut app = conversation_app();
+        app.conversation
+            .load_unread_thread_store(path.clone())
+            .unwrap();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        assert!(app.conversation.take_unread_thread_store_error().is_none());
+        drop(app);
+
+        let mut reopened = App::new(std::env::temp_dir());
+        reopened
+            .conversation
+            .load_unread_thread_store(path.clone())
+            .unwrap();
+        assert!(reopened.conversation.thread_has_unread_completion(&thread));
+        let other_directory = HarnessThread {
+            working_dir: Some(PathBuf::from("other")),
+            ..thread.clone()
+        };
+        assert!(
+            !reopened
+                .conversation
+                .thread_has_unread_completion(&other_directory)
+        );
+        reopened.conversation.open(thread.clone(), Vec::new());
+        reopened.conversation.mark_focused_completion_seen();
+        assert!(
+            reopened
+                .conversation
+                .take_unread_thread_store_error()
+                .is_none()
+        );
+        drop(reopened);
+
+        let mut reopened_again = App::new(std::env::temp_dir());
+        reopened_again
+            .conversation
+            .load_unread_thread_store(path)
+            .unwrap();
+        assert!(
+            !reopened_again
+                .conversation
+                .thread_has_unread_completion(&thread)
+        );
     }
 
     #[test]

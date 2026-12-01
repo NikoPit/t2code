@@ -1,5 +1,6 @@
 pub mod conversation;
 pub mod threads;
+mod unread_thread_store;
 
 use std::path::PathBuf;
 
@@ -18,6 +19,26 @@ impl App {
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
         }
+    }
+
+    /// Loads saved app state for this harness before threads are fetched.
+    /// Kept separate from `initialize` so a UI can load threads in the background.
+    pub fn load_state(&mut self, harness: &impl Harness) -> anyhow::Result<()> {
+        let state_directory = std::env::var_os("XDG_STATE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("Cannot locate the directory for unread thread state")
+            })?;
+        self.conversation.load_unread_thread_store(
+            state_directory
+                .join("t2code")
+                .join(harness.id())
+                .join("unread-threads.json"),
+        )
     }
 
     pub async fn initialize(&mut self, harness: &impl Harness) {

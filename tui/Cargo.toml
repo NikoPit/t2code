@@ -21,5 +21,6 @@ unicode-truncate.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 t2code-harness = { workspace = true, features = ["test-support"] }
 tokio-util.workspace = true
