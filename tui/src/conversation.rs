@@ -507,16 +507,31 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
             } else {
                 render_compact_input(&heading, action, width)
             };
-            if show_full && !change.diff.is_empty() {
-                lines.extend(
-                    change
-                        .diff
-                        .lines()
-                        .flat_map(|line| {
-                            wrap_with_indent(line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
-                        })
-                        .map(|line| Line::from(Span::raw(line))),
-                );
+            if !change.diff.is_empty() {
+                let diff_lines = change
+                    .diff
+                    .lines()
+                    .filter(|line| show_full || !line.starts_with("@@"))
+                    .collect::<Vec<_>>();
+                let hidden = if show_full { 0 } else { diff_lines.len().saturating_sub(3) };
+                for diff_line in diff_lines.iter().take(if show_full { usize::MAX } else { 3 }) {
+                    let style = diff_line_style(diff_line);
+                    let rendered = if show_full {
+                        wrap_with_indent(diff_line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+                    } else {
+                        vec![truncate_with_ellipsis(diff_line, width.saturating_sub(2))]
+                    };
+                    lines.extend(rendered.into_iter().map(|line| {
+                        Line::from(vec![Span::styled(ACTIVITY_INDENT, Style::default()), Span::styled(line, style)])
+                    }));
+                }
+                if hidden > 0 {
+                    let line_label = if hidden == 1 { "line" } else { "lines" };
+                    lines.push(Line::from(vec![
+                        Span::raw(ACTIVITY_INDENT),
+                        Span::styled(format!("+ {hidden} {line_label} (ctrl+t to expand)"), Style::default().fg(Color::DarkGray)),
+                    ]));
+                }
             }
             return lines;
         }
@@ -603,6 +618,18 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
     }
 
     lines
+}
+
+fn diff_line_style(line: &str) -> Style {
+    if line.starts_with('+') && !line.starts_with("+++") {
+        Style::default().fg(Color::Rgb(163, 190, 140))
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        Style::default().fg(Color::Rgb(191, 97, 106))
+    } else if line.starts_with("@@") {
+        Style::default().fg(Color::DarkGray)
+    } else {
+        Style::default()
+    }
 }
 
 fn activity_action(activity: &AgentActivity) -> &'static str {
