@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     error,
-    events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_notification},
+    events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_run_notification},
     session::{CodexSession, ResumeError, STARTUP_TIMEOUT, connect, thread_params},
 };
 use t2code_harness::{
@@ -115,6 +115,7 @@ async fn drive<C: CodexSession + ?Sized>(
     });
     let mut pending = HashMap::<String, PendingApproval>::new();
     let mut next_approval = 0_u64;
+    let mut reconnecting = false;
 
     loop {
         tokio::select! {
@@ -155,7 +156,7 @@ async fn drive<C: CodexSession + ?Sized>(
                     }
                     ServerMessage::Notification(notification)
                         if belongs_to_turn(&notification, &expected_turn_id) => {
-                        for event in normalize_notification(notification) {
+                        for event in normalize_run_notification(notification, &mut reconnecting) {
                             events.send(event).await?;
                         }
                     }

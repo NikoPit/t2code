@@ -32,6 +32,20 @@ pub(super) fn normalize_notification(notification: Notification) -> Vec<RunEvent
     }
 }
 
+pub(super) fn normalize_run_notification(
+    notification: Notification,
+    reconnecting: &mut bool,
+) -> Vec<RunEvent> {
+    let retrying = matches!(&notification, Notification::Error(error) if error.will_retry);
+    let mut events = normalize_notification(notification);
+    if retrying {
+        *reconnecting = true;
+    } else if std::mem::replace(reconnecting, false) {
+        events.insert(0, RunEvent::Status(AgentStatus::Working));
+    }
+    events
+}
+
 pub(super) fn belongs_to_turn(notification: &Notification, turn_id: &str) -> bool {
     let notification_turn_id = match notification {
         Notification::TurnStarted(event) => Some(event.turn.id.as_str()),
@@ -205,6 +219,38 @@ mod tests {
             event,
             Some(RunEvent::Diagnostic(message)) if message == "Request failed"
         ));
+    }
+
+    #[test]
+    fn recovered_run_status_clears_on_the_next_codex_notification() {
+        let mut reconnecting = false;
+        let retry = notification(
+            "error",
+            json!({
+                "error": {"message": "Reconnecting 1/5"},
+                "threadId": "thread",
+                "turnId": "turn",
+                "willRetry": true
+            }),
+        );
+        assert!(matches!(
+            normalize_run_notification(retry, &mut reconnecting).as_slice(),
+            [RunEvent::Status(AgentStatus::Custom { text, show_spinner: true })]
+                if text == "Reconnecting 1/5"
+        ));
+
+        let resumed = notification(
+            "item/agentMessage/delta",
+            json!({"itemId": "item", "turnId": "turn", "delta": "hello"}),
+        );
+        assert!(matches!(
+            normalize_run_notification(resumed, &mut reconnecting).as_slice(),
+            [
+                RunEvent::Status(AgentStatus::Working),
+                RunEvent::AssistantTextDelta { .. }
+            ]
+        ));
+        assert!(!reconnecting);
     }
 
     #[test]
