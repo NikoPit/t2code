@@ -18,7 +18,7 @@ use t2code_harness::{
 };
 
 use super::activity::{
-    command_status, display_command, file_change_status, file_changes, mcp_output, mcp_status,
+    command_status, display_command, file_change_activities, mcp_output, mcp_status,
 };
 use super::session::{STARTUP_TIMEOUT, connect, thread_params};
 
@@ -202,7 +202,7 @@ pub(super) async fn load(working_dir: &Path, thread_id: &str) -> Result<Vec<Thre
             messages.extend(
                 page.data
                     .into_iter()
-                    .filter_map(|entry| normalize_history_item(entry.item)),
+                    .flat_map(|entry| normalize_history_item(entry.item)),
             );
             match page.next_cursor {
                 Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
@@ -261,7 +261,7 @@ fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThr
     }
 }
 
-fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
+fn normalize_history_item(item: ThreadItem) -> Vec<ThreadMessage> {
     let (id, content) = match item.payload {
         ThreadItemPayload::UserMessage { id, content, .. } => {
             let text = content
@@ -302,12 +302,13 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
             changes,
             status,
         } => {
-            let changes = file_changes(changes);
-            let content = ThreadMessageContent::Activity(AgentActivity {
-                status: Some(file_change_status(status)),
-                kind: AgentActivityKind::FileChange { changes },
-            });
-            (id, content)
+            return file_change_activities(&id, changes, status)
+                .into_iter()
+                .map(|(id, activity)| ThreadMessage {
+                    id,
+                    content: ThreadMessageContent::Activity(activity),
+                })
+                .collect();
         }
         ThreadItemPayload::McpToolCall {
             id,
@@ -336,7 +337,7 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
                 }),
             )
         }
-        _ => return None,
+        _ => return Vec::new(),
     };
 
     let is_empty = match &content {
@@ -347,7 +348,7 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
             AgentActivityKind::CommandExecution {
                 command, output, ..
             } => command.is_empty() && output.as_deref().unwrap_or_default().is_empty(),
-            AgentActivityKind::FileChange { changes } => changes.is_empty(),
+            AgentActivityKind::FileChange { .. } => false,
             AgentActivityKind::ToolCall { input, output, .. }
             | AgentActivityKind::McpCall { input, output, .. } => {
                 input.is_null() && output.as_deref().unwrap_or_default().is_empty()
@@ -355,9 +356,9 @@ fn normalize_history_item(item: ThreadItem) -> Option<ThreadMessage> {
         },
     };
     if is_empty {
-        return None;
+        return Vec::new();
     }
-    Some(ThreadMessage { id, content })
+    vec![ThreadMessage { id, content }]
 }
 
 #[cfg(test)]
@@ -432,6 +433,7 @@ mod tests {
             ],
             id: "user-1".to_owned(),
         }))
+        .pop()
         .unwrap();
         assert_eq!(
             user.content,
@@ -449,6 +451,7 @@ mod tests {
             questions: None,
             text: "answer".to_owned(),
         }))
+        .pop()
         .unwrap();
         assert_eq!(
             assistant.content,
@@ -475,6 +478,7 @@ mod tests {
                 source: None,
                 status: CommandExecutionStatus::Completed,
             }))
+            .pop()
             .unwrap();
 
         assert_eq!(
@@ -503,7 +507,7 @@ mod tests {
             "status": "completed"
         }))
         .unwrap();
-        let message = normalize_history_item(item).unwrap();
+        let message = normalize_history_item(item).pop().unwrap();
 
         assert!(matches!(
             message.content,
@@ -520,7 +524,7 @@ mod tests {
 
     #[test]
     fn maps_saved_file_changes_to_structured_edits() {
-        let message = normalize_history_item(ThreadItem::from(ThreadItemPayload::FileChange {
+        let item = ThreadItem::from(ThreadItemPayload::FileChange {
             changes: vec![
                 codex_codes::FileUpdateChange {
                     path: "src/new.rs".to_owned(),
@@ -532,7 +536,7 @@ mod tests {
                     kind: PatchChangeKind::Update {
                         move_path: Some("src/renamed.rs".to_owned()),
                     },
-                    diff: "rename".to_owned(),
+                    diff: String::new(),
                 },
                 codex_codes::FileUpdateChange {
                     path: "src/removed.rs".to_owned(),
@@ -542,35 +546,57 @@ mod tests {
             ],
             id: "file-change-1".to_owned(),
             status: PatchApplyStatus::Declined,
-        }))
-        .unwrap();
+        });
+        let live_events = super::super::events::normalize_notification(
+            codex_codes::Notification::from_envelope(
+                "item/completed",
+                Some(serde_json::json!({"item": item})),
+            )
+            .unwrap(),
+        );
+        let messages = normalize_history_item(item);
+        let live_messages = live_events
+            .into_iter()
+            .map(|event| match event {
+                t2code_harness::RunEvent::Activity { item_id, activity } => ThreadMessage {
+                    id: item_id,
+                    content: ThreadMessageContent::Activity(activity),
+                },
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(messages, live_messages);
 
         assert_eq!(
-            message.content,
-            ThreadMessageContent::Activity(AgentActivity {
-                status: Some(ActivityStatus::Denied),
-                kind: AgentActivityKind::FileChange {
-                    changes: vec![
-                        FileChange {
-                            path: "src/new.rs".to_owned(),
-                            kind: FileChangeKind::Added,
-                            diff: "+fn main() {}".to_owned(),
-                        },
-                        FileChange {
-                            path: "src/old.rs".to_owned(),
-                            kind: FileChangeKind::Renamed {
-                                to: "src/renamed.rs".to_owned(),
-                            },
-                            diff: "rename".to_owned(),
-                        },
-                        FileChange {
-                            path: "src/removed.rs".to_owned(),
-                            kind: FileChangeKind::Deleted,
-                            diff: "-old".to_owned(),
-                        },
-                    ],
+            messages,
+            vec![
+                FileChange {
+                    path: "src/new.rs".to_owned(),
+                    kind: FileChangeKind::Added,
+                    diff: "+fn main() {}".to_owned(),
                 },
+                FileChange {
+                    path: "src/old.rs".to_owned(),
+                    kind: FileChangeKind::Renamed {
+                        to: "src/renamed.rs".to_owned(),
+                    },
+                    diff: String::new(),
+                },
+                FileChange {
+                    path: "src/removed.rs".to_owned(),
+                    kind: FileChangeKind::Deleted,
+                    diff: "-old".to_owned(),
+                },
+            ]
+            .into_iter()
+            .map(|change| ThreadMessage {
+                id: format!("file-change-1:file:{}", change.path),
+                content: ThreadMessageContent::Activity(AgentActivity {
+                    status: Some(ActivityStatus::Denied),
+                    kind: AgentActivityKind::FileChange { change },
+                }),
             })
+            .collect::<Vec<_>>()
         );
     }
 
@@ -592,7 +618,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let result = normalize_history_item(result_item).unwrap();
+        let result = normalize_history_item(result_item).pop().unwrap();
         assert_eq!(
             result.content,
             ThreadMessageContent::Activity(AgentActivity {
@@ -616,7 +642,7 @@ mod tests {
             "error": {"message": "server unavailable"}
         }))
         .unwrap();
-        let error = normalize_history_item(error_item).unwrap();
+        let error = normalize_history_item(error_item).pop().unwrap();
         assert!(matches!(
             error.content,
             ThreadMessageContent::Activity(AgentActivity {
@@ -643,8 +669,14 @@ mod tests {
             id: "plan-1".to_owned(),
             text: "Internal plan".to_owned(),
         });
+        let empty_patch = ThreadItem::from(ThreadItemPayload::FileChange {
+            id: "empty-patch".to_owned(),
+            changes: Vec::new(),
+            status: PatchApplyStatus::Completed,
+        });
 
-        assert!(normalize_history_item(empty_message).is_none());
-        assert!(normalize_history_item(plan).is_none());
+        assert!(normalize_history_item(empty_message).is_empty());
+        assert!(normalize_history_item(plan).is_empty());
+        assert!(normalize_history_item(empty_patch).is_empty());
     }
 }

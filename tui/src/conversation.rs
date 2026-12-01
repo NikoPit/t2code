@@ -496,38 +496,27 @@ fn render_activity(activity: &AgentActivity, width: u16, show_full: bool) -> Vec
             let input = display_command.as_ref().unwrap_or(command).clone();
             (action.to_owned(), input, output)
         }
-        AgentActivityKind::FileChange { changes } => {
-            let mut heading = activity_input_line(&format!("{action} files"), action);
-            heading.spans.insert(0, Span::raw(ACTIVITY_INDENT));
-            let mut lines = vec![heading];
-            for change in changes {
-                let (prefix, description) = match &change.kind {
-                    FileChangeKind::Added => ("Added", change.path.clone()),
-                    FileChangeKind::Modified => ("Edited", change.path.clone()),
-                    FileChangeKind::Deleted => ("Deleted", change.path.clone()),
-                    FileChangeKind::Renamed { to } => {
-                        ("Renamed", format!("{} to {to}", change.path))
-                    }
-                };
-                let description = truncate_with_ellipsis(
-                    &format!("{prefix} {description}"),
-                    width.saturating_sub(2),
+        AgentActivityKind::FileChange { change } => {
+            let description = match &change.kind {
+                FileChangeKind::Renamed { to } => format!("{} to {to}", change.path),
+                _ => change.path.clone(),
+            };
+            let heading = format!("{action} {description}");
+            let mut lines = if show_full {
+                render_full_input(&heading, action, width)
+            } else {
+                render_compact_input(&heading, action, width)
+            };
+            if show_full && !change.diff.is_empty() {
+                lines.extend(
+                    change
+                        .diff
+                        .lines()
+                        .flat_map(|line| {
+                            wrap_with_indent(line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+                        })
+                        .map(|line| Line::from(Span::raw(line))),
                 );
-                lines.push(activity_input_line(
-                    &format!("{ACTIVITY_INDENT}{description}"),
-                    &format!("{ACTIVITY_INDENT}{prefix}"),
-                ));
-                if show_full && !change.diff.is_empty() {
-                    lines.extend(
-                        change
-                            .diff
-                            .lines()
-                            .flat_map(|line| {
-                                wrap_with_indent(line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
-                            })
-                            .map(|line| Line::from(Span::raw(line))),
-                    );
-                }
             }
             return lines;
         }
@@ -625,10 +614,15 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Failed) => "Failed to run",
             Some(ActivityStatus::Denied) => "Denied request to run",
         },
-        AgentActivityKind::FileChange { .. } => match activity.status {
+        AgentActivityKind::FileChange { change } => match activity.status {
             None => "Edit",
             Some(ActivityStatus::Running) => "Editing",
-            Some(ActivityStatus::Completed) => "Edited",
+            Some(ActivityStatus::Completed) => match &change.kind {
+                FileChangeKind::Added => "Added",
+                FileChangeKind::Modified => "Edited",
+                FileChangeKind::Deleted => "Deleted",
+                FileChangeKind::Renamed { .. } => "Renamed",
+            },
             Some(ActivityStatus::Failed) => "Failed to edit",
             Some(ActivityStatus::Denied) => "Denied request to edit",
         },
@@ -1305,28 +1299,39 @@ mod tests {
     }
 
     #[test]
-    fn file_changes_show_paths_by_default_and_diffs_in_full_mode() {
-        let activity = || AgentActivity {
-            status: Some(ActivityStatus::Completed),
-            kind: AgentActivityKind::FileChange {
-                changes: vec![t2code_harness::FileChange {
-                    path: "src/main.rs".to_owned(),
-                    kind: t2code_harness::FileChangeKind::Modified,
-                    diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
-                }],
-            },
-        };
+    fn file_changes_render_separately_and_update_in_place() {
         let mut ui = conversation_ui();
-        ui.app
+        let mut paths = ["src/main.rs", "src/lib.rs"];
+        for status in [ActivityStatus::Running, ActivityStatus::Completed] {
+            for path in paths {
+                apply_run_event(
+                    &mut ui,
+                    RunEvent::Activity {
+                        item_id: format!("patch-1:file:{path}"),
+                        activity: AgentActivity {
+                            status: Some(status),
+                            kind: AgentActivityKind::FileChange {
+                                change: t2code_harness::FileChange {
+                                    path: path.to_owned(),
+                                    kind: FileChangeKind::Modified,
+                                    diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
+                                },
+                            },
+                        },
+                    },
+                );
+            }
+            paths.reverse();
+        }
+        let session = ui
+            .app
             .conversation
-            .focused_session_mut()
-            .expect("thread is open")
-            .transcript
-            .push(TranscriptEntry {
-                id: "file-change-1".to_owned(),
-                content: TranscriptContent::Activity(activity()),
-            });
-        let mut terminal = Terminal::new(TestBackend::new(50, 14)).unwrap();
+            .focused_session()
+            .expect("thread is open");
+        assert_eq!(session.transcript.len(), 2);
+        assert_eq!(primary_text(&session.transcript[0]), "src/main.rs");
+        assert_eq!(primary_text(&session.transcript[1]), "src/lib.rs");
+        let mut terminal = Terminal::new(TestBackend::new(50, 20)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), " ");
         assert_eq!(terminal.backend().buffer()[(1, 0)].symbol(), " ");
@@ -1341,14 +1346,70 @@ mod tests {
                 .collect::<String>()
         };
 
-        assert!(text(&terminal).contains("Edited files"));
+        assert!(!text(&terminal).contains("Edited files"));
+        assert!(!text(&terminal).contains("Editing"));
         assert!(text(&terminal).contains("Edited src/main.rs"));
+        assert!(text(&terminal).contains("Edited src/lib.rs"));
         assert!(!text(&terminal).contains("@@ -1 +1 @@"));
 
         ui.conversation.full_activity_details = true;
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        assert!(text(&terminal).contains("@@ -1 +1 @@"));
-        assert!(text(&terminal).contains("+new"));
+        assert!(text(&terminal).contains("Edited src/main.rs"));
+        assert!(text(&terminal).contains("Edited src/lib.rs"));
+        assert_eq!(text(&terminal).matches("@@ -1 +1 @@").count(), 2);
+        assert_eq!(text(&terminal).matches("+new").count(), 2);
+    }
+
+    #[test]
+    fn file_change_headings_preserve_kind_and_status() {
+        for (kind, completed) in [
+            (FileChangeKind::Added, "Added src/file.rs"),
+            (FileChangeKind::Modified, "Edited src/file.rs"),
+            (FileChangeKind::Deleted, "Deleted src/file.rs"),
+            (
+                FileChangeKind::Renamed {
+                    to: "src/renamed.rs".to_owned(),
+                },
+                "Renamed src/file.rs to src/renamed.rs",
+            ),
+        ] {
+            let activity = AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::FileChange {
+                    change: t2code_harness::FileChange {
+                        path: "src/file.rs".to_owned(),
+                        kind,
+                        diff: String::new(),
+                    },
+                },
+            };
+            for show_full in [false, true] {
+                let lines = render_activity(&activity, 80, show_full);
+                assert_eq!(lines.len(), 1);
+                assert_eq!(lines[0].to_string(), format!("  {completed}"));
+            }
+        }
+        for (status, expected) in [
+            (None, "Edit"),
+            (Some(ActivityStatus::Running), "Editing"),
+            (Some(ActivityStatus::Failed), "Failed to edit"),
+            (Some(ActivityStatus::Denied), "Denied request to edit"),
+        ] {
+            let activity = AgentActivity {
+                status,
+                kind: AgentActivityKind::FileChange {
+                    change: t2code_harness::FileChange {
+                        path: "src/main.rs".to_owned(),
+                        kind: FileChangeKind::Modified,
+                        diff: String::new(),
+                    },
+                },
+            };
+            assert_eq!(
+                render_activity(&activity, 80, false)[0].to_string(),
+                format!("  {expected} src/main.rs")
+            );
+        }
     }
 
     #[test]

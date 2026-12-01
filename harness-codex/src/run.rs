@@ -155,7 +155,7 @@ async fn drive<C: CodexSession + ?Sized>(
                     }
                     ServerMessage::Notification(notification)
                         if belongs_to_turn(&notification, &expected_turn_id) => {
-                        if let Some(event) = normalize_notification(notification) {
+                        for event in normalize_notification(notification) {
                             events.send(event).await?;
                         }
                     }
@@ -373,6 +373,30 @@ mod tests {
             })
             .unwrap();
 
+        let mut changes = vec![
+            json!({"path": "src/main.rs", "kind": {"type": "update"}, "diff": "+main"}),
+            json!({"path": "src/lib.rs", "kind": {"type": "add"}, "diff": "+library"}),
+        ];
+        for (method, status) in [
+            ("item/started", "inProgress"),
+            ("item/completed", "completed"),
+        ] {
+            wire_tx
+                .send(ServerMessage::Notification(
+                    Notification::from_envelope(
+                        method,
+                        Some(json!({
+                            "turnId": "turn-1",
+                            "item": {"id": "patch-1", "type": "fileChange",
+                                     "status": status, "changes": changes}
+                        })),
+                    )
+                    .unwrap(),
+                ))
+                .unwrap();
+            changes.reverse();
+        }
+
         let (approval_recorded, approval_was_recorded) = tokio::sync::oneshot::channel();
         let mut client = FakeSession {
             messages: wire_rx,
@@ -458,6 +482,30 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event,
             RunEvent::ApprovalRequired(request)
                 if request.description.contains("cargo test"))));
+        let file_changes = events
+            .iter()
+            .filter_map(|event| match event {
+                RunEvent::Activity {
+                    item_id,
+                    activity:
+                        t2code_harness::AgentActivity {
+                            status,
+                            kind: t2code_harness::AgentActivityKind::FileChange { change },
+                        },
+                } => Some((item_id.as_str(), *status, change.path.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        use t2code_harness::ActivityStatus::{Completed, Running};
+        assert_eq!(
+            file_changes,
+            vec![
+                ("patch-1:file:src/main.rs", Some(Running), "src/main.rs"),
+                ("patch-1:file:src/lib.rs", Some(Running), "src/lib.rs"),
+                ("patch-1:file:src/lib.rs", Some(Completed), "src/lib.rs"),
+                ("patch-1:file:src/main.rs", Some(Completed), "src/main.rs"),
+            ]
+        );
     }
 
     #[tokio::test]

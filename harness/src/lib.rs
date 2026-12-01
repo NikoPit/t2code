@@ -68,7 +68,7 @@ pub enum AgentActivityKind {
         exit_code: Option<i32>,
     },
     FileChange {
-        changes: Vec<FileChange>,
+        change: FileChange,
     },
     // Named calls represent built-in tools such as Claude Code's Edit or Pi's read.
     #[allow(dead_code)]

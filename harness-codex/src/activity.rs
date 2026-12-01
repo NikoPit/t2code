@@ -5,7 +5,9 @@ use codex_codes::{
     McpToolCallStatus as CodexMcpStatus, PatchApplyStatus, PatchChangeKind,
 };
 
-use t2code_harness::{ActivityStatus, FileChange, FileChangeKind};
+use t2code_harness::{
+    ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
+};
 
 /// Extracts the script from Codex's POSIX shell wrapper for display only.
 pub(super) fn display_command(command: &str) -> Option<String> {
@@ -49,20 +51,37 @@ pub(super) fn mcp_status(status: CodexMcpStatus) -> ActivityStatus {
     }
 }
 
-pub(super) fn file_changes(changes: Vec<FileUpdateChange>) -> Vec<FileChange> {
+pub(super) fn file_change_activities(
+    item_id: &str,
+    changes: Vec<FileUpdateChange>,
+    status: PatchApplyStatus,
+) -> Vec<(String, AgentActivity)> {
+    let status = Some(file_change_status(status));
     changes
         .into_iter()
-        .map(|change| FileChange {
-            path: change.path,
-            kind: match change.kind {
-                PatchChangeKind::Add => FileChangeKind::Added,
-                PatchChangeKind::Delete => FileChangeKind::Deleted,
-                PatchChangeKind::Update {
-                    move_path: Some(to),
-                } => FileChangeKind::Renamed { to },
-                PatchChangeKind::Update { move_path: None } => FileChangeKind::Modified,
-            },
-            diff: change.diff,
+        .map(|change| {
+            // Use the source path so IDs match across live updates and saved history,
+            // even when Codex reports the files in a different order.
+            let id = format!("{item_id}:file:{}", change.path);
+            let change = FileChange {
+                path: change.path,
+                kind: match change.kind {
+                    PatchChangeKind::Add => FileChangeKind::Added,
+                    PatchChangeKind::Delete => FileChangeKind::Deleted,
+                    PatchChangeKind::Update {
+                        move_path: Some(to),
+                    } => FileChangeKind::Renamed { to },
+                    PatchChangeKind::Update { move_path: None } => FileChangeKind::Modified,
+                },
+                diff: change.diff,
+            };
+            (
+                id,
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::FileChange { change },
+                },
+            )
         })
         .collect()
 }

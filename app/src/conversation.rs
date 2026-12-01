@@ -50,10 +50,7 @@ impl TranscriptEntry {
             | TranscriptContent::System { text } => text,
             TranscriptContent::Activity(activity) => match &activity.kind {
                 AgentActivityKind::CommandExecution { command, .. } => command,
-                AgentActivityKind::FileChange { changes } => changes
-                    .first()
-                    .map(|change| change.path.as_str())
-                    .unwrap_or_default(),
+                AgentActivityKind::FileChange { change } => &change.path,
                 AgentActivityKind::ToolCall { name, .. } => name,
                 AgentActivityKind::McpCall { tool, .. } => tool,
             },

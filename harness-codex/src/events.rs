@@ -3,7 +3,7 @@ use codex_codes::{Notification, ServerRequest, ThreadItem, ThreadItemPayload};
 use t2code_harness::{AgentActivity, AgentActivityKind, AgentStatus, RunEvent};
 
 use super::activity::{
-    command_status, display_command, file_change_status, file_changes, mcp_output, mcp_status,
+    command_status, display_command, file_change_activities, mcp_output, mcp_status,
 };
 
 #[derive(Clone, Copy)]
@@ -12,17 +12,17 @@ pub(super) enum ApprovalKind {
     FileChange,
 }
 
-pub(super) fn normalize_notification(notification: Notification) -> Option<RunEvent> {
+pub(super) fn normalize_notification(notification: Notification) -> Vec<RunEvent> {
     match notification {
-        Notification::TurnStarted(_) => Some(RunEvent::Status(AgentStatus::Working)),
-        Notification::AgentMessageDelta(delta) => Some(RunEvent::AssistantTextDelta {
+        Notification::TurnStarted(_) => vec![RunEvent::Status(AgentStatus::Working)],
+        Notification::AgentMessageDelta(delta) => vec![RunEvent::AssistantTextDelta {
             item_id: delta.item_id,
             delta: delta.delta,
-        }),
+        }],
         Notification::ItemStarted(event) => normalize_item(event.item, false),
         Notification::ItemCompleted(event) => normalize_item(event.item, true),
-        Notification::Error(error) => Some(RunEvent::Diagnostic(error.error.message)),
-        _ => None,
+        Notification::Error(error) => vec![RunEvent::Diagnostic(error.error.message)],
+        _ => Vec::new(),
     }
 }
 
@@ -37,10 +37,10 @@ pub(super) fn belongs_to_turn(notification: &Notification, turn_id: &str) -> boo
     notification_turn_id.is_none_or(|notification_turn_id| notification_turn_id == turn_id)
 }
 
-fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
+fn normalize_item(item: ThreadItem, completed: bool) -> Vec<RunEvent> {
     match item.payload {
         ThreadItemPayload::AgentMessage { id, text, .. } if completed => {
-            Some(RunEvent::AssistantMessage { item_id: id, text })
+            vec![RunEvent::AssistantMessage { item_id: id, text }]
         }
         ThreadItemPayload::CommandExecution {
             id,
@@ -49,7 +49,7 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
             exit_code,
             status,
             ..
-        } => Some(RunEvent::Activity {
+        } => vec![RunEvent::Activity {
             item_id: id,
             activity: AgentActivity {
                 status: Some(command_status(status)),
@@ -61,21 +61,15 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
                     exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
                 },
             },
-        }),
+        }],
         ThreadItemPayload::FileChange {
             id,
             changes,
             status,
-        } => {
-            let changes = file_changes(changes);
-            Some(RunEvent::Activity {
-                item_id: id,
-                activity: AgentActivity {
-                    status: Some(file_change_status(status)),
-                    kind: AgentActivityKind::FileChange { changes },
-                },
-            })
-        }
+        } => file_change_activities(&id, changes, status)
+            .into_iter()
+            .map(|(item_id, activity)| RunEvent::Activity { item_id, activity })
+            .collect(),
         ThreadItemPayload::McpToolCall {
             id,
             server,
@@ -85,7 +79,7 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
             error,
             status,
             ..
-        } => Some(RunEvent::Activity {
+        } => vec![RunEvent::Activity {
             item_id: id,
             activity: AgentActivity {
                 status: Some(mcp_status(status)),
@@ -99,8 +93,8 @@ fn normalize_item(item: ThreadItem, completed: bool) -> Option<RunEvent> {
                         .or_else(|| error.map(|error| error.message)),
                 },
             },
-        }),
-        _ => None,
+        }],
+        _ => Vec::new(),
     }
 }
 
@@ -152,7 +146,8 @@ mod tests {
         let delta = normalize_notification(notification(
             "item/agentMessage/delta",
             json!({"itemId": "1", "delta": "hello"}),
-        ));
+        ))
+        .pop();
         assert!(
             matches!(delta, Some(RunEvent::AssistantTextDelta { item_id, delta })
             if item_id == "1" && delta == "hello")
@@ -161,7 +156,8 @@ mod tests {
         let message = normalize_notification(notification(
             "item/completed",
             json!({"item": {"id": "1", "type": "agentMessage", "text": "hello!"}}),
-        ));
+        ))
+        .pop();
         assert!(
             matches!(message, Some(RunEvent::AssistantMessage { item_id, text })
             if item_id == "1" && text == "hello!")
@@ -202,6 +198,7 @@ mod tests {
             }),
             true,
         )
+        .pop()
         .unwrap();
 
         assert!(matches!(
@@ -239,6 +236,7 @@ mod tests {
                     "status": status
                 }}),
             ))
+            .pop()
             .unwrap();
 
             assert!(matches!(
@@ -272,6 +270,7 @@ mod tests {
             }),
             true,
         )
+        .pop()
         .unwrap();
 
         assert!(matches!(
@@ -279,15 +278,93 @@ mod tests {
             RunEvent::Activity {
                 activity: AgentActivity {
                     status: Some(ActivityStatus::Completed),
-                    kind: AgentActivityKind::FileChange { changes },
+                    kind: AgentActivityKind::FileChange { change },
                 },
                 ..
-            } if changes == vec![FileChange {
+            } if change == FileChange {
                 path: "src/main.rs".to_owned(),
                 kind: FileChangeKind::Modified,
                 diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
-            }]
+            }
         ));
+    }
+
+    #[test]
+    fn splits_file_changes_in_order_and_preserves_each_status() {
+        for (method, status, expected_status) in [
+            ("item/started", "inProgress", ActivityStatus::Running),
+            ("item/completed", "completed", ActivityStatus::Completed),
+            ("item/completed", "failed", ActivityStatus::Failed),
+            ("item/completed", "declined", ActivityStatus::Denied),
+        ] {
+            let events = normalize_notification(notification(
+                method,
+                json!({"item": {
+                    "id": "patch-1",
+                    "type": "fileChange",
+                    "status": status,
+                    "changes": [
+                        {"path": "src/main.rs", "kind": {"type": "update", "move_path": null},
+                         "diff": "-old\n+new"},
+                        {"path": "src/lib.rs", "kind": {"type": "add"}, "diff": "+library"}
+                    ]
+                }}),
+            ));
+            let activities = events
+                .into_iter()
+                .map(|event| match event {
+                    RunEvent::Activity { item_id, activity } => (item_id, activity),
+                    other => panic!("unexpected event: {other:?}"),
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                activities,
+                vec![
+                    (
+                        "patch-1:file:src/main.rs".to_owned(),
+                        AgentActivity {
+                            status: Some(expected_status),
+                            kind: AgentActivityKind::FileChange {
+                                change: FileChange {
+                                    path: "src/main.rs".to_owned(),
+                                    kind: FileChangeKind::Modified,
+                                    diff: "-old\n+new".to_owned(),
+                                },
+                            },
+                        },
+                    ),
+                    (
+                        "patch-1:file:src/lib.rs".to_owned(),
+                        AgentActivity {
+                            status: Some(expected_status),
+                            kind: AgentActivityKind::FileChange {
+                                change: FileChange {
+                                    path: "src/lib.rs".to_owned(),
+                                    kind: FileChangeKind::Added,
+                                    diff: "+library".to_owned(),
+                                },
+                            },
+                        },
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn omits_empty_file_change_batches() {
+        assert!(
+            normalize_item(
+                ThreadItem::from(ThreadItemPayload::FileChange {
+                    id: "empty-patch".to_owned(),
+                    changes: Vec::new(),
+                    status: PatchApplyStatus::Completed,
+                }),
+                true,
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -304,7 +381,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            normalize_item(item, true),
+            normalize_item(item, true).pop(),
             Some(RunEvent::Activity {
                 activity: AgentActivity {
                     kind: AgentActivityKind::McpCall {
