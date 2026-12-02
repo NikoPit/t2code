@@ -29,13 +29,14 @@ pub enum WorktreeMode {
     On,
 }
 
-pub(crate) struct Worktrees {
+/// Stores the current repository's preference for creating threads in worktrees.
+pub(crate) struct WorktreeSettings {
     repository: Option<Repository>,
     enabled: bool,
     storage_path: Option<PathBuf>,
 }
 
-impl Worktrees {
+impl WorktreeSettings {
     pub(crate) fn new(working_dir: &Path) -> Self {
         Self {
             repository: Repository::discover(working_dir).ok(),
@@ -211,8 +212,8 @@ mod tests {
         let settings = directory.path().join("state/settings.json");
         let first = git_repository();
         let second = git_repository();
-        let mut one = Worktrees::new(first.path());
-        let mut two = Worktrees::new(second.path());
+        let mut one = WorktreeSettings::new(first.path());
+        let mut two = WorktreeSettings::new(second.path());
         one.load(settings.clone()).unwrap();
         two.load(settings.clone()).unwrap();
         assert_eq!(one.mode(), WorktreeMode::Off);
@@ -222,7 +223,7 @@ mod tests {
         two.toggle().unwrap();
 
         let linked = create(first.path().to_owned()).await.unwrap();
-        let mut reopened = Worktrees::new(&linked);
+        let mut reopened = WorktreeSettings::new(&linked);
         reopened.load(settings.clone()).unwrap();
         assert_eq!(reopened.mode(), WorktreeMode::On);
         reopened.toggle().unwrap();
@@ -237,21 +238,21 @@ mod tests {
         let repository = git_repository();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        let mut worktrees = Worktrees::new(repository.path());
-        worktrees.load(path.clone()).unwrap();
+        let mut settings = WorktreeSettings::new(repository.path());
+        settings.load(path.clone()).unwrap();
         fs::write(&path, "invalid JSON").unwrap();
-        assert!(worktrees.toggle().is_err());
-        assert_eq!(worktrees.mode(), WorktreeMode::Off);
+        assert!(settings.toggle().is_err());
+        assert_eq!(settings.mode(), WorktreeMode::Off);
         assert_eq!(fs::read_to_string(&path).unwrap(), "invalid JSON");
-        assert!(worktrees.load(path).is_err());
+        assert!(settings.load(path).is_err());
     }
 
     #[test]
     fn non_repositories_cannot_enable_worktrees() {
         let directory = tempfile::tempdir().unwrap();
-        let mut worktrees = Worktrees::new(directory.path());
-        assert_eq!(worktrees.mode(), WorktreeMode::Unavailable);
-        assert!(worktrees.toggle().is_err());
-        assert_eq!(worktrees.mode(), WorktreeMode::Unavailable);
+        let mut settings = WorktreeSettings::new(directory.path());
+        assert_eq!(settings.mode(), WorktreeMode::Unavailable);
+        assert!(settings.toggle().is_err());
+        assert_eq!(settings.mode(), WorktreeMode::Unavailable);
     }
 }
