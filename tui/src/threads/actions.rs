@@ -114,10 +114,8 @@ impl Tui {
     {
         match action {
             ThreadAction::Create => {
-                let creation = self.app.prepare_thread_creation();
-                let result = self
-                    .wait_for_future_with_redraw(terminal, creation.create(harness))
-                    .await?;
+                let future = self.app.prepare_thread_creation(harness);
+                let result = self.wait_for_future_with_redraw(terminal, future).await?;
                 if self.app.apply_thread_creation_result(result).is_ok() {
                     self.open_conversation();
                 }

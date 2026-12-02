@@ -1,31 +1,8 @@
-use std::{path::PathBuf, time::Duration};
+use std::{future::Future, path::PathBuf, time::Duration};
 
 use crate::conversation::ThreadSession;
 use anyhow::{Context, Result};
 use t2code_harness::{Harness, HarnessThread};
-
-/// Captures the directory and worktree preference before creation starts.
-pub struct ThreadCreation {
-    working_dir: PathBuf,
-    use_worktree: bool,
-}
-
-impl ThreadCreation {
-    pub async fn create(self, harness: &impl Harness) -> Result<HarnessThread> {
-        if !self.use_worktree {
-            return harness.create_thread(&self.working_dir).await;
-        }
-        let working_dir = crate::worktrees::create(self.working_dir).await?;
-        let mut thread = harness.create_thread(&working_dir).await.with_context(|| {
-            format!(
-                "Could not create thread. The worktree was kept at {}",
-                working_dir.display()
-            )
-        })?;
-        thread.working_dir = Some(working_dir);
-        Ok(thread)
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusKind {
@@ -203,15 +180,31 @@ impl crate::App {
     }
 
     pub async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
-        let creation = self.prepare_thread_creation();
-        self.apply_thread_creation_result(creation.create(harness).await)
+        let result = self.prepare_thread_creation(harness).await;
+        self.apply_thread_creation_result(result)
     }
 
-    pub fn prepare_thread_creation(&mut self) -> ThreadCreation {
+    /// Records the pending state and returns a future that does not borrow the app.
+    pub fn prepare_thread_creation<'a, H: Harness>(
+        &mut self,
+        harness: &'a H,
+    ) -> impl Future<Output = Result<HarnessThread>> + use<'a, H> {
         self.mark_thread_creation_pending();
-        ThreadCreation {
-            working_dir: self.working_dir.clone(),
-            use_worktree: self.worktree_mode() == crate::WorktreeMode::On,
+        let working_dir = self.working_dir.clone();
+        let use_worktree = self.worktree_mode() == crate::WorktreeMode::On;
+        async move {
+            if !use_worktree {
+                return harness.create_thread(&working_dir).await;
+            }
+            let working_dir = crate::worktrees::create(working_dir).await?;
+            let mut thread = harness.create_thread(&working_dir).await.with_context(|| {
+                format!(
+                    "Could not create thread. The worktree was kept at {}",
+                    working_dir.display()
+                )
+            })?;
+            thread.working_dir = Some(working_dir);
+            Ok(thread)
         }
     }
 
