@@ -184,7 +184,7 @@ impl ThreadListView {
             WorktreeMode::On => ("on", emphasis),
         };
         let mut worktree = vec![
-            Span::styled("Worktree: ", label),
+            Span::styled("Worktree ", label),
             Span::styled(state, style),
         ];
         if app.worktree_mode() != WorktreeMode::Unavailable {
@@ -294,7 +294,7 @@ mod tests {
         let footer = (0..24)
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
-        assert!(footer.starts_with(" Worktree: on [w]"));
+        assert!(footer.starts_with(" Worktree on [w]"));
 
         for event in [
             Event::Key(crossterm::event::KeyEvent::new(
@@ -325,7 +325,7 @@ mod tests {
         let footer = (0..24)
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
-        assert!(footer.starts_with(" Worktree: off [w]"));
+        assert!(footer.starts_with(" Worktree off [w]"));
     }
 
     #[tokio::test]
@@ -608,7 +608,7 @@ mod tests {
 
         assert!(text.contains("Threads"));
         assert!(text.contains("Test thread"));
-        assert!(text.contains("Worktree: unavailable"));
+        assert!(text.contains("Worktree unavailable"));
         assert!(!text.contains("select"));
         assert!(!text.contains("enter open"));
         assert!(!text.contains("new thread"));
