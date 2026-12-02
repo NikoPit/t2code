@@ -7,19 +7,14 @@ use std::{
 use anyhow::{Context, Result, bail};
 use codex_codes::{
     AsyncClient, ModelListParams, ModelListResponse, SortDirection, Thread, ThreadDeleteParams,
-    ThreadItem, ThreadItemPayload, ThreadItemsListCursor, ThreadItemsListParams,
-    ThreadItemsListResponse, ThreadListParams, ThreadListResponse, ThreadResumeParams,
-    ThreadSortKey,
+    ThreadItemsListCursor, ThreadItemsListParams, ThreadItemsListResponse, ThreadListParams,
+    ThreadListResponse, ThreadResumeParams, ThreadSortKey,
 };
 use tokio::time::timeout;
 
-use t2code_harness::{
-    AgentActivity, AgentActivityKind, HarnessThread, ThreadMessage, ThreadMessageContent,
-};
+use t2code_harness::{HarnessThread, ThreadMessage};
 
-use super::activity::{
-    command_status, display_command, file_change_activities, mcp_output, mcp_status,
-};
+use super::items::normalize_history_item;
 use super::session::{STARTUP_TIMEOUT, connect, thread_params};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -261,106 +256,6 @@ fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThr
     }
 }
 
-fn normalize_history_item(item: ThreadItem) -> Vec<ThreadMessage> {
-    let (id, content) = match item.payload {
-        ThreadItemPayload::UserMessage { id, content, .. } => {
-            let text = content
-                .into_iter()
-                .filter_map(|part| match part {
-                    codex_codes::UserInput::Text { text, .. } => Some(text),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("");
-            (id, ThreadMessageContent::User { text })
-        }
-        ThreadItemPayload::AgentMessage { id, text, .. } => {
-            (id, ThreadMessageContent::Assistant { text })
-        }
-        ThreadItemPayload::CommandExecution {
-            id,
-            command,
-            aggregated_output,
-            exit_code,
-            status,
-            ..
-        } => {
-            let content = ThreadMessageContent::Activity(AgentActivity {
-                status: Some(command_status(status)),
-                kind: AgentActivityKind::CommandExecution {
-                    // Saved commands use the same display rules as live events.
-                    display_command: display_command(&command),
-                    command,
-                    output: aggregated_output.filter(|output| !output.is_empty()),
-                    exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
-                },
-            });
-            (id, content)
-        }
-        ThreadItemPayload::FileChange {
-            id,
-            changes,
-            status,
-        } => {
-            return file_change_activities(&id, changes, status)
-                .into_iter()
-                .map(|(id, activity)| ThreadMessage {
-                    id,
-                    content: ThreadMessageContent::Activity(activity),
-                })
-                .collect();
-        }
-        ThreadItemPayload::McpToolCall {
-            id,
-            server,
-            tool,
-            arguments,
-            result,
-            error,
-            status,
-            ..
-        } => {
-            let output = result
-                .map(|result| mcp_output(result.content))
-                .filter(|output| !output.is_empty())
-                .or_else(|| error.map(|error| error.message));
-            (
-                id,
-                ThreadMessageContent::Activity(AgentActivity {
-                    status: Some(mcp_status(status)),
-                    kind: AgentActivityKind::McpCall {
-                        server,
-                        tool,
-                        input: arguments,
-                        output,
-                    },
-                }),
-            )
-        }
-        _ => return Vec::new(),
-    };
-
-    let is_empty = match &content {
-        ThreadMessageContent::User { text } | ThreadMessageContent::Assistant { text } => {
-            text.is_empty()
-        }
-        ThreadMessageContent::Activity(activity) => match &activity.kind {
-            AgentActivityKind::CommandExecution {
-                command, output, ..
-            } => command.is_empty() && output.as_deref().unwrap_or_default().is_empty(),
-            AgentActivityKind::FileChange { .. } => false,
-            AgentActivityKind::ToolCall { input, output, .. }
-            | AgentActivityKind::McpCall { input, output, .. } => {
-                input.is_null() && output.as_deref().unwrap_or_default().is_empty()
-            }
-        },
-    };
-    if is_empty {
-        return Vec::new();
-    }
-    vec![ThreadMessage { id, content }]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +263,10 @@ mod tests {
         CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, ReasoningEffort, Thread,
         ThreadItem, ThreadItemPayload, UserInput,
     };
-    use t2code_harness::{ActivityStatus, FileChange, FileChangeKind};
+    use t2code_harness::{
+        ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
+        ThreadMessageContent,
+    };
 
     #[test]
     fn thread_summary_keeps_its_working_directory() {

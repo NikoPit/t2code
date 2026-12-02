@@ -1,8 +1,7 @@
-use anyhow::Result;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
-use super::{App, conversation::ThreadSession};
+use crate::conversation::ThreadSession;
+use anyhow::Result;
 use t2code_harness::{Harness, HarnessThread};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +43,16 @@ pub struct Threads {
 }
 
 impl Threads {
+    pub fn items(&self) -> &[HarnessThread] {
+        &self.items
+    }
+
+    pub fn status(&self) -> Option<&ThreadStatus> {
+        self.status.as_ref()
+    }
+}
+
+impl Threads {
     pub(super) fn new() -> Self {
         Self {
             status: Some(ThreadStatus::info("Loading threads")),
@@ -67,7 +76,7 @@ impl Threads {
     }
 }
 
-fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread> {
+pub(super) fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread> {
     let mut groups = Vec::<(Option<PathBuf>, Vec<HarnessThread>)>::new();
     for thread in threads {
         let directory = thread.working_dir.clone();
@@ -83,13 +92,19 @@ fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread>
         .collect()
 }
 
-impl App {
-    pub async fn refresh_threads(&mut self, harness: &impl Harness) -> bool {
+impl crate::App {
+    /// Records the loading state before a caller starts listing threads.
+    pub fn mark_threads_loading(&mut self) {
         self.threads.status = Some(ThreadStatus::info("Loading threads"));
-        self.complete_thread_refresh(harness.list_threads(&self.working_dir).await)
     }
 
-    pub fn complete_thread_refresh(&mut self, result: Result<Vec<HarnessThread>>) -> bool {
+    pub async fn refresh_threads(&mut self, harness: &impl Harness) -> bool {
+        self.mark_threads_loading();
+        self.apply_thread_refresh_result(harness.list_threads(&self.working_dir).await)
+    }
+
+    /// Applies a thread listing and reconciles it with open sessions.
+    pub fn apply_thread_refresh_result(&mut self, result: Result<Vec<HarnessThread>>) -> bool {
         match result {
             Ok(mut items) => {
                 let mut pending = Vec::new();
@@ -145,11 +160,55 @@ impl App {
         self.threads.status = None;
     }
 
-    pub async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
+    /// Records the creating state before a caller asks the harness to create a thread.
+    pub fn mark_thread_creation_pending(&mut self) {
         self.threads.status = Some(ThreadStatus::info("Creating thread"));
-        match harness.create_thread(&self.working_dir).await {
+    }
+
+    /// Applies a harness creation result and opens the new thread on success.
+    pub fn apply_thread_creation_result(&mut self, result: Result<HarnessThread>) -> Result<()> {
+        match result {
             Ok(thread) => {
                 self.open_created_thread(thread);
+                Ok(())
+            }
+            Err(error) => {
+                self.threads.status = Some(ThreadStatus::error(error.to_string()));
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
+        self.mark_thread_creation_pending();
+        self.apply_thread_creation_result(harness.create_thread(&self.working_dir).await)
+    }
+
+    /// Focuses an open thread or records the loading state before a history request.
+    /// Returns true when the thread was already open.
+    pub fn prepare_thread_open(
+        &mut self,
+        thread: &HarnessThread,
+        status_text: impl Into<String>,
+    ) -> bool {
+        if self.conversation.focus_thread(thread) {
+            self.threads.status = None;
+            true
+        } else {
+            self.threads.status = Some(ThreadStatus::info(status_text));
+            false
+        }
+    }
+
+    /// Applies a history request result and opens the conversation on success.
+    pub fn apply_thread_open_result(
+        &mut self,
+        thread: HarnessThread,
+        result: Result<Vec<t2code_harness::ThreadMessage>>,
+    ) -> Result<()> {
+        match result {
+            Ok(messages) => {
+                self.open_loaded_thread(thread, messages);
                 Ok(())
             }
             Err(error) => {
@@ -164,17 +223,21 @@ impl App {
         thread: &HarnessThread,
         harness: &impl Harness,
     ) -> Result<()> {
-        self.threads.status = Some(ThreadStatus::info("Deleting thread"));
-        self.shutdown_thread_session(thread).await;
+        self.prepare_thread_deletion(thread).await;
         let working_dir = thread
             .working_dir
             .clone()
             .unwrap_or_else(|| self.working_dir.clone());
         let result = harness.delete_thread(&working_dir, &thread.id).await;
-        self.complete_thread_deletion(thread, result)
+        self.apply_thread_deletion_result(thread, result)
     }
 
-    pub async fn shutdown_thread_session(&mut self, thread: &HarnessThread) {
+    pub async fn prepare_thread_deletion(&mut self, thread: &HarnessThread) {
+        self.threads.status = Some(ThreadStatus::info("Deleting thread"));
+        self.shutdown_thread_session(thread).await;
+    }
+
+    pub(crate) async fn shutdown_thread_session(&mut self, thread: &HarnessThread) {
         let Some(session_id) = self.conversation.session_id_for_thread(thread) else {
             return;
         };
@@ -200,7 +263,8 @@ impl App {
         self.conversation.remove_session(session_id);
     }
 
-    pub fn complete_thread_deletion(
+    /// Applies a harness deletion result to the thread list and status.
+    pub fn apply_thread_deletion_result(
         &mut self,
         thread: &HarnessThread,
         result: Result<()>,
@@ -225,29 +289,20 @@ impl App {
         thread: HarnessThread,
         harness: &impl Harness,
     ) -> Result<()> {
-        if self.conversation.focus_thread(&thread) {
-            self.threads.status = None;
+        if self.prepare_thread_open(&thread, "Loading conversation") {
             return Ok(());
         }
-        self.threads.status = Some(ThreadStatus::info("Loading conversation"));
         let working_dir = thread.working_dir.as_deref().unwrap_or(&self.working_dir);
-        match harness.load_thread(working_dir, &thread.id).await {
-            Ok(messages) => {
-                self.conversation.open(thread, messages);
-                self.threads.status = None;
-                Ok(())
-            }
-            Err(error) => {
-                self.threads.status = Some(ThreadStatus::error(error.to_string()));
-                Err(error)
-            }
-        }
+        let result = harness.load_thread(working_dir, &thread.id).await;
+        self.apply_thread_open_result(thread, result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::App;
+    use anyhow::Result;
     use async_trait::async_trait;
     use std::path::Path;
     use t2code_harness::test_support::{TestHarness, test_thread};
@@ -361,7 +416,7 @@ mod tests {
         let mut listed = app.threads.items[0].clone();
         listed.name = Some("Backend title".to_owned());
         listed.preview = "Backend preview".to_owned();
-        assert!(app.complete_thread_refresh(Ok(vec![listed.clone()])));
+        assert!(app.apply_thread_refresh_result(Ok(vec![listed.clone()])));
         assert_eq!(app.threads.items, [listed.clone()]);
         assert_eq!(
             app.conversation
@@ -386,7 +441,7 @@ mod tests {
         let other_directory = thread("turnless-thread", "other-workspace");
         app.open_created_thread(original.clone());
         let session_id = app.conversation.focused_id().unwrap();
-        app.complete_thread_refresh(Ok(vec![original.clone(), other_directory.clone()]));
+        app.apply_thread_refresh_result(Ok(vec![original.clone(), other_directory.clone()]));
 
         // The event can arrive after the user focuses a different conversation.
         app.conversation.open(other_directory.clone(), Vec::new());
@@ -404,12 +459,12 @@ mod tests {
             [replacement.clone(), other_directory.clone()]
         );
 
-        app.complete_thread_refresh(Ok(vec![original.clone(), other_directory.clone()]));
+        app.apply_thread_refresh_result(Ok(vec![original.clone(), other_directory.clone()]));
         assert_eq!(
             app.threads.items,
             [replacement.clone(), other_directory.clone()]
         );
-        app.complete_thread_refresh(Ok(vec![other_directory.clone()]));
+        app.apply_thread_refresh_result(Ok(vec![other_directory.clone()]));
         assert_eq!(
             app.threads.items,
             [replacement.clone(), other_directory.clone()]
@@ -419,9 +474,13 @@ mod tests {
             name: Some("Saved title".to_owned()),
             ..replacement
         };
-        app.complete_thread_refresh(Ok(vec![original, listed.clone(), other_directory.clone()]));
+        app.apply_thread_refresh_result(Ok(vec![
+            original,
+            listed.clone(),
+            other_directory.clone(),
+        ]));
         assert_eq!(app.threads.items, [listed.clone(), other_directory.clone()]);
-        app.complete_thread_refresh(Ok(vec![other_directory]));
+        app.apply_thread_refresh_result(Ok(vec![other_directory]));
         assert!(
             !app.threads
                 .items
@@ -442,10 +501,10 @@ mod tests {
         let expected = vec![third, first, second];
 
         for _ in 0..2 {
-            app.complete_thread_refresh(Ok(Vec::new()));
+            app.apply_thread_refresh_result(Ok(Vec::new()));
             assert_eq!(app.threads.items, expected);
         }
-        assert!(!app.complete_thread_refresh(Err(anyhow::anyhow!("offline"))));
+        assert!(!app.apply_thread_refresh_result(Err(anyhow::anyhow!("offline"))));
         assert_eq!(app.threads.items, expected);
     }
 

@@ -24,5 +24,6 @@ unicode-segmentation.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+t2code-app = { workspace = true, features = ["test-support"] }
 t2code-harness = { workspace = true, features = ["test-support"] }
 tokio-util.workspace = true

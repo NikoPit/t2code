@@ -2,14 +2,17 @@ pub mod conversation;
 pub mod threads;
 mod unread_thread_store;
 
-use std::path::PathBuf;
+#[cfg(feature = "test-support")]
+pub mod test_support;
+
+use std::path::{Path, PathBuf};
 
 use t2code_harness::Harness;
 
 pub struct App {
-    pub working_dir: PathBuf,
-    pub threads: threads::Threads,
-    pub conversation: conversation::Conversation,
+    working_dir: PathBuf,
+    threads: threads::Threads,
+    conversation: conversation::Conversation,
 }
 
 impl App {
@@ -19,6 +22,55 @@ impl App {
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
         }
+    }
+
+    pub fn working_dir(&self) -> &Path {
+        &self.working_dir
+    }
+
+    pub fn threads(&self) -> &threads::Threads {
+        &self.threads
+    }
+
+    pub fn conversation(&self) -> &conversation::Conversation {
+        &self.conversation
+    }
+
+    pub fn set_thread_status(&mut self, status: Option<threads::ThreadStatus>) {
+        self.threads.status = status;
+    }
+
+    pub fn mark_focused_completion_seen(&mut self) {
+        self.conversation.mark_focused_completion_seen();
+    }
+
+    pub fn focus_thread(&mut self, thread: &t2code_harness::HarnessThread) -> bool {
+        let focused = self.conversation.focus_thread(thread);
+        if focused {
+            self.threads.status = None;
+        }
+        focused
+    }
+
+    pub fn open_loaded_thread(
+        &mut self,
+        thread: t2code_harness::HarnessThread,
+        messages: Vec<t2code_harness::ThreadMessage>,
+    ) {
+        self.conversation.open(thread, messages);
+        self.threads.status = None;
+    }
+
+    pub fn take_unread_thread_store_error(&mut self) -> Option<anyhow::Error> {
+        self.conversation.take_unread_thread_store_error()
+    }
+
+    pub fn load_unread_thread_store(&mut self, path: PathBuf) -> anyhow::Result<()> {
+        self.conversation.load_unread_thread_store(path)
+    }
+
+    pub fn take_failed_follow_up(&mut self) -> Option<conversation::PendingFollowUp> {
+        self.conversation.take_failed_follow_up()
     }
 
     /// Loads saved app state for this harness before threads are fetched.

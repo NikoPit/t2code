@@ -1,0 +1,300 @@
+use std::{future::Future, time::Duration};
+
+use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
+use ratatui::backend::Backend;
+use t2code_harness::{Harness, HarnessThread};
+
+use super::super::{Screen, Tui};
+use super::{ThreadAction, thread_title};
+
+impl Tui {
+    pub(crate) fn is_thread_action_event(&self, event: &Event) -> bool {
+        if self.screen != Screen::Threads {
+            return false;
+        }
+        let Event::Key(key) = event else {
+            return false;
+        };
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        if key.kind == KeyEventKind::Repeat {
+            return self.threads.pending_delete.is_none()
+                && (matches!(key.code, KeyCode::Enter | KeyCode::Right)
+                    || (key.code == KeyCode::Char('l') && key.modifiers.is_empty()));
+        }
+        if self.threads.pending_delete.is_some() {
+            return matches!(key.code, KeyCode::Esc | KeyCode::Char('y' | 'Y'));
+        }
+        matches!(key.code, KeyCode::Enter | KeyCode::Right)
+            || (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('l' | 'n' | 'd')))
+    }
+
+    pub(crate) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
+        let Event::Key(key) = event else {
+            return None;
+        };
+        if let Some(thread) = &self.threads.pending_delete {
+            return match (key.code, key.modifiers.is_empty()) {
+                (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Delete(thread.clone())),
+                (KeyCode::Esc, _) => Some(ThreadAction::CancelDelete),
+                _ => None,
+            };
+        }
+        match key.code {
+            KeyCode::Enter | KeyCode::Right => {
+                self.selected_thread().cloned().map(ThreadAction::Open)
+            }
+            KeyCode::Char('l') if key.modifiers.is_empty() => {
+                self.selected_thread().cloned().map(ThreadAction::Open)
+            }
+            KeyCode::Char('n') if key.modifiers.is_empty() => Some(ThreadAction::Create),
+            KeyCode::Char('d') if key.modifiers.is_empty() => self
+                .selected_thread()
+                .cloned()
+                .map(ThreadAction::RequestDelete),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn execute_thread_action_without_redraw(
+        &mut self,
+        action: ThreadAction,
+        harness: &impl Harness,
+    ) {
+        match action {
+            ThreadAction::Create => {
+                if self.app.create_thread(harness).await.is_ok() {
+                    self.open_conversation();
+                }
+            }
+            ThreadAction::Open(thread) => {
+                if self.app.open_thread(thread, harness).await.is_ok() {
+                    self.open_conversation();
+                }
+            }
+            ThreadAction::RequestDelete(thread) => {
+                self.threads.pending_delete = Some(thread);
+                self.app.set_thread_status(None);
+            }
+            ThreadAction::Delete(thread) => {
+                self.threads.pending_delete = None;
+                if self.app.delete_thread(&thread, harness).await.is_ok() {
+                    self.threads.selected = self
+                        .threads
+                        .selected
+                        .min(self.app.threads().items().len().saturating_sub(1));
+                }
+            }
+            ThreadAction::CancelDelete => {
+                self.threads.pending_delete = None;
+                self.app.set_thread_status(None);
+            }
+        }
+    }
+
+    pub(crate) async fn execute_thread_action<B, H>(
+        &mut self,
+        action: ThreadAction,
+        harness: &H,
+        terminal: &mut ratatui::Terminal<B>,
+    ) -> anyhow::Result<()>
+    where
+        B: Backend,
+        H: Harness,
+    {
+        match action {
+            ThreadAction::Create => {
+                self.app.mark_thread_creation_pending();
+                let working_dir = self.app.working_dir().to_path_buf();
+                let result = self
+                    .wait_for_future_with_redraw(terminal, async {
+                        harness.create_thread(&working_dir).await
+                    })
+                    .await?;
+                if self.app.apply_thread_creation_result(result).is_ok() {
+                    self.open_conversation();
+                }
+            }
+            ThreadAction::Open(thread) => {
+                let name = thread_title(&thread);
+                if self
+                    .app
+                    .prepare_thread_open(&thread, format!("Opening {name}"))
+                {
+                    self.open_conversation();
+                    return Ok(());
+                }
+                let working_dir = thread
+                    .working_dir
+                    .clone()
+                    .unwrap_or_else(|| self.app.working_dir().to_path_buf());
+                let result = self
+                    .wait_for_future_with_redraw(terminal, async {
+                        harness.load_thread(&working_dir, &thread.id).await
+                    })
+                    .await?;
+                if self.app.apply_thread_open_result(thread, result).is_ok() {
+                    self.open_conversation();
+                }
+            }
+            ThreadAction::RequestDelete(thread) => {
+                self.execute_thread_action_without_redraw(
+                    ThreadAction::RequestDelete(thread),
+                    harness,
+                )
+                .await;
+            }
+            ThreadAction::Delete(thread) => {
+                self.threads.pending_delete = None;
+                self.app.prepare_thread_deletion(&thread).await;
+                let working_dir = thread
+                    .working_dir
+                    .clone()
+                    .unwrap_or_else(|| self.app.working_dir().to_path_buf());
+                let thread_id = thread.id.clone();
+                let result = self
+                    .wait_for_future_with_redraw(terminal, async {
+                        harness.delete_thread(&working_dir, &thread_id).await
+                    })
+                    .await?;
+                let result = self.app.apply_thread_deletion_result(&thread, result);
+                if result.is_ok() {
+                    self.threads.selected = self
+                        .threads
+                        .selected
+                        .min(self.app.threads().items().len().saturating_sub(1));
+                }
+            }
+            ThreadAction::CancelDelete => {
+                self.execute_thread_action_without_redraw(ThreadAction::CancelDelete, harness)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn wait_for_future_with_redraw<B, F, O>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+        future: F,
+    ) -> anyhow::Result<O>
+    where
+        B: Backend,
+        F: Future<Output = O>,
+    {
+        let mut future = Box::pin(future);
+        tokio::select! {
+            result = &mut future => Ok(result),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                loop {
+                    terminal
+                        .draw(|frame| super::super::draw(frame, self))
+                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                    tokio::select! {
+                        result = &mut future => return Ok(result),
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            self.spinner_frame = self.spinner_frame.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn selected_thread(&self) -> Option<&HarnessThread> {
+        self.app.threads().items().get(self.threads.selected)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn refresh_threads(&mut self, harness: &impl Harness) {
+        self.apply_thread_refresh_result(harness.list_threads(self.app.working_dir()).await);
+    }
+
+    pub(crate) fn apply_thread_refresh_result(
+        &mut self,
+        result: anyhow::Result<Vec<HarnessThread>>,
+    ) {
+        let selected = self.selected_thread().cloned();
+        if self.app.apply_thread_refresh_result(result) {
+            self.restore_thread_selection(selected.as_ref());
+        }
+    }
+
+    pub(crate) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
+        self.threads.selected = selected
+            .and_then(|selected| {
+                self.app.threads().items().iter().position(|thread| {
+                    thread.id == selected.id && thread.working_dir == selected.working_dir
+                })
+            })
+            .unwrap_or_else(|| {
+                self.threads
+                    .selected
+                    .min(self.app.threads().items().len().saturating_sub(1))
+            });
+    }
+
+    pub(crate) fn show_threads(&mut self) {
+        self.screen = Screen::Threads;
+        if let Some(current) = self
+            .app
+            .conversation()
+            .focused_session()
+            .and_then(|session| session.current_thread.as_ref())
+            && let Some(index) = self.app.threads().items().iter().position(|thread| {
+                thread.id == current.id && thread.working_dir == current.working_dir
+            })
+        {
+            self.threads.selected = index;
+        }
+        self.app.mark_threads_loading();
+        self.threads.refresh_requested = true;
+    }
+
+    pub(crate) async fn handle_threads_event(&mut self, event: Event, harness: &impl Harness) {
+        let key = match event {
+            Event::Key(key) => key,
+            Event::Mouse(mouse) => {
+                if self.threads.pending_delete.is_some() {
+                    return;
+                }
+                for _ in 0..3 {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => self.threads.move_selection_up(),
+                        MouseEventKind::ScrollDown => self
+                            .threads
+                            .move_selection_down(self.app.threads().items().len()),
+                        _ => break,
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        if self.threads.pending_delete.is_some() {
+            if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
+                self.execute_thread_action_without_redraw(action, harness)
+                    .await;
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Up => self.threads.move_selection_up(),
+            KeyCode::Down => self
+                .threads
+                .move_selection_down(self.app.threads().items().len()),
+            KeyCode::Char('k') if key.modifiers.is_empty() => self.threads.move_selection_up(),
+            KeyCode::Char('j') if key.modifiers.is_empty() => self
+                .threads
+                .move_selection_down(self.app.threads().items().len()),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'n' | 'd') => {
+                if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
+                    self.execute_thread_action_without_redraw(action, harness)
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    }
+}

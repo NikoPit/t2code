@@ -1,6 +1,7 @@
 mod activity;
 mod error;
 mod events;
+mod items;
 mod run;
 mod session;
 mod threads;

@@ -1,17 +1,13 @@
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
-};
+use std::{collections::HashMap, path::PathBuf};
 
-use super::App;
 #[cfg(test)]
 use t2code_harness::AgentActivityKind;
-use t2code_harness::{
-    AgentActivity, AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread,
-    RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
-};
+use t2code_harness::{AgentActivity, HarnessThread, RunEvent, ThreadMessage};
 
-use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
+mod run;
+mod session;
+
+pub use session::ThreadSession;
 
 pub type SessionId = u64;
 
@@ -58,301 +54,9 @@ impl TranscriptEntry {
     }
 }
 
-pub struct ThreadSession {
-    thread_id_aliases: HashSet<String>,
-    pub(super) pending_listing: bool,
-    pub current_thread: Option<HarnessThread>,
-    pub transcript: Vec<TranscriptEntry>,
-    pub pending_follow_ups: Vec<PendingFollowUp>,
-    pub active_run: Option<RunHandle>,
-    pub status: Option<AgentStatus>,
-    pub approvals: VecDeque<ApprovalRequest>,
-    next_follow_up_id: u64,
-}
-
-impl ThreadSession {
-    fn new() -> Self {
-        Self {
-            thread_id_aliases: HashSet::new(),
-            pending_listing: false,
-            current_thread: None,
-            transcript: Vec::new(),
-            pending_follow_ups: Vec::new(),
-            active_run: None,
-            status: None,
-            approvals: VecDeque::new(),
-            next_follow_up_id: 0,
-        }
-    }
-
-    pub fn open(&mut self, thread: HarnessThread, messages: Vec<ThreadMessage>) {
-        self.thread_id_aliases.insert(thread.id.clone());
-        self.current_thread = Some(thread);
-        self.transcript = messages
-            .into_iter()
-            .map(|message| {
-                let content = match message.content {
-                    ThreadMessageContent::User { text } => TranscriptContent::User { text },
-                    ThreadMessageContent::Assistant { text } => {
-                        TranscriptContent::Assistant { text }
-                    }
-                    ThreadMessageContent::Activity(activity) => {
-                        TranscriptContent::Activity(activity)
-                    }
-                };
-                TranscriptEntry {
-                    id: message.id,
-                    content,
-                }
-            })
-            .collect();
-        self.approvals.clear();
-        self.pending_follow_ups.clear();
-        self.status = None;
-    }
-
-    pub(super) fn matches_thread(&self, thread: &HarnessThread) -> bool {
-        self.current_thread.as_ref().is_some_and(|current| {
-            current.working_dir == thread.working_dir && self.thread_id_aliases.contains(&thread.id)
-        })
-    }
-
-    fn push_entry(&mut self, entry: TranscriptEntry) {
-        if let Some(existing) = self
-            .transcript
-            .iter_mut()
-            .find(|existing| existing.id == entry.id)
-        {
-            *existing = entry;
-        } else {
-            self.transcript.push(entry);
-        }
-    }
-
-    fn append_assistant_delta(&mut self, item_id: String, delta: String) {
-        if let Some(entry) = self.transcript.iter_mut().find(|entry| entry.id == item_id) {
-            match &mut entry.content {
-                TranscriptContent::Assistant { text } => text.push_str(&delta),
-                _ => {
-                    entry.content = TranscriptContent::Assistant { text: delta };
-                }
-            }
-        } else {
-            self.transcript.push(TranscriptEntry {
-                id: item_id,
-                content: TranscriptContent::Assistant { text: delta },
-            });
-        }
-    }
-
-    fn apply_run_event(&mut self, event: RunEvent) {
-        match event {
-            RunEvent::Status(status) => {
-                self.status = Some(status);
-            }
-            RunEvent::ThreadIdChanged(id) => {
-                self.thread_id_aliases.insert(id.clone());
-                if let Some(thread) = &mut self.current_thread {
-                    self.pending_listing |= thread.id != id;
-                    thread.id = id;
-                }
-            }
-            RunEvent::AssistantTextDelta { item_id, delta } => {
-                self.append_assistant_delta(item_id, delta);
-            }
-            RunEvent::AssistantMessage { item_id, text } => {
-                self.push_entry(TranscriptEntry {
-                    id: item_id,
-                    content: TranscriptContent::Assistant { text },
-                });
-            }
-            RunEvent::Activity { item_id, activity } => {
-                self.push_entry(TranscriptEntry {
-                    id: item_id,
-                    content: TranscriptContent::Activity(activity),
-                });
-            }
-            RunEvent::FollowUpAccepted { id, text } => {
-                if self
-                    .pending_follow_ups
-                    .iter()
-                    .any(|pending| pending.id == id)
-                {
-                    self.pending_follow_ups.retain(|pending| pending.id != id);
-                    self.push_entry(TranscriptEntry {
-                        id: format!("accepted-{id}"),
-                        content: TranscriptContent::User { text },
-                    });
-                }
-            }
-            RunEvent::FollowUpRejected { id, error } => {
-                if let Some(pending) = self
-                    .pending_follow_ups
-                    .iter_mut()
-                    .find(|pending| pending.id == id)
-                {
-                    pending.error = Some(error.to_string());
-                    self.status = Some(AgentStatus::Error(format!(
-                        "Could not send follow-up: {error}"
-                    )));
-                }
-            }
-            RunEvent::Diagnostic(message) => {
-                self.status = Some(AgentStatus::Error(message));
-            }
-            RunEvent::ApprovalRequired(request) => {
-                self.status = Some(AgentStatus::WaitingForApproval);
-                self.push_entry(TranscriptEntry {
-                    id: format!("approval-{}", request.id),
-                    content: TranscriptContent::System {
-                        text: format!("Approval requested:\n{}", request.description),
-                    },
-                });
-                self.approvals.push_back(request);
-            }
-            RunEvent::ApprovalResolved { id } => {
-                self.approvals.retain(|request| request.id != id);
-                if self.approvals.is_empty() && self.active_run.is_some() {
-                    self.status = Some(AgentStatus::Working);
-                }
-            }
-            RunEvent::Finished(outcome) => {
-                for pending in &mut self.pending_follow_ups {
-                    if pending.error.is_none() {
-                        pending.error = Some("Run ended before delivery was confirmed".to_owned());
-                    }
-                }
-                self.status = match outcome {
-                    RunOutcome::Succeeded => None,
-                    RunOutcome::Failed(error) => Some(AgentStatus::Error(error.to_string())),
-                    RunOutcome::Cancelled => Some(AgentStatus::Cancelled),
-                };
-                self.active_run = None;
-                self.approvals.clear();
-            }
-        }
-    }
-
-    fn run_disconnected(&mut self) {
-        for pending in &mut self.pending_follow_ups {
-            if pending.error.is_none() {
-                pending.error = Some("Run ended before delivery was confirmed".to_owned());
-            }
-        }
-        self.active_run = None;
-        self.approvals.clear();
-        self.status = Some(AgentStatus::Error(
-            "Agent disconnected without reporting a result".to_owned(),
-        ));
-    }
-
-    async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
-        let Some(run) = &self.active_run else {
-            return;
-        };
-        if !self.approvals.iter().any(|approval| approval.id == id) {
-            return;
-        }
-        match run.respond(id.clone(), decision).await {
-            Ok(()) => {
-                self.approvals.retain(|approval| approval.id != id);
-                self.status = Some(if self.approvals.is_empty() {
-                    AgentStatus::Working
-                } else {
-                    AgentStatus::WaitingForApproval
-                });
-            }
-            Err(error) => self.status = Some(AgentStatus::Error(error.to_string())),
-        }
-    }
-
-    async fn submit_prompt(
-        &mut self,
-        working_dir: PathBuf,
-        prompt: String,
-        harness: &impl Harness,
-    ) -> bool {
-        if self.current_thread.is_none() {
-            return false;
-        }
-
-        let prompt = prompt.trim().to_owned();
-        if prompt.is_empty() {
-            return false;
-        }
-
-        if self.active_run.is_some() {
-            if !self.approvals.is_empty() {
-                self.status = Some(AgentStatus::Custom {
-                    text: "Resolve the pending approval first".to_owned(),
-                    show_spinner: false,
-                });
-                return false;
-            }
-
-            let Some(run) = self.active_run.as_ref() else {
-                return false;
-            };
-            self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
-            let id = format!("local-follow-up-{}", self.next_follow_up_id);
-            match run.queue_follow_up(id.clone(), prompt.clone()) {
-                Ok(()) => {
-                    self.pending_follow_ups.push(PendingFollowUp {
-                        id,
-                        text: prompt,
-                        error: None,
-                    });
-                    return true;
-                }
-                Err(error) => {
-                    self.status = Some(AgentStatus::Error(format!(
-                        "Could not queue follow-up: {error}"
-                    )));
-                    return false;
-                }
-            }
-        }
-
-        self.approvals.clear();
-        self.status = Some(AgentStatus::Starting);
-        if let Some(thread) = &mut self.current_thread
-            && thread.preview.trim().is_empty()
-        {
-            thread.preview = prompt.lines().next().unwrap_or_default().to_owned();
-        }
-        self.transcript.push(TranscriptEntry {
-            id: format!("local-user-{}", self.transcript.len()),
-            content: TranscriptContent::User {
-                text: prompt.clone(),
-            },
-        });
-        let thread_id = self
-            .current_thread
-            .as_ref()
-            .expect("checked above")
-            .id
-            .clone();
-
-        match harness
-            .start(RunRequest {
-                working_dir,
-                thread_id,
-                prompt,
-            })
-            .await
-        {
-            Ok(run) => self.active_run = Some(run),
-            Err(error) => {
-                self.status = Some(AgentStatus::Error(error.to_string()));
-            }
-        }
-        true
-    }
-}
-
 pub struct Conversation {
-    unread_threads: super::unread_thread_store::UnreadThreadStore,
-    sessions: HashMap<SessionId, ThreadSession>,
+    pub(super) unread_threads: super::unread_thread_store::UnreadThreadStore,
+    pub(super) sessions: HashMap<SessionId, ThreadSession>,
     focused: Option<SessionId>,
     next_session_id: SessionId,
 }
@@ -441,6 +145,15 @@ impl Conversation {
         self.unread_threads.pending_save_error.take()
     }
 
+    pub(crate) fn take_failed_follow_up(&mut self) -> Option<PendingFollowUp> {
+        let session = self.focused_session_mut()?;
+        let index = session
+            .pending_follow_ups
+            .iter()
+            .rposition(|pending| pending.error.is_some())?;
+        Some(session.pending_follow_ups.remove(index))
+    }
+
     pub(super) fn sessions_mut(
         &mut self,
     ) -> impl Iterator<Item = (&SessionId, &mut ThreadSession)> {
@@ -480,7 +193,7 @@ impl Conversation {
         }
     }
 
-    fn active_run_count(&self) -> usize {
+    pub(super) fn active_run_count(&self) -> usize {
         self.sessions
             .values()
             .filter(|session| session.active_run.is_some())
@@ -488,128 +201,14 @@ impl Conversation {
     }
 }
 
-impl App {
-    pub async fn next_run_event(&mut self) -> Option<RunUpdate> {
-        let mut runs = FuturesUnordered::new();
-        for (session_id, session) in &mut self.conversation.sessions {
-            if let Some(run) = session.active_run.as_mut() {
-                let session_id = *session_id;
-                runs.push(async move { (session_id, run.next_event().await) });
-            }
-        }
-        if runs.is_empty() {
-            return pending().await;
-        }
-        let (session_id, event) = runs.next().await?;
-        Some(RunUpdate { session_id, event })
-    }
-
-    pub fn apply_run_update(&mut self, event: Option<RunEvent>) {
-        let Some(session_id) = self.conversation.focused_id() else {
-            return;
-        };
-        self.apply_session_run_update(session_id, event);
-    }
-
-    pub fn apply_session_run_update(&mut self, session_id: SessionId, event: Option<RunEvent>) {
-        let Some(session) = self.conversation.session_mut(session_id) else {
-            return;
-        };
-        let thread_id_changed = matches!(event, Some(RunEvent::ThreadIdChanged(_)));
-        let finished = matches!(event, Some(RunEvent::Finished(_)) | None);
-        let previous_thread = session.current_thread.clone();
-        match event {
-            Some(event) => session.apply_run_event(event),
-            None => session.run_disconnected(),
-        }
-        if thread_id_changed {
-            self.threads.upsert_session_thread(session);
-        }
-        let current_thread = session.current_thread.clone();
-        if let Some(thread) = current_thread {
-            if thread_id_changed && let Some(previous) = previous_thread {
-                let unread = self.conversation.unread_threads.contains(&previous);
-                if unread {
-                    self.conversation.unread_threads.set(&thread, true);
-                    self.conversation.unread_threads.set(&previous, false);
-                }
-            }
-            if finished {
-                self.conversation.unread_threads.set(&thread, true);
-            }
-        }
-    }
-
-    pub async fn shutdown(&mut self) {
-        for session in self.conversation.sessions.values() {
-            if let Some(run) = &session.active_run {
-                run.cancel();
-            }
-        }
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while self.conversation.active_run_count() > 0 {
-                if let Some(update) = self.next_run_event().await {
-                    self.apply_session_run_update(update.session_id, update.event);
-                } else {
-                    break;
-                }
-            }
-        })
-        .await;
-    }
-
-    pub fn apply_run_event(&mut self, event: RunEvent) {
-        self.apply_run_update(Some(event));
-    }
-
-    /// Returns whether the prompt was accepted for dispatch.
-    ///
-    /// Follow-ups stay pending until the run reports that the backend accepted them.
-    pub async fn submit_prompt(&mut self, prompt: String, harness: &impl Harness) -> bool {
-        let Some(session) = self.conversation.focused_session() else {
-            return false;
-        };
-        let working_dir = session
-            .current_thread
-            .as_ref()
-            .and_then(|thread| thread.working_dir.clone())
-            .unwrap_or_else(|| self.working_dir.clone());
-        let session = self
-            .conversation
-            .focused_session_mut()
-            .expect("focused session remains available");
-        let accepted = session.submit_prompt(working_dir, prompt, harness).await;
-        if accepted {
-            self.threads.upsert_session_thread(session);
-            self.conversation.mark_focused_completion_seen();
-        }
-        accepted
-    }
-
-    pub async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
-        if let Some(session) = self.conversation.focused_session_mut() {
-            session.respond_to_approval(id, decision).await;
-        }
-    }
-
-    pub fn cancel_run(&mut self) -> bool {
-        let Some(session) = self.conversation.focused_session_mut() else {
-            return false;
-        };
-        let Some(run) = &session.active_run else {
-            return false;
-        };
-        run.cancel();
-        session.status = Some(AgentStatus::Cancelling);
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use t2code_harness::HarnessError;
+    use crate::App;
     use t2code_harness::test_support::{TestHarness, test_thread};
+    use t2code_harness::{
+        AgentStatus, ApprovalRequest, HarnessError, RunHandle, RunOutcome, ThreadMessageContent,
+    };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 

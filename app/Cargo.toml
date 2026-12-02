@@ -3,6 +3,9 @@ name = "t2code-app"
 version.workspace = true
 edition.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true

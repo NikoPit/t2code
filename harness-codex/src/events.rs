@@ -1,10 +1,8 @@
-use codex_codes::{Notification, ServerRequest, ThreadItem, ThreadItemPayload};
+use codex_codes::{Notification, ServerRequest};
 
-use t2code_harness::{AgentActivity, AgentActivityKind, AgentStatus, RunEvent};
+use t2code_harness::{AgentStatus, RunEvent, ThreadMessageContent};
 
-use super::activity::{
-    command_status, display_command, file_change_activities, mcp_output, mcp_status,
-};
+use super::items::normalize_item as normalize_thread_item;
 
 #[derive(Clone, Copy)]
 pub(super) enum ApprovalKind {
@@ -57,65 +55,23 @@ pub(super) fn belongs_to_turn(notification: &Notification, turn_id: &str) -> boo
     notification_turn_id.is_none_or(|notification_turn_id| notification_turn_id == turn_id)
 }
 
-fn normalize_item(item: ThreadItem, completed: bool) -> Vec<RunEvent> {
-    match item.payload {
-        ThreadItemPayload::AgentMessage { id, text, .. } if completed => {
-            vec![RunEvent::AssistantMessage { item_id: id, text }]
-        }
-        ThreadItemPayload::CommandExecution {
-            id,
-            command,
-            aggregated_output,
-            exit_code,
-            status,
-            ..
-        } => vec![RunEvent::Activity {
-            item_id: id,
-            activity: AgentActivity {
-                status: Some(command_status(status)),
-                kind: AgentActivityKind::CommandExecution {
-                    // Keep Codex's wrapper out of the display without replacing the original.
-                    display_command: display_command(&command),
-                    command,
-                    output: aggregated_output.filter(|output| !output.is_empty()),
-                    exit_code: exit_code.and_then(|code| i32::try_from(code).ok()),
-                },
-            },
-        }],
-        ThreadItemPayload::FileChange {
-            id,
-            changes,
-            status,
-        } => file_change_activities(&id, changes, status)
-            .into_iter()
-            .map(|(item_id, activity)| RunEvent::Activity { item_id, activity })
-            .collect(),
-        ThreadItemPayload::McpToolCall {
-            id,
-            server,
-            tool,
-            arguments,
-            result,
-            error,
-            status,
-            ..
-        } => vec![RunEvent::Activity {
-            item_id: id,
-            activity: AgentActivity {
-                status: Some(mcp_status(status)),
-                kind: AgentActivityKind::McpCall {
-                    server,
-                    tool,
-                    input: arguments,
-                    output: result
-                        .map(|result| mcp_output(result.content))
-                        .filter(|output| !output.is_empty())
-                        .or_else(|| error.map(|error| error.message)),
-                },
-            },
-        }],
-        _ => Vec::new(),
-    }
+fn normalize_item(item: codex_codes::ThreadItem, completed: bool) -> Vec<RunEvent> {
+    normalize_thread_item(item)
+        .into_iter()
+        .filter_map(|message| match message.content {
+            ThreadMessageContent::Assistant { text } if completed => {
+                Some(RunEvent::AssistantMessage {
+                    item_id: message.id,
+                    text,
+                })
+            }
+            ThreadMessageContent::Activity(activity) => Some(RunEvent::Activity {
+                item_id: message.id,
+                activity,
+            }),
+            ThreadMessageContent::User { .. } | ThreadMessageContent::Assistant { .. } => None,
+        })
+        .collect()
 }
 
 pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKind, String)> {
@@ -152,10 +108,12 @@ pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKin
 mod tests {
     use super::*;
     use codex_codes::{
-        CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, ThreadItemPayload,
+        CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, ThreadItem, ThreadItemPayload,
     };
     use serde_json::json;
-    use t2code_harness::{ActivityStatus, FileChange, FileChangeKind};
+    use t2code_harness::{
+        ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
+    };
 
     fn notification(method: &str, params: serde_json::Value) -> Notification {
         Notification::from_envelope(method, Some(params)).unwrap()

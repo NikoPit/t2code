@@ -1,8 +1,4 @@
-use std::{future::Future, time::Duration};
-
-use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
 use ratatui::{
-    backend::Backend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
@@ -10,14 +6,10 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use t2code_app::{
-    conversation::Conversation,
-    threads::{ThreadStatus, Threads},
-};
-use t2code_harness::{Harness, HarnessThread};
+use t2code_app::{conversation::Conversation, threads::Threads};
+use t2code_harness::HarnessThread;
 
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
-use super::{Screen, Tui};
 
 pub(super) enum ThreadAction {
     Create,
@@ -26,6 +18,13 @@ pub(super) enum ThreadAction {
     Delete(HarnessThread),
     CancelDelete,
 }
+
+mod actions;
+
+#[cfg(test)]
+use crate::{Screen, Tui};
+#[cfg(test)]
+use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
 
 #[derive(Default)]
 pub(super) struct ThreadListView {
@@ -224,313 +223,6 @@ fn draw_delete_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread: 
     );
 }
 
-impl Tui {
-    pub(super) fn is_thread_action_event(&self, event: &Event) -> bool {
-        if self.screen != Screen::Threads {
-            return false;
-        }
-        let Event::Key(key) = event else {
-            return false;
-        };
-        if key.kind == KeyEventKind::Release {
-            return false;
-        }
-        if key.kind == KeyEventKind::Repeat {
-            return self.threads.pending_delete.is_none()
-                && (matches!(key.code, KeyCode::Enter | KeyCode::Right)
-                    || (key.code == KeyCode::Char('l') && key.modifiers.is_empty()));
-        }
-        if self.threads.pending_delete.is_some() {
-            return matches!(key.code, KeyCode::Esc | KeyCode::Char('y' | 'Y'));
-        }
-        matches!(key.code, KeyCode::Enter | KeyCode::Right)
-            || (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('l' | 'n' | 'd')))
-    }
-
-    pub(super) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
-        let Event::Key(key) = event else {
-            return None;
-        };
-        if let Some(thread) = &self.threads.pending_delete {
-            return match (key.code, key.modifiers.is_empty()) {
-                (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Delete(thread.clone())),
-                (KeyCode::Esc, _) => Some(ThreadAction::CancelDelete),
-                _ => None,
-            };
-        }
-        match key.code {
-            KeyCode::Enter | KeyCode::Right => {
-                self.selected_thread().cloned().map(ThreadAction::Open)
-            }
-            KeyCode::Char('l') if key.modifiers.is_empty() => {
-                self.selected_thread().cloned().map(ThreadAction::Open)
-            }
-            KeyCode::Char('n') if key.modifiers.is_empty() => Some(ThreadAction::Create),
-            KeyCode::Char('d') if key.modifiers.is_empty() => self
-                .selected_thread()
-                .cloned()
-                .map(ThreadAction::RequestDelete),
-            _ => None,
-        }
-    }
-
-    async fn execute_thread_action_without_redraw(
-        &mut self,
-        action: ThreadAction,
-        harness: &impl Harness,
-    ) {
-        match action {
-            ThreadAction::Create => {
-                if self.app.create_thread(harness).await.is_ok() {
-                    self.open_conversation();
-                }
-            }
-            ThreadAction::Open(thread) => {
-                if self.app.conversation.focus_thread(&thread) {
-                    self.app.threads.status = None;
-                    self.open_conversation();
-                    return;
-                }
-                if self.app.open_thread(thread, harness).await.is_ok() {
-                    self.open_conversation();
-                }
-            }
-            ThreadAction::RequestDelete(thread) => {
-                self.threads.pending_delete = Some(thread);
-                self.app.threads.status = None;
-            }
-            ThreadAction::Delete(thread) => {
-                self.threads.pending_delete = None;
-                if self.app.delete_thread(&thread, harness).await.is_ok() {
-                    self.threads.selected = self
-                        .threads
-                        .selected
-                        .min(self.app.threads.items.len().saturating_sub(1));
-                }
-            }
-            ThreadAction::CancelDelete => {
-                self.threads.pending_delete = None;
-                self.app.threads.status = None;
-            }
-        }
-    }
-
-    pub(super) async fn execute_thread_action<B, H>(
-        &mut self,
-        action: ThreadAction,
-        harness: &H,
-        terminal: &mut ratatui::Terminal<B>,
-    ) -> anyhow::Result<()>
-    where
-        B: Backend,
-        H: Harness,
-    {
-        match action {
-            ThreadAction::Create => {
-                self.app.threads.status = Some(ThreadStatus::info("Creating thread"));
-                let working_dir = self.app.working_dir.clone();
-                let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.create_thread(&working_dir).await
-                    })
-                    .await?;
-                match result {
-                    Ok(thread) => {
-                        self.app.open_created_thread(thread);
-                        self.open_conversation();
-                    }
-                    Err(error) => {
-                        self.app.threads.status = Some(ThreadStatus::error(error.to_string()));
-                    }
-                }
-            }
-            ThreadAction::Open(thread) => {
-                if self.app.conversation.focus_thread(&thread) {
-                    self.app.threads.status = None;
-                    self.open_conversation();
-                    return Ok(());
-                }
-                let name = thread_title(&thread);
-                self.app.threads.status = Some(ThreadStatus::info(format!("Opening {name}")));
-                let working_dir = thread
-                    .working_dir
-                    .clone()
-                    .unwrap_or_else(|| self.app.working_dir.clone());
-                let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.load_thread(&working_dir, &thread.id).await
-                    })
-                    .await?;
-                match result {
-                    Ok(messages) => {
-                        self.app.conversation.open(thread, messages);
-                        self.app.threads.status = None;
-                        self.open_conversation();
-                    }
-                    Err(error) => {
-                        self.app.threads.status = Some(ThreadStatus::error(error.to_string()));
-                    }
-                }
-            }
-            ThreadAction::RequestDelete(thread) => {
-                self.execute_thread_action_without_redraw(
-                    ThreadAction::RequestDelete(thread),
-                    harness,
-                )
-                .await;
-            }
-            ThreadAction::Delete(thread) => {
-                self.threads.pending_delete = None;
-                self.app.threads.status = Some(ThreadStatus::info("Deleting thread"));
-                self.app.shutdown_thread_session(&thread).await;
-                let working_dir = thread
-                    .working_dir
-                    .clone()
-                    .unwrap_or_else(|| self.app.working_dir.clone());
-                let thread_id = thread.id.clone();
-                let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.delete_thread(&working_dir, &thread_id).await
-                    })
-                    .await?;
-                let result = self.app.complete_thread_deletion(&thread, result);
-                if result.is_ok() {
-                    self.threads.selected = self
-                        .threads
-                        .selected
-                        .min(self.app.threads.items.len().saturating_sub(1));
-                }
-            }
-            ThreadAction::CancelDelete => {
-                self.execute_thread_action_without_redraw(ThreadAction::CancelDelete, harness)
-                    .await;
-            }
-        }
-        Ok(())
-    }
-
-    async fn wait_for_future_with_redraw<B, F, O>(
-        &mut self,
-        terminal: &mut ratatui::Terminal<B>,
-        future: F,
-    ) -> anyhow::Result<O>
-    where
-        B: Backend,
-        F: Future<Output = O>,
-    {
-        let mut future = Box::pin(future);
-        tokio::select! {
-            result = &mut future => Ok(result),
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {
-                loop {
-                    terminal
-                        .draw(|frame| super::draw(frame, self))
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    tokio::select! {
-                        result = &mut future => return Ok(result),
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                            self.spinner_frame = self.spinner_frame.wrapping_add(1);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn selected_thread(&self) -> Option<&HarnessThread> {
-        self.app.threads.items.get(self.threads.selected)
-    }
-
-    #[cfg(test)]
-    pub(super) async fn refresh_threads(&mut self, harness: &impl Harness) {
-        self.complete_thread_refresh(harness.list_threads(&self.app.working_dir).await);
-    }
-
-    pub(super) fn complete_thread_refresh(&mut self, result: anyhow::Result<Vec<HarnessThread>>) {
-        let selected = self.selected_thread().cloned();
-        if self.app.complete_thread_refresh(result) {
-            self.restore_thread_selection(selected.as_ref());
-        }
-    }
-
-    pub(super) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
-        self.threads.selected = selected
-            .and_then(|selected| {
-                self.app.threads.items.iter().position(|thread| {
-                    thread.id == selected.id && thread.working_dir == selected.working_dir
-                })
-            })
-            .unwrap_or_else(|| {
-                self.threads
-                    .selected
-                    .min(self.app.threads.items.len().saturating_sub(1))
-            });
-    }
-
-    pub(super) fn show_threads(&mut self) {
-        self.screen = Screen::Threads;
-        if let Some(current) = self
-            .app
-            .conversation
-            .focused_session()
-            .and_then(|session| session.current_thread.as_ref())
-            && let Some(index) = self.app.threads.items.iter().position(|thread| {
-                thread.id == current.id && thread.working_dir == current.working_dir
-            })
-        {
-            self.threads.selected = index;
-        }
-        self.app.threads.status = Some(ThreadStatus::info("Loading threads"));
-        self.threads.refresh_requested = true;
-    }
-
-    pub(super) async fn handle_threads_event(&mut self, event: Event, harness: &impl Harness) {
-        let key = match event {
-            Event::Key(key) => key,
-            Event::Mouse(mouse) => {
-                if self.threads.pending_delete.is_some() {
-                    return;
-                }
-                for _ in 0..3 {
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => self.threads.move_selection_up(),
-                        MouseEventKind::ScrollDown => self
-                            .threads
-                            .move_selection_down(self.app.threads.items.len()),
-                        _ => break,
-                    }
-                }
-                return;
-            }
-            _ => return,
-        };
-        if self.threads.pending_delete.is_some() {
-            if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
-                self.execute_thread_action_without_redraw(action, harness)
-                    .await;
-            }
-            return;
-        }
-        match key.code {
-            KeyCode::Up => self.threads.move_selection_up(),
-            KeyCode::Down => self
-                .threads
-                .move_selection_down(self.app.threads.items.len()),
-            KeyCode::Char('k') if key.modifiers.is_empty() => self.threads.move_selection_up(),
-            KeyCode::Char('j') if key.modifiers.is_empty() => self
-                .threads
-                .move_selection_down(self.app.threads.items.len()),
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'n' | 'd') => {
-                if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
-                    self.execute_thread_action_without_redraw(action, harness)
-                        .await;
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn thread_title(thread: &HarnessThread) -> &str {
     thread
         .name
@@ -546,7 +238,10 @@ mod tests {
     use crate::test_support::{dispatch, key, mouse_scroll};
     use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};
-    use t2code_app::threads::ThreadStatus;
+    use t2code_app::{
+        test_support::{focused_session_mut, threads_mut},
+        threads::ThreadStatus,
+    };
     use t2code_harness::{
         RunHandle,
         test_support::{TestHarness, test_thread},
@@ -581,7 +276,7 @@ mod tests {
                 assert_eq!(ui.screen, Screen::Conversation);
 
                 // A refresh completing after opening must preserve the screen.
-                ui.complete_thread_refresh(Ok(vec![test_thread()]));
+                ui.apply_thread_refresh_result(Ok(vec![test_thread()]));
                 assert_eq!(ui.screen, Screen::Conversation);
             }
         }
@@ -592,7 +287,7 @@ mod tests {
     async fn mouse_wheel_moves_thread_selection() {
         let harness = TestHarness::default();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items = (0..6)
+        threads_mut(&mut ui.app).items = (0..6)
             .map(|index| HarnessThread {
                 id: format!("thread-{index}"),
                 name: None,
@@ -616,8 +311,8 @@ mod tests {
         let thread_id = thread.id.clone();
         let harness = TestHarness::default();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items.push(thread.clone());
-        ui.app.threads.items.push(HarnessThread {
+        threads_mut(&mut ui.app).items.push(thread.clone());
+        threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-2".to_owned(),
             ..test_thread()
         });
@@ -633,7 +328,7 @@ mod tests {
         .await
         .unwrap();
         assert!(ui.threads.pending_delete.is_some());
-        assert!(ui.app.threads.status.is_none());
+        assert!(ui.app.threads().status.is_none());
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         let row_text = |row| {
             (0..80)
@@ -674,7 +369,7 @@ mod tests {
         .await;
         assert!(ui.threads.pending_delete.as_ref() == Some(&thread));
         assert_eq!(ui.threads.selected, 0);
-        assert!(ui.app.threads.status.is_none());
+        assert!(ui.app.threads().status.is_none());
         let quit = Event::Key(crossterm::event::KeyEvent::new(
             KeyCode::Char('c'),
             KeyModifiers::CONTROL,
@@ -693,7 +388,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            ui.app.threads.items.as_slice(),
+            ui.app.threads().items.as_slice(),
             &[
                 thread.clone(),
                 HarnessThread {
@@ -702,7 +397,7 @@ mod tests {
                 },
             ]
         );
-        assert!(ui.app.threads.status.is_none());
+        assert!(ui.app.threads().status.is_none());
 
         let request = key(KeyCode::Char('d'));
         ui.execute_thread_action(
@@ -723,7 +418,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            ui.app.threads.items,
+            ui.app.threads().items,
             [HarnessThread {
                 id: "thread-2".to_owned(),
                 ..test_thread()
@@ -741,16 +436,16 @@ mod tests {
         let thread_id = thread.id.clone();
         let harness = TestHarness::default();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items.push(thread.clone());
-        ui.app.conversation.open(thread.clone(), Vec::new());
+        threads_mut(&mut ui.app).items.push(thread.clone());
+        ui.app.open_loaded_thread(thread.clone(), Vec::new());
 
         dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
 
         assert!(ui.threads.pending_delete.is_some());
         dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
         assert!(ui.threads.pending_delete.is_none());
-        assert!(!ui.app.conversation.is_thread_open(&thread));
-        assert_eq!(ui.app.threads.items, []);
+        assert!(!ui.app.conversation().is_thread_open(&thread));
+        assert_eq!(ui.app.threads().items, []);
         assert_eq!(
             &*harness.deleted_threads.lock().unwrap(),
             &[(std::env::temp_dir(), thread_id)]
@@ -760,7 +455,7 @@ mod tests {
     #[test]
     fn thread_screen_lists_threads_without_a_footer() {
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items.push(test_thread());
+        threads_mut(&mut ui.app).items.push(test_thread());
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         let text = terminal
@@ -785,15 +480,13 @@ mod tests {
     fn running_label_is_parenthesized_and_right_aligned() {
         let thread = test_thread();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items.push(thread.clone());
-        ui.app.conversation.open(thread, Vec::new());
+        threads_mut(&mut ui.app).items.push(thread.clone());
+        ui.app.open_loaded_thread(thread, Vec::new());
 
         let (_event_tx, events) = mpsc::channel(1);
         let (approvals, _) = mpsc::channel(1);
         let (follow_ups, _) = mpsc::channel(1);
-        ui.app
-            .conversation
-            .focused_session_mut()
+        focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .active_run = Some(RunHandle::new(
             events,
@@ -821,10 +514,7 @@ mod tests {
         let harness = TestHarness::default();
         let thread = test_thread();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app
-            .conversation
-            .load_unread_thread_store(path.clone())
-            .unwrap();
+        ui.app.load_unread_thread_store(path.clone()).unwrap();
         ui.app.open_created_thread(thread.clone());
         ui.open_conversation();
         ui.app.submit_prompt("work".to_owned(), &harness).await;
@@ -832,12 +522,7 @@ mod tests {
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
         )));
-        assert!(
-            ui.app
-                .conversation
-                .take_unread_thread_store_error()
-                .is_none()
-        );
+        assert!(ui.app.take_unread_thread_store_error().is_none());
         assert!(path.exists());
         dispatch(
             &mut ui,
@@ -863,16 +548,12 @@ mod tests {
         drop(ui);
 
         let mut reopened = Tui::new(std::env::temp_dir(), "Test");
-        reopened
-            .app
-            .conversation
-            .load_unread_thread_store(path)
-            .unwrap();
+        reopened.app.load_unread_thread_store(path).unwrap();
         reopened.refresh_threads(&harness).await;
         assert!(
             reopened
                 .app
-                .conversation
+                .conversation()
                 .thread_has_unread_completion(&thread)
         );
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
@@ -897,14 +578,14 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.open_created_thread(thread.clone());
-        assert!(!ui.app.conversation.thread_has_unread_completion(&thread));
+        assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
         ui.app.submit_prompt("work".to_owned(), &harness).await;
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
         )));
         // The focused thread can finish while the threads menu is visible.
-        ui.complete_thread_refresh(Ok(vec![thread.clone()]));
-        assert!(ui.app.conversation.thread_has_unread_completion(&thread));
+        ui.apply_thread_refresh_result(Ok(vec![thread.clone()]));
+        assert!(ui.app.conversation().thread_has_unread_completion(&thread));
 
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -921,7 +602,7 @@ mod tests {
         ui.execute_thread_action_without_redraw(ThreadAction::Open(thread.clone()), &harness)
             .await;
         ui.show_threads();
-        assert!(!ui.app.conversation.thread_has_unread_completion(&thread));
+        assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         assert!(
             !terminal
@@ -944,7 +625,7 @@ mod tests {
             ui.app.open_created_thread(thread.clone());
             ui.open_conversation();
             ui.app.submit_prompt("work".to_owned(), &harness).await;
-            let session_id = ui.app.conversation.focused_id().unwrap();
+            let session_id = ui.app.conversation().focused_id().unwrap();
             if !viewing_completed_thread {
                 let other = HarnessThread {
                     id: "other".to_owned(),
@@ -960,14 +641,14 @@ mod tests {
                 )),
             });
             assert_eq!(
-                ui.app.conversation.thread_has_unread_completion(&thread),
+                ui.app.conversation().thread_has_unread_completion(&thread),
                 !viewing_completed_thread
             );
             if !viewing_completed_thread {
-                ui.app.conversation.focus_thread(&thread);
+                ui.app.focus_thread(&thread);
                 ui.app.submit_prompt("more work".to_owned(), &harness).await;
-                assert!(ui.app.conversation.thread_is_running(&thread));
-                assert!(!ui.app.conversation.thread_has_unread_completion(&thread));
+                assert!(ui.app.conversation().thread_is_running(&thread));
+                assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
             }
         }
     }
@@ -979,7 +660,7 @@ mod tests {
         let first_directory = PathBuf::from("work").join("first");
         let second_directory = PathBuf::from("work").join("second");
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items = vec![
+        threads_mut(&mut ui.app).items = vec![
             HarnessThread {
                 id: "first-1".to_owned(),
                 name: Some("First one".to_owned()),
@@ -1033,7 +714,7 @@ mod tests {
         };
         let directory = std::path::PathBuf::from(home).join("projects/t2code");
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items.push(HarnessThread {
+        threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
             name: Some("Test thread".to_owned()),
             preview: String::new(),
@@ -1056,7 +737,7 @@ mod tests {
     #[test]
     fn long_thread_titles_use_ellipsis_without_wrapping() {
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items.push(HarnessThread {
+        threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
             name: Some("I traced Ghostty. named".to_owned()),
             preview: String::new(),
@@ -1083,7 +764,7 @@ mod tests {
         use ratatui::style::Color;
 
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.status = Some(ThreadStatus::error("Could not load threads"));
+        threads_mut(&mut ui.app).status = Some(ThreadStatus::error("Could not load threads"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
@@ -1098,7 +779,7 @@ mod tests {
         assert!(list_text.starts_with("No threads"));
         assert!(!list_text.contains("Could not load threads"));
 
-        ui.app.threads.status = Some(ThreadStatus::error(
+        threads_mut(&mut ui.app).status = Some(ThreadStatus::error(
             t2code_harness::HarnessError::ThreadInUse.to_string(),
         ));
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -1118,7 +799,7 @@ mod tests {
         use ratatui::style::Color;
 
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.status = Some(ThreadStatus::info("Opening Test thread"));
+        threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
@@ -1131,8 +812,8 @@ mod tests {
     #[tokio::test]
     async fn slow_thread_operation_redraws_the_list_with_a_spinner() {
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        ui.app.threads.items.push(test_thread());
-        ui.app.threads.status = Some(ThreadStatus::info("Opening Test thread"));
+        threads_mut(&mut ui.app).items.push(test_thread());
+        threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
 
         ui.wait_for_future_with_redraw(&mut terminal, async {
