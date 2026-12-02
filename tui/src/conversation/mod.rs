@@ -355,8 +355,6 @@ fn draw_footer(
     thread: Option<&HarnessThread>,
     harness_name: &str,
 ) {
-    let separator = Style::default().fg(Color::DarkGray);
-    let value = Style::default().fg(Color::White);
     let thread_name = thread
         .and_then(|thread| thread.name.as_deref())
         .filter(|name| !name.trim().is_empty())
@@ -367,28 +365,14 @@ fn draw_footer(
         })
         .unwrap_or("New thread");
 
-    let thread_name = thread_name.to_owned();
-    let details = harness_footer(thread, harness_name);
-    let details_width = details.len().saturating_add(1).min(usize::from(area.width)) as u16;
-    let footer = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(details_width), Constraint::Min(0)])
-        .split(area);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(details, value),
-        ])),
-        footer[0],
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" · ", separator),
-            Span::styled(display_path(working_dir), value),
-            Span::styled(" · ", separator),
-            Span::styled(thread_name, value),
-        ])),
-        footer[1],
+    crate::footer::draw(
+        frame,
+        area,
+        [
+            harness_footer(thread, harness_name),
+            display_path(working_dir),
+            thread_name.to_owned(),
+        ],
     );
 }
 

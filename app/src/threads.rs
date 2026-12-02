@@ -1,8 +1,31 @@
 use std::{path::PathBuf, time::Duration};
 
 use crate::conversation::ThreadSession;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use t2code_harness::{Harness, HarnessThread};
+
+/// Captures the directory and worktree preference before creation starts.
+pub struct ThreadCreation {
+    working_dir: PathBuf,
+    use_worktree: bool,
+}
+
+impl ThreadCreation {
+    pub async fn create(self, harness: &impl Harness) -> Result<HarnessThread> {
+        if !self.use_worktree {
+            return harness.create_thread(&self.working_dir).await;
+        }
+        let working_dir = crate::worktrees::create(self.working_dir).await?;
+        let mut thread = harness.create_thread(&working_dir).await.with_context(|| {
+            format!(
+                "Could not create thread. The worktree was kept at {}",
+                working_dir.display()
+            )
+        })?;
+        thread.working_dir = Some(working_dir);
+        Ok(thread)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusKind {
@@ -173,15 +196,23 @@ impl crate::App {
                 Ok(())
             }
             Err(error) => {
-                self.threads.status = Some(ThreadStatus::error(error.to_string()));
+                self.threads.status = Some(ThreadStatus::error(format!("{error:#}")));
                 Err(error)
             }
         }
     }
 
     pub async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
+        let creation = self.prepare_thread_creation();
+        self.apply_thread_creation_result(creation.create(harness).await)
+    }
+
+    pub fn prepare_thread_creation(&mut self) -> ThreadCreation {
         self.mark_thread_creation_pending();
-        self.apply_thread_creation_result(harness.create_thread(&self.working_dir).await)
+        ThreadCreation {
+            working_dir: self.working_dir.clone(),
+            use_worktree: self.worktree_mode() == crate::WorktreeMode::On,
+        }
     }
 
     /// Focuses an open thread or records the loading state before a history request.
@@ -373,6 +404,100 @@ mod tests {
             model: "unknown".to_owned(),
             reasoning_effort: "default".to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn created_threads_run_in_their_worktrees_and_keep_them_after_deletion() {
+        let repository = crate::test_support::git_repository();
+        let harness = TestHarness::default();
+        let mut app = App::new(repository.path().to_owned());
+        app.toggle_worktrees().unwrap();
+        app.create_thread(&harness).await.unwrap();
+        let thread = app.threads.items[0].clone();
+        let worktree = thread.working_dir.as_ref().unwrap();
+        assert_ne!(worktree, repository.path());
+        assert_eq!(
+            harness.created_working_dirs.lock().unwrap().as_slice(),
+            std::slice::from_ref(worktree)
+        );
+        assert!(app.submit_prompt("work".to_owned(), &harness).await);
+        assert_eq!(
+            harness.started_working_dirs.lock().unwrap().as_slice(),
+            std::slice::from_ref(worktree)
+        );
+        app.delete_thread(&thread, &harness).await.unwrap();
+        assert!(worktree.is_dir());
+        assert!(app.threads.items.is_empty());
+
+        app.toggle_worktrees().unwrap();
+        app.create_thread(&harness).await.unwrap();
+        assert_eq!(
+            harness.created_working_dirs.lock().unwrap()[1],
+            repository.path()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_worktree_creation_does_not_call_the_harness_or_open_a_thread() {
+        let repository = crate::test_support::git_repository();
+        std::fs::write(repository.path().join(".git/t2code"), "blocked").unwrap();
+        let harness = TestHarness::default();
+        let mut app = App::new(repository.path().to_owned());
+        app.toggle_worktrees().unwrap();
+        assert!(app.create_thread(&harness).await.is_err());
+        assert!(harness.created_working_dirs.lock().unwrap().is_empty());
+        assert!(app.threads.items.is_empty());
+        assert!(app.conversation.focused_id().is_none());
+        let status = app.threads.status().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert!(
+            status
+                .text
+                .contains("Could not create the worktrees directory")
+        );
+    }
+
+    #[tokio::test]
+    async fn git_failure_does_not_fall_back_to_the_original_checkout() {
+        let repository = tempfile::tempdir().unwrap();
+        crate::test_support::git(repository.path(), &["init", "--quiet"]);
+        let harness = TestHarness::default();
+        let mut app = App::new(repository.path().to_owned());
+        app.toggle_worktrees().unwrap();
+        assert!(app.create_thread(&harness).await.is_err());
+        assert!(harness.created_working_dirs.lock().unwrap().is_empty());
+        assert!(app.conversation.focused_id().is_none());
+        assert!(
+            app.threads
+                .status()
+                .unwrap()
+                .text
+                .contains("Could not create worktree")
+        );
+    }
+
+    #[tokio::test]
+    async fn harness_failure_reports_and_preserves_the_created_worktree() {
+        let repository = crate::test_support::git_repository();
+        let harness = FailingHarness {
+            failure: Failure::Create,
+            inner: TestHarness::default(),
+        };
+        let mut app = App::new(repository.path().to_owned());
+        app.toggle_worktrees().unwrap();
+        assert!(app.create_thread(&harness).await.is_err());
+        assert!(app.conversation.focused_id().is_none());
+        let status = app.threads.status().unwrap();
+        assert!(status.text.contains("The worktree was kept at"));
+        assert!(status.text.contains("create failed"));
+        let worktrees = repository.path().join(".git/t2code/worktrees");
+        let worktree = std::fs::read_dir(worktrees)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(worktree.join("file.txt").is_file());
     }
 
     #[test]

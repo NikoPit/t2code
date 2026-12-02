@@ -49,6 +49,7 @@ impl Tui {
                 self.selected_thread().cloned().map(ThreadAction::Open)
             }
             KeyCode::Char('n') if key.modifiers.is_empty() => Some(ThreadAction::Create),
+            KeyCode::Char('w') if key.modifiers.is_empty() => Some(ThreadAction::ToggleWorktrees),
             KeyCode::Char('d') if key.modifiers.is_empty() => self
                 .selected_thread()
                 .cloned()
@@ -63,6 +64,14 @@ impl Tui {
         harness: &impl Harness,
     ) {
         match action {
+            ThreadAction::ToggleWorktrees => {
+                if let Err(error) = self.app.toggle_worktrees() {
+                    self.app
+                        .set_thread_status(Some(t2code_app::threads::ThreadStatus::error(
+                            format!("Could not toggle worktrees: {error:#}"),
+                        )));
+                }
+            }
             ThreadAction::Create => {
                 if self.app.create_thread(harness).await.is_ok() {
                     self.open_conversation();
@@ -105,12 +114,9 @@ impl Tui {
     {
         match action {
             ThreadAction::Create => {
-                self.app.mark_thread_creation_pending();
-                let working_dir = self.app.working_dir().to_path_buf();
+                let creation = self.app.prepare_thread_creation();
                 let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.create_thread(&working_dir).await
-                    })
+                    .wait_for_future_with_redraw(terminal, creation.create(harness))
                     .await?;
                 if self.app.apply_thread_creation_result(result).is_ok() {
                     self.open_conversation();
@@ -168,6 +174,10 @@ impl Tui {
             }
             ThreadAction::CancelDelete => {
                 self.execute_thread_action_without_redraw(ThreadAction::CancelDelete, harness)
+                    .await;
+            }
+            ThreadAction::ToggleWorktrees => {
+                self.execute_thread_action_without_redraw(ThreadAction::ToggleWorktrees, harness)
                     .await;
             }
         }
@@ -288,7 +298,7 @@ impl Tui {
             KeyCode::Char('j') if key.modifiers.is_empty() => self
                 .threads
                 .move_selection_down(self.app.threads().items().len()),
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'n' | 'd') => {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'n' | 'd' | 'w') => {
                 if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
                     self.execute_thread_action_without_redraw(action, harness)
                         .await;

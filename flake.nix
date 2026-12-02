@@ -37,8 +37,16 @@
               ];
             };
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.pkg-config ];
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.makeWrapper
+            ];
+            nativeCheckInputs = [ pkgs.git ];
             buildInputs = [ pkgs.oniguruma ];
+            postFixup = ''
+              wrapProgram "$out/bin/t2code" \
+                --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.git ]}
+            '';
             cargoBuildFlags = [
               "-p"
               "t2code"
@@ -72,6 +80,7 @@
             packages = [
               pkgs.cargo
               pkgs.clippy
+              pkgs.git
               pkgs.nixfmt
               pkgs.rustc
               pkgs.rustfmt

@@ -1,4 +1,5 @@
 mod conversation;
+mod footer;
 mod markdown;
 mod selection;
 mod status;
@@ -236,13 +237,10 @@ fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
     match ui.screen {
-        Screen::Threads => ui.threads.draw(
-            frame,
-            ui.app.threads(),
-            ui.app.conversation(),
-            ui.spinner_frame,
-            ui.quit_deadline.is_some(),
-        ),
+        Screen::Threads => {
+            ui.threads
+                .draw(frame, &ui.app, ui.spinner_frame, ui.quit_deadline.is_some())
+        }
         Screen::Conversation => ui.conversation.draw(
             frame,
             ui.app
@@ -951,7 +949,7 @@ mod tests {
             let hint_y = if screen == Screen::Conversation {
                 7
             } else {
-                11
+                10
             };
             assert!(row(hint_y).starts_with("Press Ctrl+C again to quit"));
             assert_eq!(buffer[(0, hint_y)].fg, Color::Yellow);

@@ -12,6 +12,7 @@ pub struct TestHarness {
     pub started_threads: Mutex<Vec<String>>,
     pub started_prompts: Mutex<Vec<String>>,
     pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
+    pub created_working_dirs: Mutex<Vec<std::path::PathBuf>>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub deleted_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
@@ -58,7 +59,11 @@ impl Harness for TestHarness {
             .collect())
     }
 
-    async fn create_thread(&self, _: &std::path::Path) -> Result<HarnessThread> {
+    async fn create_thread(&self, working_dir: &std::path::Path) -> Result<HarnessThread> {
+        self.created_working_dirs
+            .lock()
+            .unwrap()
+            .push(working_dir.to_owned());
         Ok(self.created_thread.clone().unwrap_or_else(test_thread))
     }
 

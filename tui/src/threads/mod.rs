@@ -6,13 +6,14 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use t2code_app::{conversation::Conversation, threads::Threads};
+use t2code_app::{App, WorktreeMode};
 use t2code_harness::HarnessThread;
 
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
 pub(super) enum ThreadAction {
     Create,
+    ToggleWorktrees,
     Open(HarnessThread),
     RequestDelete(HarnessThread),
     Delete(HarnessThread),
@@ -47,17 +48,19 @@ impl ThreadListView {
     pub(super) fn draw(
         &self,
         frame: &mut ratatui::Frame<'_>,
-        threads: &Threads,
-        conversations: &Conversation,
+        app: &App,
         spinner_frame: usize,
         quit_pending: bool,
     ) {
+        let threads = app.threads();
+        let conversations = app.conversation();
         let areas = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
                 Constraint::Length(u16::from(quit_pending || threads.status.is_some())),
+                Constraint::Length(1),
             ])
             .split(frame.area());
 
@@ -167,12 +170,22 @@ impl ThreadListView {
         if !quit_pending && let Some(status) = &threads.status {
             super::status::draw_thread(frame, areas[2], status, spinner_frame);
         }
+        if quit_pending {
+            super::status::draw_quit_confirmation(frame, areas[2]);
+        }
+        let mode = match app.worktree_mode() {
+            WorktreeMode::Unavailable => "Worktree: unavailable",
+            WorktreeMode::Off => "Worktree: off [w]",
+            WorktreeMode::On => "Worktree: on [w]",
+        };
+        super::footer::draw(
+            frame,
+            areas[3],
+            [mode.to_owned(), display_path(app.working_dir())],
+        );
         if let Some(thread) = &self.pending_delete {
             let area = frame.area();
             draw_delete_confirmation(frame, area, thread);
-        }
-        if quit_pending {
-            super::status::draw_quit_confirmation(frame, areas[2]);
         }
     }
 }
@@ -239,7 +252,7 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_app::{
-        test_support::{focused_session_mut, threads_mut},
+        test_support::{focused_session_mut, git_repository, threads_mut},
         threads::ThreadStatus,
     };
     use t2code_harness::{
@@ -248,6 +261,114 @@ mod tests {
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn w_toggles_worktree_mode_on_press_without_modifiers_and_outside_dialogs() {
+        let repository = git_repository();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(repository.path().to_owned(), "Test");
+        let mut terminal = Terminal::new(TestBackend::new(24, 6)).unwrap();
+        assert_eq!(ui.app.worktree_mode(), WorktreeMode::Off);
+        dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
+        assert_eq!(ui.app.worktree_mode(), WorktreeMode::On);
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let footer = (0..24)
+            .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
+            .collect::<String>();
+        assert!(footer.starts_with(" Worktree: on [w]"));
+
+        for event in [
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('w'),
+                KeyModifiers::CONTROL,
+            )),
+            Event::Key(crossterm::event::KeyEvent::new_with_kind(
+                KeyCode::Char('w'),
+                KeyModifiers::empty(),
+                KeyEventKind::Repeat,
+            )),
+            Event::Key(crossterm::event::KeyEvent::new_with_kind(
+                KeyCode::Char('w'),
+                KeyModifiers::empty(),
+                KeyEventKind::Release,
+            )),
+        ] {
+            dispatch(&mut ui, event, &harness).await;
+            assert_eq!(ui.app.worktree_mode(), WorktreeMode::On);
+        }
+        ui.threads.pending_delete = Some(test_thread());
+        dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
+        assert_eq!(ui.app.worktree_mode(), WorktreeMode::On);
+        ui.threads.pending_delete = None;
+        dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
+        assert_eq!(ui.app.worktree_mode(), WorktreeMode::Off);
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let footer = (0..24)
+            .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
+            .collect::<String>();
+        assert!(footer.starts_with(" Worktree: off [w]"));
+    }
+
+    #[tokio::test]
+    async fn both_creation_paths_open_the_thread_in_a_worktree() {
+        for redraw in [false, true] {
+            let repository = git_repository();
+            let harness = TestHarness::default();
+            let mut ui = Tui::new(repository.path().to_owned(), "Test");
+            dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
+            if redraw {
+                let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+                ui.execute_thread_action(ThreadAction::Create, &harness, &mut terminal)
+                    .await
+                    .unwrap();
+            } else {
+                dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
+            }
+            assert_eq!(ui.screen, Screen::Conversation);
+            let thread = ui
+                .app
+                .conversation()
+                .focused_session()
+                .unwrap()
+                .current_thread
+                .as_ref()
+                .unwrap();
+            let worktree = thread.working_dir.as_ref().unwrap();
+            assert_ne!(worktree, repository.path());
+            assert_eq!(
+                harness.created_working_dirs.lock().unwrap().as_slice(),
+                std::slice::from_ref(worktree)
+            );
+            assert!(worktree.join("file.txt").is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_and_failed_worktrees_keep_the_thread_menu_open() {
+        let harness = TestHarness::default();
+        let directory = tempfile::tempdir().unwrap();
+        let mut ui = Tui::new(directory.path().to_owned(), "Test");
+        dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
+        assert_eq!(ui.app.worktree_mode(), WorktreeMode::Unavailable);
+        assert_eq!(
+            ui.app.threads().status().unwrap().kind,
+            t2code_app::threads::StatusKind::Error
+        );
+        let repository = git_repository();
+        let mut ui = Tui::new(repository.path().to_owned(), "Test");
+        std::fs::write(repository.path().join(".git/t2code"), "blocked").unwrap();
+        dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        ui.execute_thread_action(ThreadAction::Create, &harness, &mut terminal)
+            .await
+            .unwrap();
+        assert_eq!(ui.screen, Screen::Threads);
+        assert_eq!(
+            ui.app.threads().status().unwrap().kind,
+            t2code_app::threads::StatusKind::Error
+        );
+        assert!(harness.created_working_dirs.lock().unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn opening_keys_work_after_returning_left_during_a_refresh() {
@@ -453,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_screen_lists_threads_without_a_footer() {
+    fn thread_screen_lists_threads_with_worktree_footer() {
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         threads_mut(&mut ui.app).items.push(test_thread());
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
@@ -468,6 +589,7 @@ mod tests {
 
         assert!(text.contains("Threads"));
         assert!(text.contains("Test thread"));
+        assert!(text.contains("Worktree: unavailable"));
         assert!(!text.contains("select"));
         assert!(!text.contains("enter open"));
         assert!(!text.contains("new thread"));
@@ -769,7 +891,7 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_y = 7;
+        let status_y = 6;
         let status_text = (0..80)
             .map(|x| buffer[(x, status_y)].symbol())
             .collect::<String>();
@@ -804,9 +926,9 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_text = (0..80).map(|x| buffer[(x, 7)].symbol()).collect::<String>();
+        let status_text = (0..80).map(|x| buffer[(x, 6)].symbol()).collect::<String>();
         assert!(status_text.starts_with("⠋ Opening Test thread"));
-        assert_eq!(buffer[(0, 7)].fg, Color::Cyan);
+        assert_eq!(buffer[(0, 6)].fg, Color::Cyan);
     }
 
     #[tokio::test]
@@ -823,7 +945,7 @@ mod tests {
         .unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_text = (0..80).map(|x| buffer[(x, 7)].symbol()).collect::<String>();
+        let status_text = (0..80).map(|x| buffer[(x, 6)].symbol()).collect::<String>();
         assert!(status_text.contains("Opening Test thread"));
         assert!(
             ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
