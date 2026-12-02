@@ -93,6 +93,23 @@ impl Conversation {
         self.focused = Some(id);
     }
 
+    pub(crate) fn open_draft(&mut self) {
+        if let Some((id, session)) = self
+            .sessions
+            .iter_mut()
+            .find(|(_, session)| session.current_thread.is_none() && session.active_run.is_none())
+        {
+            *session = ThreadSession::new();
+            self.focused = Some(*id);
+            return;
+        }
+
+        self.next_session_id = self.next_session_id.wrapping_add(1);
+        let id = self.next_session_id;
+        self.sessions.insert(id, ThreadSession::new());
+        self.focused = Some(id);
+    }
+
     pub fn focus_thread(&mut self, thread: &HarnessThread) -> bool {
         let candidate = self
             .sessions
@@ -152,6 +169,21 @@ impl Conversation {
             .iter()
             .rposition(|pending| pending.error.is_some())?;
         Some(session.pending_follow_ups.remove(index))
+    }
+
+    pub(crate) fn take_failed_initial_prompt(&mut self) -> Option<String> {
+        let session = self.focused_session_mut()?;
+        if session.current_thread.is_some() || session.active_run.is_some() {
+            return None;
+        }
+        let index = session
+            .transcript
+            .iter()
+            .position(|entry| matches!(entry.content, TranscriptContent::User { .. }))?;
+        match session.transcript.remove(index).content {
+            TranscriptContent::User { text } => Some(text),
+            _ => unreachable!("selected a user entry"),
+        }
     }
 
     pub(super) fn sessions_mut(
@@ -380,7 +412,7 @@ mod tests {
         );
         assert_eq!(
             &*harness.started_threads.lock().unwrap(),
-            &["thread-1", "thread-1"]
+            &[Some("thread-1".to_owned()), Some("thread-1".to_owned())]
         );
     }
 

@@ -16,7 +16,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone)]
 pub struct RunRequest {
     pub working_dir: PathBuf,
-    pub thread_id: String,
+    /// `None` asks the harness to create a persistent thread for this run.
+    pub thread_id: Option<String>,
     pub prompt: String,
 }
 
@@ -165,6 +166,8 @@ impl AgentStatus {
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(AgentStatus),
+    /// The harness created a persistent thread for a run that started without an ID.
+    ThreadCreated(HarnessThread),
     ThreadIdChanged(String),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {

@@ -160,28 +160,10 @@ impl crate::App {
         self.threads.status = None;
     }
 
-    /// Records the creating state before a caller asks the harness to create a thread.
-    pub fn mark_thread_creation_pending(&mut self) {
-        self.threads.status = Some(ThreadStatus::info("Creating thread"));
-    }
-
-    /// Applies a harness creation result and opens the new thread on success.
-    pub fn apply_thread_creation_result(&mut self, result: Result<HarnessThread>) -> Result<()> {
-        match result {
-            Ok(thread) => {
-                self.open_created_thread(thread);
-                Ok(())
-            }
-            Err(error) => {
-                self.threads.status = Some(ThreadStatus::error(error.to_string()));
-                Err(error)
-            }
-        }
-    }
-
-    pub async fn create_thread(&mut self, harness: &impl Harness) -> Result<()> {
-        self.mark_thread_creation_pending();
-        self.apply_thread_creation_result(harness.create_thread(&self.working_dir).await)
+    /// Opens an in-memory draft. Its first prompt asks the harness to create the thread.
+    pub fn create_thread_draft(&mut self) {
+        self.conversation.open_draft();
+        self.threads.status = None;
     }
 
     /// Focuses an open thread or records the loading state before a history request.
@@ -360,6 +342,9 @@ mod tests {
         }
 
         async fn start(&self, request: RunRequest) -> Result<RunHandle> {
+            if matches!(self.failure, Failure::Create) && request.thread_id.is_none() {
+                anyhow::bail!("create failed");
+            }
             self.inner.start(request).await
         }
     }
@@ -391,20 +376,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_drafts_are_local_and_reused_without_affecting_saved_sessions() {
+        let harness = TestHarness::default();
+        let mut app = App::new(PathBuf::from("workspace"));
+        app.open_loaded_thread(test_thread(), Vec::new());
+        let saved_session_id = app.conversation.focused_id().unwrap();
+
+        app.create_thread_draft();
+        let draft_session_id = app.conversation.focused_id().unwrap();
+        assert_ne!(draft_session_id, saved_session_id);
+        assert!(!app.submit_prompt(" \n ".to_owned(), &harness).await);
+        assert!(harness.create_requests.lock().unwrap().is_empty());
+        assert!(harness.started_threads.lock().unwrap().is_empty());
+        assert!(app.threads.items.is_empty());
+
+        app.focus_thread(&test_thread());
+        app.create_thread_draft();
+        assert_eq!(app.conversation.focused_id(), Some(draft_session_id));
+        assert!(app.conversation.session(saved_session_id).is_some());
+        assert!(app.refresh_threads(&harness).await);
+        assert_eq!(app.threads.items, [test_thread()]);
+        assert!(
+            app.conversation
+                .focused_session()
+                .unwrap()
+                .current_thread
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn new_threads_survive_delayed_listings_and_use_the_first_prompt_as_preview() {
+        let created = thread("new-thread", "workspace");
         let harness = TestHarness {
+            created_thread: Some(created),
             listed_threads: Some(Vec::new()),
             ..TestHarness::default()
         };
         let mut app = App::new(PathBuf::from("workspace"));
-        let created = thread("new-thread", "workspace");
-        app.open_created_thread(created.clone());
-        assert_eq!(app.threads.items, [created]);
+        app.create_thread_draft();
+        assert!(app.threads.items.is_empty());
+        assert!(
+            app.conversation
+                .focused_session()
+                .unwrap()
+                .current_thread
+                .is_none()
+        );
 
         assert!(
             app.submit_prompt("  first message\nmore text  ".to_owned(), &harness)
                 .await
         );
+        let update = app.next_run_event().await.unwrap();
+        app.apply_session_run_update(update.session_id, update.event);
+        assert_eq!(app.threads.items[0].id, "new-thread");
         assert_eq!(app.threads.items[0].preview, "first message");
         for _ in 0..2 {
             assert!(app.refresh_threads(&harness).await);
@@ -522,33 +548,6 @@ mod tests {
             }],
         );
 
-        let create_harness = FailingHarness {
-            failure: Failure::Create,
-            inner: TestHarness::default(),
-        };
-        assert!(app.create_thread(&create_harness).await.is_err());
-        let status = app.threads.status.as_ref().unwrap();
-        assert_eq!(status.text, "create failed");
-        assert_eq!(status.kind, StatusKind::Error);
-        assert_eq!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .current_thread
-                .as_ref()
-                .unwrap()
-                .id,
-            "thread-1"
-        );
-        assert_eq!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .transcript[0]
-                .primary_text(),
-            "keep this"
-        );
-
         let load_harness = FailingHarness {
             failure: Failure::Load,
             inner: TestHarness::default(),
@@ -593,6 +592,24 @@ mod tests {
         let status = app.threads.status.as_ref().unwrap();
         assert_eq!(status.text, "Could not load threads: list failed");
         assert_eq!(status.kind, StatusKind::Error);
+        assert_eq!(app.threads.items, vec![test_thread()]);
+
+        let create_harness = FailingHarness {
+            failure: Failure::Create,
+            inner: TestHarness::default(),
+        };
+        app.create_thread_draft();
+        assert!(
+            !app.submit_prompt("first prompt".to_owned(), &create_harness)
+                .await
+        );
+        let session = app.conversation.focused_session().unwrap();
+        assert!(session.current_thread.is_none());
+        assert!(session.transcript.is_empty());
+        assert_eq!(
+            session.status.as_ref().unwrap(),
+            &t2code_harness::AgentStatus::Error("create failed".to_owned())
+        );
         assert_eq!(app.threads.items, vec![test_thread()]);
     }
 

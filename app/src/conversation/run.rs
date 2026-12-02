@@ -31,19 +31,22 @@ impl App {
         let Some(session) = self.conversation.session_mut(session_id) else {
             return;
         };
-        let thread_id_changed = matches!(event, Some(RunEvent::ThreadIdChanged(_)));
+        let thread_changed = matches!(
+            event,
+            Some(RunEvent::ThreadCreated(_) | RunEvent::ThreadIdChanged(_))
+        );
         let finished = matches!(event, Some(RunEvent::Finished(_)) | None);
         let previous_thread = session.current_thread.clone();
         match event {
             Some(event) => session.apply_run_event(event),
             None => session.run_disconnected(),
         }
-        if thread_id_changed {
+        if thread_changed {
             self.threads.upsert_session_thread(session);
         }
         let current_thread = session.current_thread.clone();
         if let Some(thread) = current_thread {
-            if thread_id_changed && let Some(previous) = previous_thread {
+            if thread_changed && let Some(previous) = previous_thread {
                 let unread = self.conversation.unread_threads.contains(&previous);
                 if unread {
                     self.conversation.unread_threads.set(&thread, true);

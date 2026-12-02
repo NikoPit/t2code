@@ -102,6 +102,11 @@ impl ThreadSession {
             RunEvent::Status(status) => {
                 self.status = Some(status);
             }
+            RunEvent::ThreadCreated(thread) => {
+                self.thread_id_aliases.insert(thread.id.clone());
+                self.current_thread = Some(thread);
+                self.pending_listing = true;
+            }
             RunEvent::ThreadIdChanged(id) => {
                 self.thread_id_aliases.insert(id.clone());
                 if let Some(thread) = &mut self.current_thread {
@@ -224,10 +229,6 @@ impl ThreadSession {
         prompt: String,
         harness: &impl Harness,
     ) -> bool {
-        if self.current_thread.is_none() {
-            return false;
-        }
-
         let prompt = prompt.trim().to_owned();
         if prompt.is_empty() {
             return false;
@@ -272,18 +273,14 @@ impl ThreadSession {
         {
             thread.preview = prompt.lines().next().unwrap_or_default().to_owned();
         }
+        let user_entry_id = format!("local-user-{}", self.transcript.len());
         self.transcript.push(TranscriptEntry {
-            id: format!("local-user-{}", self.transcript.len()),
+            id: user_entry_id.clone(),
             content: TranscriptContent::User {
                 text: prompt.clone(),
             },
         });
-        let thread_id = self
-            .current_thread
-            .as_ref()
-            .expect("checked above")
-            .id
-            .clone();
+        let thread_id = self.current_thread.as_ref().map(|thread| thread.id.clone());
 
         match harness
             .start(RunRequest {
@@ -296,6 +293,8 @@ impl ThreadSession {
             Ok(run) => self.active_run = Some(run),
             Err(error) => {
                 self.status = Some(AgentStatus::Error(error.to_string()));
+                self.transcript.retain(|entry| entry.id != user_entry_id);
+                return false;
             }
         }
         true

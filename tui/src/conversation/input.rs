@@ -12,6 +12,7 @@ impl Tui {
         self.app.mark_focused_completion_seen();
         self.conversation = ConversationView::default();
         self.screen = Screen::Conversation;
+        self.restore_unconfirmed_follow_up();
     }
 
     pub(crate) async fn handle_conversation_event(&mut self, event: Event, harness: &impl Harness) {

@@ -12,7 +12,7 @@ use codex_codes::{
 use tokio::time::timeout;
 
 use super::events::ApprovalKind;
-use t2code_harness::ApprovalDecision;
+use t2code_harness::{ApprovalDecision, HarnessThread};
 
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -48,7 +48,7 @@ pub(super) fn thread_params(directory: &Path) -> Result<ThreadStartParams> {
 
 #[async_trait]
 pub(super) trait CodexSession: Send {
-    async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String>;
+    async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<HarnessThread>;
     async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError>;
     async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String>;
     async fn steer_turn(
@@ -71,8 +71,12 @@ pub(super) trait CodexSession: Send {
 
 #[async_trait]
 impl CodexSession for AsyncClient {
-    async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String> {
-        Ok(AsyncClient::thread_start(self, &params).await?.thread.id)
+    async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<HarnessThread> {
+        let response = AsyncClient::thread_start(self, &params).await?;
+        Ok(super::threads::started_thread_summary(
+            response,
+            params.cwd.as_deref().map(Path::new),
+        ))
     }
 
     async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError> {

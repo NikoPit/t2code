@@ -9,9 +9,10 @@ use super::{Harness, HarnessThread, RunHandle, RunRequest, ThreadMessage, Thread
 
 #[derive(Default)]
 pub struct TestHarness {
-    pub started_threads: Mutex<Vec<String>>,
+    pub started_threads: Mutex<Vec<Option<String>>>,
     pub started_prompts: Mutex<Vec<String>>,
     pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
+    pub create_requests: Mutex<Vec<std::path::PathBuf>>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub deleted_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
@@ -58,7 +59,11 @@ impl Harness for TestHarness {
             .collect())
     }
 
-    async fn create_thread(&self, _: &std::path::Path) -> Result<HarnessThread> {
+    async fn create_thread(&self, working_dir: &std::path::Path) -> Result<HarnessThread> {
+        self.create_requests
+            .lock()
+            .unwrap()
+            .push(working_dir.to_owned());
         Ok(self.created_thread.clone().unwrap_or_else(test_thread))
     }
 
@@ -88,13 +93,27 @@ impl Harness for TestHarness {
     }
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle> {
-        self.started_threads.lock().unwrap().push(request.thread_id);
-        self.started_prompts.lock().unwrap().push(request.prompt);
+        self.started_threads
+            .lock()
+            .unwrap()
+            .push(request.thread_id.clone());
+        self.started_prompts
+            .lock()
+            .unwrap()
+            .push(request.prompt.clone());
         self.started_working_dirs
             .lock()
             .unwrap()
-            .push(request.working_dir);
-        let (_, events) = mpsc::channel(1);
+            .push(request.working_dir.clone());
+        let (event_sender, events) = mpsc::channel(1);
+        if request.thread_id.is_none() {
+            let mut thread = self.created_thread.clone().unwrap_or_else(test_thread);
+            thread.preview = request.prompt.lines().next().unwrap_or_default().to_owned();
+            thread.working_dir = Some(request.working_dir);
+            event_sender
+                .send(super::RunEvent::ThreadCreated(thread))
+                .await?;
+        }
         let (approvals, _) = mpsc::channel(1);
         let (follow_ups, _follow_up_requests) = mpsc::channel(1);
         Ok(RunHandle::new(

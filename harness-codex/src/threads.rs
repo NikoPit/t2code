@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use codex_codes::{
     AsyncClient, ModelListParams, ModelListResponse, SortDirection, Thread, ThreadDeleteParams,
     ThreadItemsListCursor, ThreadItemsListParams, ThreadItemsListResponse, ThreadListParams,
-    ThreadListResponse, ThreadResumeParams, ThreadSortKey,
+    ThreadListResponse, ThreadResumeParams, ThreadSortKey, ThreadStartResponse,
 };
 use tokio::time::timeout;
 
@@ -91,20 +91,10 @@ pub(super) async fn create(working_dir: &Path) -> Result<HarnessThread> {
             .await
             .context("Codex thread creation timed out")??;
         let model_provider = response.model_provider.clone();
-        let mut summary = to_summary(response.thread, Some(working_dir));
-        if summary.model == "unknown" && !response.model.trim().is_empty() {
-            summary.model = response.model;
-        }
+        let mut summary = started_thread_summary(response, Some(working_dir));
         let provider = (!model_provider.is_empty()).then_some(model_provider);
         if let Ok(display_names) = model_display_names(&mut client, provider).await {
             summary.model = display_model_name(&summary.model, &display_names);
-        }
-        if summary.reasoning_effort == "default" {
-            summary.reasoning_effort = response
-                .reasoning_effort
-                .map(|effort| effort.0)
-                .filter(|effort| !effort.trim().is_empty())
-                .unwrap_or_else(|| "default".to_owned());
         }
         Ok(summary)
     }
@@ -231,6 +221,24 @@ async fn list_items(
     .await
     .context("Codex thread history loading timed out")??;
     Ok(response)
+}
+
+pub(super) fn started_thread_summary(
+    response: ThreadStartResponse,
+    fallback_working_dir: Option<&Path>,
+) -> HarnessThread {
+    let mut summary = to_summary(response.thread, fallback_working_dir);
+    if summary.model == "unknown" && !response.model.trim().is_empty() {
+        summary.model = response.model;
+    }
+    if summary.reasoning_effort == "default" {
+        summary.reasoning_effort = response
+            .reasoning_effort
+            .map(|effort| effort.0)
+            .filter(|effort| !effort.trim().is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+    }
+    summary
 }
 
 fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThread {

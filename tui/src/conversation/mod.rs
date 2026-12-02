@@ -1058,7 +1058,10 @@ mod tests {
             ),
             "plain prompt"
         );
-        assert_eq!(&*harness.started_threads.lock().unwrap(), &["thread-1"]);
+        assert_eq!(
+            &*harness.started_threads.lock().unwrap(),
+            &[Some("thread-1".to_owned())]
+        );
     }
 
     #[test]

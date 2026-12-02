@@ -157,22 +157,29 @@ impl Tui {
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
-        let selection_after_id_change = if let Some(RunEvent::ThreadIdChanged(id)) = &update.event {
-            let mut selected = self.selected_thread().cloned();
-            if let Some(selected) = &mut selected
-                && let Some(current) = self
-                    .app
-                    .conversation()
-                    .session(update.session_id)
-                    .and_then(|session| session.current_thread.as_ref())
-                && selected.id == current.id
-                && selected.working_dir == current.working_dir
+        let selection_after_id_change = match &update.event {
+            Some(RunEvent::ThreadCreated(thread))
+                if self.app.conversation().focused_id() == Some(update.session_id) =>
             {
-                selected.id.clone_from(id);
+                Some(thread.clone())
             }
-            selected
-        } else {
-            None
+            Some(RunEvent::ThreadCreated(_)) => self.selected_thread().cloned(),
+            Some(RunEvent::ThreadIdChanged(id)) => {
+                let mut selected = self.selected_thread().cloned();
+                if let Some(selected) = &mut selected
+                    && let Some(current) = self
+                        .app
+                        .conversation()
+                        .session(update.session_id)
+                        .and_then(|session| session.current_thread.as_ref())
+                    && selected.id == current.id
+                    && selected.working_dir == current.working_dir
+                {
+                    selected.id.clone_from(id);
+                }
+                selected
+            }
+            _ => None,
         };
         let focused_session = self.app.conversation().focused_id() == Some(update.session_id);
         let transcript_changed = focused_session
@@ -217,6 +224,12 @@ impl Tui {
             .iter()
             .all(|line| line.is_empty())
         {
+            return;
+        }
+        if let Some(prompt) = self.app.take_failed_initial_prompt() {
+            self.conversation.input.insert_str(&prompt);
+            self.conversation.invalidate_transcript_cache();
+            self.conversation.history_scroll = 0;
             return;
         }
         let Some(pending) = self.app.take_failed_follow_up() else {
@@ -342,7 +355,9 @@ async fn run_terminal(
                 }
                 RuntimeInput::Terminal(Some(Ok(event))) => {
                     ui.reset_quit_on_input(&event);
-                    if initial_thread_load_pending && ui.is_thread_action_event(&event) {
+                    if initial_thread_load_pending && ui.is_thread_action_event(&event)
+                        && !matches!(ui.thread_action_for_event(&event), Some(threads::ThreadAction::Create))
+                    {
                         continue;
                     }
                     let confirming_delete = matches!(
@@ -718,17 +733,14 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
 
         assert_eq!(ui.screen, Screen::Conversation);
-        assert_eq!(ui.app.threads().items, [test_thread()]);
-        assert_eq!(
+        assert!(ui.app.threads().items.is_empty());
+        assert!(
             ui.app
                 .conversation()
                 .focused_session()
-                .expect("thread is open")
-                .current_thread
-                .as_ref()
                 .unwrap()
-                .id,
-            "thread-1"
+                .current_thread
+                .is_none()
         );
         assert!(
             ui.app
@@ -738,13 +750,15 @@ mod tests {
                 .transcript
                 .is_empty()
         );
+        assert!(harness.started_threads.lock().unwrap().is_empty());
+        assert!(harness.create_requests.lock().unwrap().is_empty());
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &["n"]);
     }
 
     #[tokio::test]
-    async fn new_thread_is_visible_and_interactive_while_the_backend_listing_is_pending() {
+    async fn new_thread_draft_waits_for_its_first_message_before_backend_creation() {
         use futures_util::FutureExt;
         use ratatui::{Terminal, backend::TestBackend};
         use std::sync::Arc;
@@ -770,15 +784,24 @@ mod tests {
             .await
             .unwrap();
         let session_id = ui.app.conversation().focused_id().unwrap();
+        assert_eq!(ui.app.threads().items().len(), 1);
+        assert!(harness.started_threads.lock().unwrap().is_empty());
         ui.conversation.input.insert_str("first message");
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(&*harness.started_threads.lock().unwrap(), &[None]);
+        assert_eq!(ui.app.threads().items().len(), 1);
 
-        // Returning must complete before the backend is allowed to answer.
         dispatch(&mut ui, key(KeyCode::Left), &harness)
             .now_or_never()
-            .expect("returning waited for the backend");
+            .expect("returning to the thread list does not wait for creation");
         assert_eq!(ui.screen, Screen::Threads);
         assert!(ui.threads.refresh_requested);
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
+
+        let mut refresh = Box::pin(load_threads(ui.app.working_dir().to_path_buf(), &harness));
+        assert!(refresh.as_mut().now_or_never().is_none());
+        let update = ui.app.next_run_event().await.unwrap();
+        ui.apply_session_run_update(update);
         assert_eq!(ui.selected_thread().unwrap().id, "new-thread");
         terminal.draw(|frame| draw(frame, &ui)).unwrap();
         let text = terminal
@@ -789,14 +812,6 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(text.contains("first message"));
-
-        let mut refresh = Box::pin(load_threads(ui.app.working_dir().to_path_buf(), &harness));
-        assert!(refresh.as_mut().now_or_never().is_none());
-        ui.apply_session_run_update(t2code_app::conversation::RunUpdate {
-            session_id,
-            event: Some(RunEvent::ThreadIdChanged("saved-thread".to_owned())),
-        });
-        assert_eq!(ui.selected_thread().unwrap().id, "saved-thread");
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
 
@@ -808,6 +823,68 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert_eq!(ui.app.conversation().focused_id(), Some(session_id));
         assert!(harness.loaded_threads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_thread_creation_preserves_the_selected_saved_thread() {
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        ui.apply_thread_refresh_result(Ok(vec![test_thread()]));
+        ui.app.create_thread_draft();
+        let draft_session_id = ui.app.conversation().focused_id().unwrap();
+        ui.app.open_loaded_thread(test_thread(), Vec::new());
+
+        ui.apply_session_run_update(t2code_app::conversation::RunUpdate {
+            session_id: draft_session_id,
+            event: Some(RunEvent::ThreadCreated(HarnessThread {
+                id: "new-thread".to_owned(),
+                ..test_thread()
+            })),
+        });
+
+        assert_eq!(ui.app.threads().items.len(), 2);
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
+    }
+
+    #[tokio::test]
+    async fn failed_draft_startup_restores_the_prompt_and_retry_uses_the_created_thread() {
+        for outcome in [
+            Some(RunEvent::Finished(RunOutcome::Failed(
+                t2code_harness::HarnessError::Disconnected,
+            ))),
+            Some(RunEvent::Finished(RunOutcome::Cancelled)),
+            None,
+        ] {
+            let harness = TestHarness::default();
+            let mut ui = Tui::new(std::env::temp_dir(), "Test");
+            dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
+            dispatch(&mut ui, Event::Paste("first prompt".to_owned()), &harness).await;
+            dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+            // End startup before the harness reports a persistent thread.
+            ui.apply_run_update(outcome);
+            assert_eq!(ui.conversation.input.lines(), &["first prompt"]);
+            assert!(ui.app.threads().items.is_empty());
+            assert!(
+                ui.app
+                    .conversation()
+                    .focused_session()
+                    .unwrap()
+                    .transcript
+                    .is_empty()
+            );
+
+            dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+            let update = ui.app.next_run_event().await.unwrap();
+            ui.apply_session_run_update(update);
+            assert_eq!(ui.app.threads().items.len(), 1);
+            ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Succeeded)));
+            dispatch(&mut ui, Event::Paste("second prompt".to_owned()), &harness).await;
+            dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+            assert_eq!(
+                &*harness.started_threads.lock().unwrap(),
+                &[None, None, Some("thread-1".to_owned())]
+            );
+        }
     }
 
     #[tokio::test]

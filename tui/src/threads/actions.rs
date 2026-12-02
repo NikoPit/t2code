@@ -64,9 +64,8 @@ impl Tui {
     ) {
         match action {
             ThreadAction::Create => {
-                if self.app.create_thread(harness).await.is_ok() {
-                    self.open_conversation();
-                }
+                self.app.create_thread_draft();
+                self.open_conversation();
             }
             ThreadAction::Open(thread) => {
                 if self.app.open_thread(thread, harness).await.is_ok() {
@@ -105,16 +104,8 @@ impl Tui {
     {
         match action {
             ThreadAction::Create => {
-                self.app.mark_thread_creation_pending();
-                let working_dir = self.app.working_dir().to_path_buf();
-                let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.create_thread(&working_dir).await
-                    })
-                    .await?;
-                if self.app.apply_thread_creation_result(result).is_ok() {
-                    self.open_conversation();
-                }
+                self.app.create_thread_draft();
+                self.open_conversation();
             }
             ThreadAction::Open(thread) => {
                 let name = thread_title(&thread);

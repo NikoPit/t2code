@@ -79,35 +79,48 @@ async fn drive<C: CodexSession + ?Sized>(
     active_turn: &mut Option<TurnInterruptParams>,
 ) -> Result<()> {
     let requested_thread_id = request.thread_id;
-    let thread_id = match timeout(
-        STARTUP_TIMEOUT,
-        client.resume_thread(requested_thread_id.clone()),
-    )
-    .await
-    {
-        Ok(Ok(())) => requested_thread_id.clone(),
-        Ok(Err(ResumeError::NoSavedRollout)) => {
-            let params = thread_params(&request.working_dir)?;
-            timeout(STARTUP_TIMEOUT, client.begin_thread(params))
-                .await
-                .context("Codex thread creation timed out")??
+    let created_for_run = requested_thread_id.is_none();
+    let thread_id = if let Some(requested_thread_id) = requested_thread_id.as_ref() {
+        match timeout(
+            STARTUP_TIMEOUT,
+            client.resume_thread(requested_thread_id.clone()),
+        )
+        .await
+        {
+            Ok(Ok(())) => requested_thread_id.clone(),
+            Ok(Err(ResumeError::NoSavedRollout)) => {
+                let params = thread_params(&request.working_dir)?;
+                timeout(STARTUP_TIMEOUT, client.begin_thread(params))
+                    .await
+                    .context("Codex thread creation timed out")??
+                    .id
+            }
+            Ok(Err(ResumeError::Failed(error))) => {
+                return Err(error).context("could not resume Codex thread");
+            }
+            Err(error) => return Err(error).context("Codex thread resume timed out"),
         }
-        Ok(Err(ResumeError::Failed(error))) => {
-            return Err(error).context("could not resume Codex thread");
-        }
-        Err(error) => return Err(error).context("Codex thread resume timed out"),
+    } else {
+        let params = thread_params(&request.working_dir)?;
+        let mut thread = timeout(STARTUP_TIMEOUT, client.begin_thread(params))
+            .await
+            .context("Codex thread creation timed out")??;
+        thread.preview = request.prompt.lines().next().unwrap_or_default().to_owned();
+        let id = thread.id.clone();
+        events.send(RunEvent::ThreadCreated(thread)).await?;
+        id
     };
+    if !created_for_run && requested_thread_id.as_deref() != Some(thread_id.as_str()) {
+        events
+            .send(RunEvent::ThreadIdChanged(thread_id.clone()))
+            .await?;
+    }
     let turn_id = timeout(
         STARTUP_TIMEOUT,
         client.begin_turn(thread_id.clone(), request.prompt),
     )
     .await
     .context("Codex did not start the run in time")??;
-    if thread_id != requested_thread_id {
-        events
-            .send(RunEvent::ThreadIdChanged(thread_id.clone()))
-            .await?;
-    }
     let expected_turn_id = turn_id.clone();
     *active_turn = Some(TurnInterruptParams {
         thread_id: thread_id.clone(),
@@ -191,7 +204,7 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
 
-    use t2code_harness::{ApprovalDecision, RunHandle};
+    use t2code_harness::{ApprovalDecision, HarnessThread, RunHandle};
 
     struct FakeSession {
         messages: mpsc::UnboundedReceiver<ServerMessage>,
@@ -210,10 +223,20 @@ mod tests {
 
     #[async_trait]
     impl CodexSession for FakeSession {
-        async fn begin_thread(&mut self, params: codex_codes::ThreadStartParams) -> Result<String> {
+        async fn begin_thread(
+            &mut self,
+            params: codex_codes::ThreadStartParams,
+        ) -> Result<HarnessThread> {
             assert_eq!(params.ephemeral, Some(false));
             self.started_thread = true;
-            Ok("thread-created".to_owned())
+            Ok(HarnessThread {
+                id: "thread-created".to_owned(),
+                name: None,
+                preview: String::new(),
+                working_dir: params.cwd.map(std::path::PathBuf::from),
+                model: "test-model".to_owned(),
+                reasoning_effort: "high".to_owned(),
+            })
         }
 
         async fn resume_thread(
@@ -320,7 +343,7 @@ mod tests {
                 &mut client,
                 RunRequest {
                     working_dir: directory.path().to_owned(),
-                    thread_id: "thread-1".to_owned(),
+                    thread_id: Some("thread-1".to_owned()),
                     prompt: "hello".to_owned(),
                 },
                 &events,
@@ -437,7 +460,7 @@ mod tests {
             &mut client,
             RunRequest {
                 working_dir: directory.path().to_owned(),
-                thread_id: "thread-1".to_owned(),
+                thread_id: Some("thread-1".to_owned()),
                 prompt: "Run the tests".to_owned(),
             },
             &event_tx,
@@ -549,7 +572,7 @@ mod tests {
             &mut client,
             RunRequest {
                 working_dir: directory.path().to_owned(),
-                thread_id: "turnless-thread".to_owned(),
+                thread_id: Some("turnless-thread".to_owned()),
                 prompt: "hello".to_owned(),
             },
             &events,
@@ -569,6 +592,82 @@ mod tests {
             received_events.try_recv(),
             Ok(RunEvent::ThreadIdChanged(id)) if id == "thread-created"
         ));
+    }
+
+    #[tokio::test]
+    async fn creates_a_thread_for_a_new_run_and_reports_it_before_starting_the_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let turn_start_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (wire_tx, wire_rx) = mpsc::unbounded_channel();
+        wire_tx
+            .send(ServerMessage::Notification(
+                Notification::from_envelope(
+                    "turn/completed",
+                    Some(json!({
+                        "threadId": "thread-created",
+                        "turn": {"id": "turn-1", "status": "completed", "items": []}
+                    })),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        let mut client = FakeSession {
+            messages: wire_rx,
+            approval_recorded: None,
+            steer_recorded: None,
+            resume_error: None,
+            resume_without_rollout: false,
+            resumed_thread: None,
+            started_thread: false,
+            started_turn: None,
+            started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            begin_turn_barrier: Some(turn_start_barrier.clone()),
+            approvals: Vec::new(),
+            steers: Vec::new(),
+        };
+        let (events, mut received_events) = mpsc::channel(8);
+        let (_approval_tx, approvals) = mpsc::channel(1);
+        let (_follow_up_tx, follow_ups) = mpsc::channel(1);
+        let mut active_turn = None;
+
+        let mut run = Box::pin(drive(
+            &mut client,
+            RunRequest {
+                working_dir: directory.path().to_owned(),
+                thread_id: None,
+                prompt: "first prompt\nmore detail".to_owned(),
+            },
+            &events,
+            approvals,
+            follow_ups,
+            &mut active_turn,
+        ));
+        let created = tokio::select! {
+            result = &mut run => panic!("run ended before reporting the new thread: {result:?}"),
+            event = received_events.recv() => event.unwrap(),
+        };
+        assert!(matches!(
+            created,
+            RunEvent::ThreadCreated(thread)
+                if thread.id == "thread-created"
+                    && thread.preview == "first prompt"
+                    && thread.working_dir.as_deref() == Some(directory.path())
+                    && thread.model == "test-model"
+                    && thread.reasoning_effort == "high"
+        ));
+        let (result, _) = tokio::join!(run, turn_start_barrier.wait());
+        result.unwrap();
+
+        assert!(client.started_thread);
+        assert!(client.resumed_thread.is_none());
+        assert_eq!(
+            client.started_turn,
+            Some((
+                "thread-created".to_owned(),
+                "first prompt\nmore detail".to_owned()
+            ))
+        );
     }
 
     #[tokio::test]
@@ -621,7 +720,7 @@ mod tests {
                 &mut first_client,
                 RunRequest {
                     working_dir: directory.path().to_owned(),
-                    thread_id: "thread-1".to_owned(),
+                    thread_id: Some("thread-1".to_owned()),
                     prompt: "first prompt".to_owned(),
                 },
                 &first_events,
@@ -633,7 +732,7 @@ mod tests {
                 &mut second_client,
                 RunRequest {
                     working_dir: directory.path().to_owned(),
-                    thread_id: "thread-2".to_owned(),
+                    thread_id: Some("thread-2".to_owned()),
                     prompt: "second prompt".to_owned(),
                 },
                 &second_events,
@@ -697,7 +796,7 @@ mod tests {
             &mut client,
             RunRequest {
                 working_dir: directory.path().to_owned(),
-                thread_id: "thread-1".to_owned(),
+                thread_id: Some("thread-1".to_owned()),
                 prompt: "Run the tests".to_owned(),
             },
             &events,

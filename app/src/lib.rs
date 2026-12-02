@@ -73,6 +73,10 @@ impl App {
         self.conversation.take_failed_follow_up()
     }
 
+    pub fn take_failed_initial_prompt(&mut self) -> Option<String> {
+        self.conversation.take_failed_initial_prompt()
+    }
+
     /// Loads saved app state for this harness before threads are fetched.
     /// Kept separate from `initialize` so a UI can load threads in the background.
     pub fn load_state(&mut self, harness: &impl Harness) -> anyhow::Result<()> {
@@ -106,25 +110,47 @@ mod tests {
 
     #[tokio::test]
     async fn thread_operations_load_history_without_terminal_state() {
-        let harness = TestHarness::default();
+        let mut created = test_thread();
+        created.id = "new-thread".to_owned();
+        let harness = TestHarness {
+            created_thread: Some(created.clone()),
+            ..TestHarness::default()
+        };
         let mut app = App::new(std::env::temp_dir());
         app.initialize(&harness).await;
         assert_eq!(app.threads.items, vec![test_thread()]);
 
-        app.create_thread(&harness).await.unwrap();
+        app.create_thread_draft();
+        assert_eq!(app.threads.items, vec![test_thread()]);
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("draft is open")
+                .current_thread
+                .is_none()
+        );
+        assert!(harness.started_threads.lock().unwrap().is_empty());
+
+        assert!(app.submit_prompt("first prompt".to_owned(), &harness).await);
+        let update = app.next_run_event().await.unwrap();
+        app.apply_session_run_update(update.session_id, update.event);
+        let mut created_for_run = created.clone();
+        created_for_run.preview = "first prompt".to_owned();
         assert_eq!(
             app.conversation
                 .focused_session()
                 .expect("thread is open")
                 .current_thread,
-            Some(test_thread())
+            Some(created_for_run)
         );
-        assert!(
+        assert_eq!(app.threads.items.len(), 2);
+        assert_eq!(
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .transcript
-                .is_empty()
+                .transcript[0]
+                .primary_text(),
+            "first prompt"
         );
 
         let mut thread = test_thread();
