@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -94,10 +94,34 @@ pub(super) trait CodexSession: Send {
 impl CodexSession for AsyncClient {
     async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<HarnessThread> {
         let response = AsyncClient::thread_start(self, &params).await?;
-        Ok(super::threads::started_thread_summary(
-            response,
-            params.cwd.as_deref().map(Path::new),
-        ))
+        let thread = response.thread;
+        Ok(HarnessThread {
+            id: thread.id,
+            name: thread.name,
+            preview: thread.preview,
+            working_dir: thread
+                .cwd
+                .as_str()
+                .filter(|cwd| !cwd.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| params.cwd.map(PathBuf::from)),
+            model: thread
+                .model
+                .filter(|model| !model.trim().is_empty() && model != "unknown")
+                .or_else(|| (!response.model.trim().is_empty()).then_some(response.model))
+                .unwrap_or_else(|| "unknown".to_owned()),
+            reasoning_effort: thread
+                .reasoning_effort
+                .map(|effort| effort.0)
+                .filter(|effort| !effort.trim().is_empty() && effort != "default")
+                .or_else(|| {
+                    response
+                        .reasoning_effort
+                        .map(|effort| effort.0)
+                        .filter(|effort| !effort.trim().is_empty())
+                })
+                .unwrap_or_else(|| "default".to_owned()),
+        })
     }
 
     async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError> {
