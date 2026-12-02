@@ -163,6 +163,10 @@ impl crate::App {
     /// Opens an in-memory draft. Its first prompt asks the harness to create the thread.
     pub fn create_thread_draft(&mut self) {
         self.conversation.open_draft();
+        self.conversation
+            .focused_session_mut()
+            .expect("draft is open")
+            .settings = self.new_thread_settings.clone();
         self.threads.status = None;
     }
 

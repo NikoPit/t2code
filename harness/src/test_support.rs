@@ -12,12 +12,14 @@ pub struct TestHarness {
     pub started_threads: Mutex<Vec<Option<String>>>,
     pub started_prompts: Mutex<Vec<String>>,
     pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
+    pub started_settings: Mutex<Vec<super::ModelSettings>>,
     pub create_requests: Mutex<Vec<std::path::PathBuf>>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub deleted_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
+    pub model_catalog: Option<super::ModelCatalog>,
 }
 
 pub fn test_thread() -> HarnessThread {
@@ -31,6 +33,23 @@ pub fn test_thread() -> HarnessThread {
     }
 }
 
+pub fn test_model() -> super::HarnessModel {
+    super::HarnessModel {
+        id: "model-1".to_owned(),
+        name: "Model One".to_owned(),
+        description: "A test model".to_owned(),
+        reasoning_levels: ["low", "high"]
+            .into_iter()
+            .map(|level| super::ReasoningLevel {
+                id: level.to_owned(),
+                description: format!("{level} reasoning"),
+            })
+            .collect(),
+        default_reasoning_level: Some("low".to_owned()),
+        is_default: true,
+    }
+}
+
 #[async_trait]
 impl Harness for TestHarness {
     fn id(&self) -> &'static str {
@@ -39,6 +58,10 @@ impl Harness for TestHarness {
 
     fn display_name(&self) -> &'static str {
         "Test"
+    }
+
+    async fn list_models(&self, _: &std::path::Path) -> Result<super::ModelCatalog> {
+        Ok(self.model_catalog.clone().unwrap_or_default())
     }
 
     async fn list_threads(&self, _: &std::path::Path) -> Result<Vec<HarnessThread>> {
@@ -93,6 +116,10 @@ impl Harness for TestHarness {
     }
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle> {
+        self.started_settings
+            .lock()
+            .unwrap()
+            .push(request.settings.clone());
         self.started_threads
             .lock()
             .unwrap()

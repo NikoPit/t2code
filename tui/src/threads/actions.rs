@@ -9,7 +9,7 @@ use super::{ThreadAction, thread_title};
 
 impl Tui {
     pub(crate) fn is_thread_action_event(&self, event: &Event) -> bool {
-        if self.screen != Screen::Threads {
+        if self.screen != Screen::Threads || self.models.picker.is_some() {
             return false;
         }
         let Event::Key(key) = event else {
@@ -271,6 +271,9 @@ impl Tui {
             return;
         }
         match key.code {
+            KeyCode::Char('m') if key.modifiers.is_empty() => {
+                self.open_model_picker(crate::models::PickerTarget::NewThreads, harness);
+            }
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self
                 .threads

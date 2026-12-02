@@ -2,6 +2,8 @@ mod activity;
 mod error;
 mod events;
 mod items;
+mod models;
+mod native;
 mod run;
 mod session;
 mod threads;
@@ -13,7 +15,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use t2code_harness::{
-    Harness, HarnessThread, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage,
+    Harness, HarnessThread, ModelCatalog, RunEvent, RunHandle, RunOutcome, RunRequest,
+    ThreadMessage,
 };
 
 #[derive(Default)]
@@ -27,6 +30,12 @@ impl Harness for CodexHarness {
 
     fn display_name(&self) -> &'static str {
         "Codex"
+    }
+
+    async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog> {
+        models::list(working_dir)
+            .await
+            .map_err(|error| error::normalize(error).into())
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {

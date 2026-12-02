@@ -1,33 +1,22 @@
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use codex_codes::{
-    AppServerBuilder, ApprovalsReviewer, AskForApproval, AsyncClient,
-    CommandExecutionApprovalDecision, CommandExecutionRequestApprovalResponse,
-    FileChangeApprovalDecision, FileChangeRequestApprovalResponse, RequestId, SandboxMode,
-    ServerMessage, ThreadResumeParams, ThreadStartParams, TurnInterruptParams, TurnStartParams,
-    TurnSteerParams, UserInput,
+    ApprovalsReviewer, AskForApproval, AsyncClient, CommandExecutionApprovalDecision,
+    CommandExecutionRequestApprovalResponse, FileChangeApprovalDecision,
+    FileChangeRequestApprovalResponse, RequestId, SandboxMode, ServerMessage, ThreadResumeParams,
+    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnSteerParams, UserInput,
 };
-use tokio::time::timeout;
 
 use super::events::ApprovalKind;
-use t2code_harness::{ApprovalDecision, HarnessThread};
-
-pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) use super::native::{STARTUP_TIMEOUT, connect};
+use t2code_harness::{ApprovalDecision, HarnessThread, ModelSettings};
 
 #[derive(Debug)]
 pub(super) enum ResumeError {
     NoSavedRollout,
     Failed(anyhow::Error),
-}
-
-pub(super) async fn connect(directory: &Path) -> Result<AsyncClient> {
-    let builder = AppServerBuilder::new().working_directory(directory);
-    timeout(STARTUP_TIMEOUT, AsyncClient::start_with(builder))
-        .await
-        .context("Codex startup timed out")?
-        .context("could not connect to Codex; check that the CLI is installed and logged in")
 }
 
 pub(super) fn thread_params(directory: &Path) -> Result<ThreadStartParams> {
@@ -46,11 +35,43 @@ pub(super) fn thread_params(directory: &Path) -> Result<ThreadStartParams> {
     })
 }
 
+pub(super) fn configured_thread_params(
+    directory: &Path,
+    settings: &ModelSettings,
+) -> Result<ThreadStartParams> {
+    let mut params = thread_params(directory)?;
+    params.model = settings.model.clone();
+    if let Some(effort) = &settings.reasoning_effort {
+        params.config = Some(serde_json::json!({"model_reasoning_effort": effort}));
+    }
+    Ok(params)
+}
+
+pub(super) fn configured_turn_params(
+    thread_id: String,
+    prompt: String,
+    settings: &ModelSettings,
+) -> TurnStartParams {
+    TurnStartParams {
+        thread_id,
+        input: vec![UserInput::Text {
+            text: prompt,
+            text_elements: None,
+        }],
+        model: settings.model.clone(),
+        effort: settings
+            .reasoning_effort
+            .clone()
+            .map(codex_codes::ReasoningEffort),
+        ..Default::default()
+    }
+}
+
 #[async_trait]
 pub(super) trait CodexSession: Send {
     async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<HarnessThread>;
     async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError>;
-    async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String>;
+    async fn begin_turn(&mut self, params: TurnStartParams) -> Result<String>;
     async fn steer_turn(
         &mut self,
         thread_id: String,
@@ -101,19 +122,8 @@ impl CodexSession for AsyncClient {
         }
     }
 
-    async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {
-        let turn = AsyncClient::turn_start(
-            self,
-            &TurnStartParams {
-                thread_id,
-                input: vec![UserInput::Text {
-                    text: prompt,
-                    text_elements: None,
-                }],
-                ..Default::default()
-            },
-        )
-        .await?;
+    async fn begin_turn(&mut self, params: TurnStartParams) -> Result<String> {
+        let turn = AsyncClient::turn_start(self, &params).await?;
         Ok(turn.turn.id)
     }
 
@@ -199,6 +209,24 @@ impl CodexSession for AsyncClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_model_and_reasoning_reach_thread_and_turn_requests() {
+        let settings = ModelSettings {
+            model: Some("backend-model".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let thread = configured_thread_params(Path::new("/workspace"), &settings).unwrap();
+        assert_eq!(thread.model.as_deref(), Some("backend-model"));
+        assert_eq!(
+            thread.config,
+            Some(serde_json::json!({"model_reasoning_effort": "high"}))
+        );
+        let turn = configured_turn_params("saved-thread".to_owned(), "hello".to_owned(), &settings);
+        assert_eq!(turn.model.as_deref(), Some("backend-model"));
+        assert_eq!(turn.effort.unwrap().0, "high");
+        assert_eq!(turn.thread_id, "saved-thread");
+    }
 
     #[tokio::test]
     #[ignore = "requires Codex; creates a persistent test thread but sends no model request"]

@@ -1,5 +1,6 @@
 mod conversation;
 mod markdown;
+mod models;
 mod selection;
 mod status;
 mod threads;
@@ -44,6 +45,7 @@ struct Tui {
     harness_name: &'static str,
     threads: ThreadListView,
     conversation: ConversationView,
+    models: models::ModelsView,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -56,6 +58,7 @@ impl Tui {
             harness_name,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
+            models: models::ModelsView::default(),
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -107,6 +110,7 @@ impl Tui {
             }
             if is_copy_key(key.code, key.modifiers) {
                 if self.screen == Screen::Conversation
+                    && self.models.picker.is_none()
                     && let Some(text) = self.conversation.selection.borrow().text()
                 {
                     self.quit_deadline = None;
@@ -132,6 +136,7 @@ impl Tui {
                 return ControlFlow::Continue(());
             }
             if self.screen == Screen::Threads
+                && self.models.picker.is_none()
                 && key.code == KeyCode::Char('q')
                 && key.modifiers.is_empty()
             {
@@ -139,6 +144,10 @@ impl Tui {
             }
         }
 
+        if self.models.picker.is_some() {
+            self.handle_model_picker_event(event);
+            return ControlFlow::Continue(());
+        }
         match self.screen {
             Screen::Threads => self.handle_threads_event(event, harness).await,
             Screen::Conversation => self.handle_conversation_event(event, harness).await,
@@ -255,6 +264,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             ui.app.conversation(),
             ui.spinner_frame,
             ui.quit_deadline.is_some(),
+            ui.new_thread_footer(frame.area().width),
         ),
         Screen::Conversation => ui.conversation.draw(
             frame,
@@ -268,11 +278,13 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             ui.harness_name,
         ),
     }
+    ui.models.draw(frame, ui.quit_deadline.is_some());
 }
 
 enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
     ThreadsLoaded(Result<Vec<HarnessThread>>),
+    ModelsLoaded(PathBuf, Result<t2code_harness::ModelCatalog>),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
     QuitConfirmationExpired,
@@ -300,6 +312,7 @@ async fn run_terminal(
     harness: impl Harness,
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
+    ui.models.request = Some(ui.app.working_dir().to_path_buf());
     ui.app.load_state(&harness)?;
     terminal.draw(|frame| draw(frame, &ui))?;
     let mut thread_load = Some(Box::pin(load_threads(
@@ -307,6 +320,7 @@ async fn run_terminal(
         &harness,
     )));
     let mut initial_thread_load_pending = true;
+    let mut model_load = None;
     let mut input_events = EventStream::new();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -326,6 +340,9 @@ async fn run_terminal(
                     &harness,
                 )));
             }
+            if model_load.is_none() && let Some(working_dir) = ui.models.request.take() {
+                model_load = Some(Box::pin(models::load_models(working_dir, &harness)));
+            }
             terminal.draw(|frame| draw(frame, &ui))?;
 
             let event = tokio::select! {
@@ -338,10 +355,16 @@ async fn run_terminal(
                     RuntimeInput::ThreadsLoaded(result)
                 },
                 event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
+                result = async { model_load.as_mut().expect("model load is pending").await },
+                    if model_load.is_some() => RuntimeInput::ModelsLoaded(result.0, result.1),
                 _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
             };
 
             match event {
+                RuntimeInput::ModelsLoaded(working_dir, result) => {
+                    model_load = None;
+                    ui.apply_model_catalog_result(working_dir, result);
+                }
                 RuntimeInput::ThreadsLoaded(result) => {
                     initial_thread_load_pending = false;
                     thread_load = None;
@@ -1028,7 +1051,7 @@ mod tests {
             let hint_y = if screen == Screen::Conversation {
                 7
             } else {
-                11
+                10
             };
             assert!(row(hint_y).starts_with("Press Ctrl+C again to quit"));
             assert_eq!(buffer[(0, hint_y)].fg, Color::Yellow);

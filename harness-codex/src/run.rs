@@ -8,7 +8,10 @@ use tokio_util::sync::CancellationToken;
 use super::{
     error,
     events::{ApprovalKind, belongs_to_turn, normalize_approval, normalize_run_notification},
-    session::{CodexSession, ResumeError, STARTUP_TIMEOUT, connect, thread_params},
+    session::{
+        CodexSession, ResumeError, STARTUP_TIMEOUT, configured_thread_params as thread_params,
+        configured_turn_params as turn_params, connect,
+    },
 };
 use t2code_harness::{
     AgentStatus, ApprovalRequest, ApprovalResponse, FollowUpRequest, HarnessError, RunEvent,
@@ -89,7 +92,7 @@ async fn drive<C: CodexSession + ?Sized>(
         {
             Ok(Ok(())) => requested_thread_id.clone(),
             Ok(Err(ResumeError::NoSavedRollout)) => {
-                let params = thread_params(&request.working_dir)?;
+                let params = thread_params(&request.working_dir, &request.settings)?;
                 timeout(STARTUP_TIMEOUT, client.begin_thread(params))
                     .await
                     .context("Codex thread creation timed out")??
@@ -101,7 +104,7 @@ async fn drive<C: CodexSession + ?Sized>(
             Err(error) => return Err(error).context("Codex thread resume timed out"),
         }
     } else {
-        let params = thread_params(&request.working_dir)?;
+        let params = thread_params(&request.working_dir, &request.settings)?;
         let mut thread = timeout(STARTUP_TIMEOUT, client.begin_thread(params))
             .await
             .context("Codex thread creation timed out")??;
@@ -117,7 +120,11 @@ async fn drive<C: CodexSession + ?Sized>(
     }
     let turn_id = timeout(
         STARTUP_TIMEOUT,
-        client.begin_turn(thread_id.clone(), request.prompt),
+        client.begin_turn(turn_params(
+            thread_id.clone(),
+            request.prompt,
+            &request.settings,
+        )),
     )
     .await
     .context("Codex did not start the run in time")??;
@@ -253,7 +260,12 @@ mod tests {
             Ok(())
         }
 
-        async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {
+        async fn begin_turn(&mut self, params: codex_codes::TurnStartParams) -> Result<String> {
+            let thread_id = params.thread_id;
+            let prompt = match params.input.into_iter().next().unwrap() {
+                codex_codes::UserInput::Text { text, .. } => text,
+                _ => panic!("expected text input"),
+            };
             self.started_prompts.lock().await.push(prompt.clone());
             self.started_turn = Some((thread_id, prompt));
             if let Some(barrier) = &self.begin_turn_barrier {
@@ -342,6 +354,7 @@ mod tests {
             let error = run_with_session(
                 &mut client,
                 RunRequest {
+                    settings: Default::default(),
                     working_dir: directory.path().to_owned(),
                     thread_id: Some("thread-1".to_owned()),
                     prompt: "hello".to_owned(),
@@ -459,6 +472,7 @@ mod tests {
         let mut drive = Box::pin(drive(
             &mut client,
             RunRequest {
+                settings: Default::default(),
                 working_dir: directory.path().to_owned(),
                 thread_id: Some("thread-1".to_owned()),
                 prompt: "Run the tests".to_owned(),
@@ -571,6 +585,7 @@ mod tests {
         drive(
             &mut client,
             RunRequest {
+                settings: Default::default(),
                 working_dir: directory.path().to_owned(),
                 thread_id: Some("turnless-thread".to_owned()),
                 prompt: "hello".to_owned(),
@@ -634,6 +649,7 @@ mod tests {
         let mut run = Box::pin(drive(
             &mut client,
             RunRequest {
+                settings: Default::default(),
                 working_dir: directory.path().to_owned(),
                 thread_id: None,
                 prompt: "first prompt\nmore detail".to_owned(),
@@ -719,6 +735,7 @@ mod tests {
             run_with_session(
                 &mut first_client,
                 RunRequest {
+                    settings: Default::default(),
                     working_dir: directory.path().to_owned(),
                     thread_id: Some("thread-1".to_owned()),
                     prompt: "first prompt".to_owned(),
@@ -731,6 +748,7 @@ mod tests {
             run_with_session(
                 &mut second_client,
                 RunRequest {
+                    settings: Default::default(),
                     working_dir: directory.path().to_owned(),
                     thread_id: Some("thread-2".to_owned()),
                     prompt: "second prompt".to_owned(),
@@ -795,6 +813,7 @@ mod tests {
         let mut drive = Box::pin(drive(
             &mut client,
             RunRequest {
+                settings: Default::default(),
                 working_dir: directory.path().to_owned(),
                 thread_id: Some("thread-1".to_owned()),
                 prompt: "Run the tests".to_owned(),

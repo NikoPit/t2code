@@ -195,6 +195,13 @@ impl Tui {
 
     async fn submit_prompt(&mut self, harness: &impl Harness) {
         let prompt = self.conversation.input.lines().join("\n");
+        if prompt.trim() == "/model" {
+            if let Some(id) = self.app.conversation().focused_id() {
+                self.open_model_picker(crate::models::PickerTarget::Thread(id), harness);
+                self.conversation.clear_prompt();
+            }
+            return;
+        }
         if self.app.submit_prompt(prompt, harness).await {
             self.conversation.invalidate_transcript_cache();
             self.conversation.clear_prompt();

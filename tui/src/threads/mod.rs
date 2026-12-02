@@ -51,6 +51,7 @@ impl ThreadListView {
         conversations: &Conversation,
         spinner_frame: usize,
         quit_pending: bool,
+        new_thread_footer: Line<'static>,
     ) {
         let areas = Layout::default()
             .direction(Direction::Vertical)
@@ -58,6 +59,7 @@ impl ThreadListView {
                 Constraint::Length(1),
                 Constraint::Min(1),
                 Constraint::Length(u16::from(quit_pending || threads.status.is_some())),
+                Constraint::Length(1),
             ])
             .split(frame.area());
 
@@ -167,6 +169,7 @@ impl ThreadListView {
         if !quit_pending && let Some(status) = &threads.status {
             super::status::draw_thread(frame, areas[2], status, spinner_frame);
         }
+        frame.render_widget(Paragraph::new(new_thread_footer), areas[3]);
         if let Some(thread) = &self.pending_delete {
             let area = frame.area();
             draw_delete_confirmation(frame, area, thread);
@@ -453,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_screen_lists_threads_without_a_footer() {
+    fn thread_screen_lists_threads_and_the_defaults_for_new_threads() {
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         threads_mut(&mut ui.app).items.push(test_thread());
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
@@ -468,6 +471,8 @@ mod tests {
 
         assert!(text.contains("Threads"));
         assert!(text.contains("Test thread"));
+        assert!(text.contains("New threads: Test · default · default"));
+        assert!(text.contains("m change"));
         assert!(!text.contains("select"));
         assert!(!text.contains("enter open"));
         assert!(!text.contains("new thread"));
@@ -769,7 +774,7 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_y = 7;
+        let status_y = 6;
         let status_text = (0..80)
             .map(|x| buffer[(x, status_y)].symbol())
             .collect::<String>();
@@ -804,9 +809,9 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_text = (0..80).map(|x| buffer[(x, 7)].symbol()).collect::<String>();
+        let status_text = (0..80).map(|x| buffer[(x, 6)].symbol()).collect::<String>();
         assert!(status_text.starts_with("⠋ Opening Test thread"));
-        assert_eq!(buffer[(0, 7)].fg, Color::Cyan);
+        assert_eq!(buffer[(0, 6)].fg, Color::Cyan);
     }
 
     #[tokio::test]
@@ -823,7 +828,7 @@ mod tests {
         .unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_text = (0..80).map(|x| buffer[(x, 7)].symbol()).collect::<String>();
+        let status_text = (0..80).map(|x| buffer[(x, 6)].symbol()).collect::<String>();
         assert!(status_text.contains("Opening Test thread"));
         assert!(
             ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]

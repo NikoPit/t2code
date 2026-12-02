@@ -1,10 +1,12 @@
 mod error;
+mod models;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
 
 pub use error::HarnessError;
+pub use models::{HarnessModel, ModelCatalog, ModelSettings, ReasoningLevel};
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +21,8 @@ pub struct RunRequest {
     /// `None` asks the harness to create a persistent thread for this run.
     pub thread_id: Option<String>,
     pub prompt: String,
+    /// Settings for this turn. Follow-ups keep the active turn's settings.
+    pub settings: ModelSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +277,10 @@ pub trait Harness: Send + Sync {
 
     fn display_name(&self) -> &'static str {
         self.id()
+    }
+
+    async fn list_models(&self, _working_dir: &Path) -> Result<ModelCatalog> {
+        anyhow::bail!("{} does not support model discovery", self.display_name())
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>>;

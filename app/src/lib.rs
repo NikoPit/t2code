@@ -1,4 +1,5 @@
 pub mod conversation;
+mod models;
 pub mod threads;
 mod unread_thread_store;
 
@@ -7,12 +8,13 @@ pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
-use t2code_harness::Harness;
+use t2code_harness::{Harness, ModelSettings};
 
 pub struct App {
     working_dir: PathBuf,
     threads: threads::Threads,
     conversation: conversation::Conversation,
+    new_thread_settings: ModelSettings,
 }
 
 impl App {
@@ -21,6 +23,7 @@ impl App {
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
+            new_thread_settings: ModelSettings::default(),
         }
     }
 

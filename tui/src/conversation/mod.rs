@@ -8,7 +8,7 @@ use ratatui::{
 };
 use ratatui_textarea::TextArea;
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
-use t2code_harness::HarnessThread;
+use t2code_harness::{HarnessThread, ModelSettings};
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
@@ -155,6 +155,7 @@ impl ConversationView {
             working_dir,
             conversation.current_thread.as_ref(),
             harness_name,
+            &conversation.settings,
         );
     }
 
@@ -354,6 +355,7 @@ fn draw_footer(
     working_dir: &Path,
     thread: Option<&HarnessThread>,
     harness_name: &str,
+    settings: &ModelSettings,
 ) {
     let separator = Style::default().fg(Color::DarkGray);
     let value = Style::default().fg(Color::White);
@@ -368,7 +370,7 @@ fn draw_footer(
         .unwrap_or("New thread");
 
     let thread_name = thread_name.to_owned();
-    let details = harness_footer(thread, harness_name);
+    let details = harness_footer(thread, harness_name, settings);
     let details_width = details.len().saturating_add(1).min(usize::from(area.width)) as u16;
     let footer = Layout::default()
         .direction(Direction::Horizontal)
@@ -392,9 +394,19 @@ fn draw_footer(
     );
 }
 
-fn harness_footer(thread: Option<&HarnessThread>, harness_name: &str) -> String {
-    let model = thread.map_or("unknown", |thread| thread.model.as_str());
-    let reasoning_effort = thread.map_or("default", |thread| thread.reasoning_effort.as_str());
+fn harness_footer(
+    thread: Option<&HarnessThread>,
+    harness_name: &str,
+    settings: &ModelSettings,
+) -> String {
+    let model = settings
+        .model
+        .as_deref()
+        .unwrap_or_else(|| thread.map_or("default", |thread| thread.model.as_str()));
+    let reasoning_effort = settings
+        .reasoning_effort
+        .as_deref()
+        .unwrap_or_else(|| thread.map_or("default", |thread| thread.reasoning_effort.as_str()));
     format!("{harness_name} {model} {reasoning_effort}")
 }
 
@@ -467,7 +479,16 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, Some(&thread), "Codex"))
+            .draw(|frame| {
+                draw_footer(
+                    frame,
+                    frame.area(),
+                    &working_dir,
+                    Some(&thread),
+                    "Codex",
+                    &ModelSettings::default(),
+                )
+            })
             .unwrap();
 
         let text = terminal
@@ -507,7 +528,16 @@ mod tests {
         let working_dir = std::path::PathBuf::from(home).join("projects/t2code");
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, None, "Codex"))
+            .draw(|frame| {
+                draw_footer(
+                    frame,
+                    frame.area(),
+                    &working_dir,
+                    None,
+                    "Codex",
+                    &ModelSettings::default(),
+                )
+            })
             .unwrap();
 
         let text = terminal

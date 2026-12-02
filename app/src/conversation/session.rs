@@ -4,8 +4,8 @@ use std::{
 };
 
 use t2code_harness::{
-    AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, RunEvent, RunHandle,
-    RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
+    AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, ModelSettings,
+    RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
 use super::{PendingFollowUp, TranscriptContent, TranscriptEntry};
@@ -14,6 +14,7 @@ pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
     pub(crate) pending_listing: bool,
     pub current_thread: Option<HarnessThread>,
+    pub settings: ModelSettings,
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
     pub active_run: Option<RunHandle>,
@@ -28,6 +29,7 @@ impl ThreadSession {
             thread_id_aliases: HashSet::new(),
             pending_listing: false,
             current_thread: None,
+            settings: ModelSettings::default(),
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
             active_run: None,
@@ -287,6 +289,7 @@ impl ThreadSession {
                 working_dir,
                 thread_id,
                 prompt,
+                settings: self.settings.clone(),
             })
             .await
         {
