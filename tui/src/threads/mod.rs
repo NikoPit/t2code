@@ -173,15 +173,34 @@ impl ThreadListView {
         if quit_pending {
             super::status::draw_quit_confirmation(frame, areas[2]);
         }
-        let mode = match app.worktree_mode() {
-            WorktreeMode::Unavailable => "Worktree: unavailable",
-            WorktreeMode::Off => "Worktree: off [w]",
-            WorktreeMode::On => "Worktree: on [w]",
+        let muted = Style::default().fg(Color::DarkGray);
+        let label = Style::default().fg(Color::Gray);
+        let emphasis = Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD);
+        let (state, style) = match app.worktree_mode() {
+            WorktreeMode::Unavailable => ("unavailable", muted),
+            WorktreeMode::Off => ("off", label),
+            WorktreeMode::On => ("on", emphasis),
         };
+        let mut worktree = vec![
+            Span::styled("Worktree: ", label),
+            Span::styled(state, style),
+        ];
+        if app.worktree_mode() != WorktreeMode::Unavailable {
+            worktree.extend([
+                Span::styled(" [", muted),
+                Span::styled("w", emphasis),
+                Span::styled("]", muted),
+            ]);
+        }
         super::footer::draw(
             frame,
             areas[3],
-            [mode.to_owned(), display_path(app.working_dir())],
+            [
+                Line::from(worktree),
+                Line::from(Span::styled(display_path(app.working_dir()), label)),
+            ],
         );
         if let Some(thread) = &self.pending_delete {
             let area = frame.area();
