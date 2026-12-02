@@ -1,4 +1,4 @@
-use std::{cell::RefCell, path::Path, sync::LazyLock};
+use std::{cell::RefCell, path::Path, rc::Rc, sync::LazyLock};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::{
@@ -32,9 +32,17 @@ pub(super) struct ConversationView {
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
+    transcript_cache: RefCell<TranscriptRenderCache>,
     prompt_history: Vec<String>,
     prompt_history_index: Option<usize>,
     prompt_history_draft: Option<String>,
+}
+
+#[derive(Default)]
+struct TranscriptRenderCache {
+    key: Option<(u16, bool)>,
+    lines: Rc<[Line<'static>]>,
+    content_starts: Rc<[usize]>,
 }
 
 impl Default for ConversationView {
@@ -44,6 +52,7 @@ impl Default for ConversationView {
             history_scroll: 0,
             full_activity_details: false,
             selection: RefCell::default(),
+            transcript_cache: RefCell::default(),
             prompt_history: Vec::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
@@ -68,6 +77,10 @@ impl ConversationView {
 
     pub(super) fn toggle_activity_details(&mut self) {
         self.full_activity_details = !self.full_activity_details;
+    }
+
+    pub(super) fn invalidate_transcript_cache(&self) {
+        self.transcript_cache.borrow_mut().key = None;
     }
 
     pub(super) fn scroll_history_lines(&mut self, lines: i16) {
@@ -190,69 +203,95 @@ impl ConversationView {
         area: Rect,
         conversation: &ThreadSession,
     ) {
-        let mut lines = Vec::new();
-        let mut content_starts = Vec::new();
-        for entry in &conversation.transcript {
-            let (text, marker, text_style) = match &entry.content {
-                TranscriptContent::User { text } => (
-                    text.as_str(),
-                    Some((
-                        "▎ ",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-                TranscriptContent::Assistant { text } => {
-                    lines.extend(super::markdown::render(
-                        text,
-                        area.width,
-                        Style::default().fg(Color::White),
-                    ));
-                    content_starts.resize(lines.len(), 2);
-                    lines.push(Line::default());
-                    content_starts.push(0);
-                    continue;
-                }
-                TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
-                TranscriptContent::Activity(activity) => {
-                    lines.extend(render_activity(
-                        activity,
-                        area.width,
-                        self.full_activity_details,
-                    ));
-                    content_starts.resize(lines.len(), 0);
-                    lines.push(Line::default());
-                    content_starts.push(0);
-                    continue;
-                }
-            };
-
-            let text = strip_ansi_escapes::strip_str(text);
-            let indent = marker.map_or("", |(marker, _)| marker);
-            for text_line in text.lines() {
-                for wrapped_line in wrap_with_indent(text_line, area.width, indent, indent) {
-                    let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
-                    let mut spans = Vec::new();
-                    if let Some((marker, style)) = marker {
-                        spans.push(Span::styled(marker, style));
-                    }
-                    spans.push(Span::styled(content.to_owned(), text_style));
-                    lines.push(Line::from(spans));
-                    content_starts.push(UnicodeWidthStr::width(indent));
-                }
-            }
-            lines.push(Line::default());
-            content_starts.push(0);
+        let key = (area.width, self.full_activity_details);
+        let mut cache = self.transcript_cache.borrow_mut();
+        if cache.key != Some(key) {
+            let (lines, content_starts) =
+                render_transcript(conversation, area.width, self.full_activity_details);
+            cache.lines = Rc::from(lines);
+            cache.content_starts = Rc::from(content_starts);
+            cache.key = Some(key);
         }
+
         let mut selection = self.selection.borrow_mut();
-        let scroll = selection.update(&lines, area, self.history_scroll);
-        selection.set_content_starts(content_starts);
-        let paragraph = Paragraph::new(Text::from(lines));
-        frame.render_widget(paragraph.scroll((scroll, 0)), area);
+        let scroll = selection.update_rendered(
+            Rc::clone(&cache.lines),
+            Rc::clone(&cache.content_starts),
+            area,
+            self.history_scroll,
+        );
+        let visible_lines = cache
+            .lines
+            .iter()
+            .skip(usize::from(scroll))
+            .take(usize::from(area.height))
+            .cloned()
+            .collect::<Vec<_>>();
+        drop(cache);
+
+        frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
         selection.highlight(frame);
     }
+}
+
+fn render_transcript(
+    conversation: &ThreadSession,
+    width: u16,
+    full_activity_details: bool,
+) -> (Vec<Line<'static>>, Vec<usize>) {
+    let mut lines = Vec::new();
+    let mut content_starts = Vec::new();
+    for entry in &conversation.transcript {
+        let (text, marker, text_style) = match &entry.content {
+            TranscriptContent::User { text } => (
+                text.as_str(),
+                Some((
+                    "▎ ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            TranscriptContent::Assistant { text } => {
+                lines.extend(super::markdown::render(
+                    text,
+                    width,
+                    Style::default().fg(Color::White),
+                ));
+                content_starts.resize(lines.len(), 2);
+                lines.push(Line::default());
+                content_starts.push(0);
+                continue;
+            }
+            TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
+            TranscriptContent::Activity(activity) => {
+                lines.extend(render_activity(activity, width, full_activity_details));
+                content_starts.resize(lines.len(), 0);
+                lines.push(Line::default());
+                content_starts.push(0);
+                continue;
+            }
+        };
+
+        let text = strip_ansi_escapes::strip_str(text);
+        let indent = marker.map_or("", |(marker, _)| marker);
+        for text_line in text.lines() {
+            for wrapped_line in wrap_with_indent(text_line, width, indent, indent) {
+                let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
+                let mut spans = Vec::new();
+                if let Some((marker, style)) = marker {
+                    spans.push(Span::styled(marker, style));
+                }
+                spans.push(Span::styled(content.to_owned(), text_style));
+                lines.push(Line::from(spans));
+                content_starts.push(UnicodeWidthStr::width(indent));
+            }
+        }
+        lines.push(Line::default());
+        content_starts.push(0);
+    }
+    (lines, content_starts)
 }
 
 impl Tui {
@@ -443,6 +482,7 @@ impl Tui {
     async fn submit_prompt(&mut self, harness: &impl Harness) {
         let prompt = self.conversation.input.lines().join("\n");
         if self.app.submit_prompt(prompt, harness).await {
+            self.conversation.invalidate_transcript_cache();
             self.conversation.clear_prompt();
         }
     }

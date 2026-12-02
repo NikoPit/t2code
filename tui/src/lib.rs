@@ -170,7 +170,8 @@ impl Tui {
         } else {
             None
         };
-        if self.app.conversation.focused_id() == Some(update.session_id)
+        let focused_session = self.app.conversation.focused_id() == Some(update.session_id);
+        let transcript_changed = focused_session
             && matches!(
                 &update.event,
                 Some(
@@ -180,9 +181,11 @@ impl Tui {
                         | RunEvent::FollowUpAccepted { .. }
                         | RunEvent::ApprovalRequired(_)
                 )
-            )
-            && !self.conversation.selection.borrow().active()
-        {
+            );
+        if transcript_changed {
+            self.conversation.invalidate_transcript_cache();
+        }
+        if transcript_changed && !self.conversation.selection.borrow().active() {
             self.conversation.history_scroll = 0;
         }
         self.app
@@ -412,6 +415,33 @@ mod tests {
             KeyModifiers::SUPER | KeyModifiers::SHIFT
         ));
         assert!(!is_copy_key(KeyCode::Char('c'), KeyModifiers::ALT));
+    }
+
+    #[test]
+    fn transcript_cache_refreshes_after_assistant_text_arrives() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut ui = conversation_ui();
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::AssistantTextDelta {
+                item_id: "answer".to_owned(),
+                delta: "New answer".to_owned(),
+            },
+        );
+        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("New answer"));
     }
 
     #[tokio::test]

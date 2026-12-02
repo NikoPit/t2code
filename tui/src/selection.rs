@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{layout::Rect, style::Modifier, text::Line};
 use unicode_segmentation::UnicodeSegmentation;
@@ -11,8 +13,8 @@ struct Position {
 
 #[derive(Default)]
 pub(super) struct Selection {
-    lines: Vec<String>,
-    content_starts: Vec<usize>,
+    lines: Rc<[Line<'static>]>,
+    content_starts: Rc<[usize]>,
     area: Rect,
     scroll: usize,
     anchor: Option<Position>,
@@ -33,16 +35,34 @@ impl Selection {
         self.anchor.is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn set_content_starts(&mut self, content_starts: Vec<usize>) {
-        self.content_starts = content_starts;
+        self.content_starts = Rc::from(content_starts);
     }
 
     /// Keep document coordinates stable while output arrives or the viewport scrolls.
+    #[cfg(test)]
     pub(super) fn update(&mut self, lines: &[Line<'_>], area: Rect, history_scroll: u16) -> u16 {
-        let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        let lines = Rc::from(
+            lines
+                .iter()
+                .map(|line| Line::from(line.to_string()))
+                .collect::<Vec<_>>(),
+        );
+        self.update_rendered(lines, Rc::clone(&self.content_starts), area, history_scroll)
+    }
+
+    pub(super) fn update_rendered(
+        &mut self,
+        lines: Rc<[Line<'static>]>,
+        content_starts: Rc<[usize]>,
+        area: Rect,
+        history_scroll: u16,
+    ) -> u16 {
         if let Some((_, end)) = self.range()
             && (area.width != self.area.width
-                || lines.get(..=end.row) != self.lines.get(..=end.row))
+                || (!Rc::ptr_eq(&lines, &self.lines)
+                    && lines.get(..=end.row) != self.lines.get(..=end.row)))
         {
             // Reflow or an edit before the selection invalidates its coordinates.
             self.clear();
@@ -55,6 +75,7 @@ impl Selection {
         };
         self.scroll = scroll.min(max_scroll).min(usize::from(u16::MAX));
         self.lines = lines;
+        self.content_starts = content_starts;
         self.area = area;
         if self.dragging
             && let Some((x, y)) = self.pointer
@@ -129,6 +150,7 @@ impl Selection {
         };
         // Role markers are part of the rendered line but should never be selected.
         if let Some(line) = self.lines.get(row) {
+            let line = line.to_string();
             let marker_width = ["• ", "▎ "]
                 .into_iter()
                 .find(|marker| line.starts_with(marker))
@@ -147,7 +169,7 @@ impl Selection {
         let mut selected = Vec::new();
         for row in start.row..=end.row {
             let (left, right) = self.columns(row)?;
-            let line = self.lines.get(row)?;
+            let line = self.lines.get(row)?.to_string();
             if left >= right {
                 continue;
             }
@@ -178,6 +200,7 @@ impl Selection {
             let Some(line) = self.lines.get(row) else {
                 continue;
             };
+            let line = line.to_string();
             let mut column = 0;
             for grapheme in line.graphemes(true) {
                 let width = grapheme.width();
