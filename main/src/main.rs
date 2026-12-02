@@ -10,6 +10,10 @@ struct Args {
     /// Project directory for the agent.
     #[arg(short = 'C', long, default_value = ".")]
     directory: PathBuf,
+
+    /// Codex ACP adapter executable.
+    #[arg(long, value_name = "PATH", default_value = "codex-acp")]
+    codex_acp: String,
 }
 
 #[tokio::main]
@@ -22,5 +26,6 @@ async fn main() -> anyhow::Result<()> {
         "{} is not a directory",
         directory.display()
     );
-    t2code_tui::run(directory, CodexHarness).await
+    let harness = CodexHarness::with_command(args.codex_acp, std::iter::empty::<String>());
+    t2code_tui::run(directory, harness).await
 }

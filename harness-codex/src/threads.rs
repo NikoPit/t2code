@@ -7,15 +7,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use codex_codes::{
     AsyncClient, ModelListParams, ModelListResponse, SortDirection, Thread, ThreadDeleteParams,
-    ThreadItemsListCursor, ThreadItemsListParams, ThreadItemsListResponse, ThreadListParams,
-    ThreadListResponse, ThreadResumeParams, ThreadSortKey,
+    ThreadListParams, ThreadListResponse, ThreadSortKey,
 };
 use tokio::time::timeout;
 
-use t2code_harness::{HarnessThread, ThreadMessage};
+use t2code_harness::HarnessThread;
 
-use super::items::normalize_history_item;
-use super::session::{STARTUP_TIMEOUT, connect, thread_params};
+use super::native::{STARTUP_TIMEOUT, connect};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const PAGE_SIZE: i64 = 100;
@@ -83,36 +81,6 @@ async fn list_with_client(client: &mut AsyncClient) -> Result<Vec<HarnessThread>
         .collect())
 }
 
-pub(super) async fn create(working_dir: &Path) -> Result<HarnessThread> {
-    let mut client = connect(working_dir).await?;
-    let result = async {
-        let params = thread_params(working_dir)?;
-        let response = timeout(STARTUP_TIMEOUT, client.thread_start(&params))
-            .await
-            .context("Codex thread creation timed out")??;
-        let model_provider = response.model_provider.clone();
-        let mut summary = to_summary(response.thread, Some(working_dir));
-        if summary.model == "unknown" && !response.model.trim().is_empty() {
-            summary.model = response.model;
-        }
-        let provider = (!model_provider.is_empty()).then_some(model_provider);
-        if let Ok(display_names) = model_display_names(&mut client, provider).await {
-            summary.model = display_model_name(&summary.model, &display_names);
-        }
-        if summary.reasoning_effort == "default" {
-            summary.reasoning_effort = response
-                .reasoning_effort
-                .map(|effort| effort.0)
-                .filter(|effort| !effort.trim().is_empty())
-                .unwrap_or_else(|| "default".to_owned());
-        }
-        Ok(summary)
-    }
-    .await;
-    let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
-    result
-}
-
 pub(super) async fn delete(working_dir: &Path, thread_id: &str) -> Result<()> {
     let mut client = connect(working_dir).await?;
     let result = async {
@@ -176,63 +144,6 @@ fn display_model_name(model_id: &str, display_names: &HashMap<String, String>) -
         .unwrap_or_else(|| model_id.to_owned())
 }
 
-pub(super) async fn load(working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
-    let mut client = connect(working_dir).await?;
-    let result = async {
-        timeout(
-            STARTUP_TIMEOUT,
-            client.thread_resume(&ThreadResumeParams {
-                thread_id: thread_id.to_owned(),
-                ..Default::default()
-            }),
-        )
-        .await
-        .context("Codex thread loading timed out")??;
-
-        let mut messages = Vec::new();
-        let mut cursor = None;
-        let mut seen_cursors = HashSet::new();
-        loop {
-            let page = list_items(&mut client, thread_id, cursor.take()).await?;
-            messages.extend(
-                page.data
-                    .into_iter()
-                    .flat_map(|entry| normalize_history_item(entry.item)),
-            );
-            match page.next_cursor {
-                Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
-                    cursor = Some(next_cursor);
-                }
-                Some(_) => bail!("Codex returned a repeated thread-history cursor"),
-                None => break,
-            }
-        }
-        Ok(messages)
-    }
-    .await;
-    let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
-    result
-}
-
-async fn list_items(
-    client: &mut AsyncClient,
-    thread_id: &str,
-    cursor: Option<String>,
-) -> Result<ThreadItemsListResponse> {
-    let response = timeout(
-        STARTUP_TIMEOUT,
-        client.thread_items_list(&ThreadItemsListParams {
-            cursor: cursor.map(ThreadItemsListCursor::Opaque),
-            limit: Some(PAGE_SIZE as u32),
-            thread_id: thread_id.to_owned(),
-            ..Default::default()
-        }),
-    )
-    .await
-    .context("Codex thread history loading timed out")??;
-    Ok(response)
-}
-
 fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThread {
     HarnessThread {
         id: thread.id,
@@ -259,14 +170,7 @@ fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_codes::{
-        CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, ReasoningEffort, Thread,
-        ThreadItem, ThreadItemPayload, UserInput,
-    };
-    use t2code_harness::{
-        ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
-        ThreadMessageContent,
-    };
+    use codex_codes::{ReasoningEffort, Thread};
 
     #[test]
     fn thread_summary_keeps_its_working_directory() {
@@ -313,268 +217,5 @@ mod tests {
             display_model_name("custom-model", &display_names),
             "custom-model"
         );
-    }
-
-    #[test]
-    fn maps_saved_user_and_agent_messages_to_transcript_entries() {
-        let user = normalize_history_item(ThreadItem::from(ThreadItemPayload::UserMessage {
-            client_id: None,
-            content: vec![
-                UserInput::Text {
-                    text: "first ".to_owned(),
-                    text_elements: None,
-                },
-                UserInput::Text {
-                    text: "prompt".to_owned(),
-                    text_elements: None,
-                },
-            ],
-            id: "user-1".to_owned(),
-        }))
-        .pop()
-        .unwrap();
-        assert_eq!(
-            user.content,
-            ThreadMessageContent::User {
-                text: "first prompt".to_owned()
-            }
-        );
-
-        let assistant = normalize_history_item(ThreadItem::from(ThreadItemPayload::AgentMessage {
-            delivery: None,
-            id: "assistant-1".to_owned(),
-            memory_citation: None,
-            moderation: None,
-            phase: None,
-            questions: None,
-            text: "answer".to_owned(),
-        }))
-        .pop()
-        .unwrap();
-        assert_eq!(
-            assistant.content,
-            ThreadMessageContent::Assistant {
-                text: "answer".to_owned()
-            }
-        );
-    }
-
-    #[test]
-    fn keeps_saved_command_input_and_output_separate() {
-        let message =
-            normalize_history_item(ThreadItem::from(ThreadItemPayload::CommandExecution {
-                aggregated_output: Some("first\nsecond".to_owned()),
-                command: "cargo test --all".to_owned(),
-                command_actions: Vec::new(),
-                cwd: serde_json::Value::Null,
-                duration_ms: None,
-                exit_code: Some(0),
-                id: "tool-1".to_owned(),
-                plugin_id: None,
-                process_id: None,
-                script_path: None,
-                source: None,
-                status: CommandExecutionStatus::Completed,
-            }))
-            .pop()
-            .unwrap();
-
-        assert_eq!(
-            message.content,
-            ThreadMessageContent::Activity(AgentActivity {
-                status: Some(ActivityStatus::Completed),
-                kind: AgentActivityKind::CommandExecution {
-                    command: "cargo test --all".to_owned(),
-                    display_command: None,
-                    output: Some("first\nsecond".to_owned()),
-                    exit_code: Some(0),
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn preserves_original_commands_and_derives_display_for_history() {
-        let command = "/bin/zsh -lc 'cargo test --all'";
-        let item = serde_json::from_value::<ThreadItem>(serde_json::json!({
-            "id": "tool-1",
-            "type": "commandExecution",
-            "command": command,
-            "commandActions": [],
-            "cwd": null,
-            "status": "completed"
-        }))
-        .unwrap();
-        let message = normalize_history_item(item).pop().unwrap();
-
-        assert!(matches!(
-            message.content,
-            ThreadMessageContent::Activity(AgentActivity {
-                kind: AgentActivityKind::CommandExecution {
-                    command: original,
-                    display_command: Some(display),
-                    ..
-                },
-                ..
-            }) if original == command && display == "cargo test --all"
-        ));
-    }
-
-    #[test]
-    fn maps_saved_file_changes_to_structured_edits() {
-        let item = ThreadItem::from(ThreadItemPayload::FileChange {
-            changes: vec![
-                codex_codes::FileUpdateChange {
-                    path: "src/new.rs".to_owned(),
-                    kind: PatchChangeKind::Add,
-                    diff: "+fn main() {}".to_owned(),
-                },
-                codex_codes::FileUpdateChange {
-                    path: "src/old.rs".to_owned(),
-                    kind: PatchChangeKind::Update {
-                        move_path: Some("src/renamed.rs".to_owned()),
-                    },
-                    diff: String::new(),
-                },
-                codex_codes::FileUpdateChange {
-                    path: "src/removed.rs".to_owned(),
-                    kind: PatchChangeKind::Delete,
-                    diff: "-old".to_owned(),
-                },
-            ],
-            id: "file-change-1".to_owned(),
-            status: PatchApplyStatus::Declined,
-        });
-        let live_events = super::super::events::normalize_notification(
-            codex_codes::Notification::from_envelope(
-                "item/completed",
-                Some(serde_json::json!({"item": item})),
-            )
-            .unwrap(),
-        );
-        let messages = normalize_history_item(item);
-        let live_messages = live_events
-            .into_iter()
-            .map(|event| match event {
-                t2code_harness::RunEvent::Activity { item_id, activity } => ThreadMessage {
-                    id: item_id,
-                    content: ThreadMessageContent::Activity(activity),
-                },
-                other => panic!("unexpected event: {other:?}"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(messages, live_messages);
-
-        assert_eq!(
-            messages,
-            vec![
-                FileChange {
-                    path: "src/new.rs".to_owned(),
-                    kind: FileChangeKind::Added,
-                    diff: "+fn main() {}".to_owned(),
-                },
-                FileChange {
-                    path: "src/old.rs".to_owned(),
-                    kind: FileChangeKind::Renamed {
-                        to: "src/renamed.rs".to_owned(),
-                    },
-                    diff: String::new(),
-                },
-                FileChange {
-                    path: "src/removed.rs".to_owned(),
-                    kind: FileChangeKind::Deleted,
-                    diff: "-old".to_owned(),
-                },
-            ]
-            .into_iter()
-            .map(|change| ThreadMessage {
-                id: format!("file-change-1:file:{}", change.path),
-                content: ThreadMessageContent::Activity(AgentActivity {
-                    status: Some(ActivityStatus::Denied),
-                    kind: AgentActivityKind::FileChange { change },
-                }),
-            })
-            .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn maps_saved_mcp_results_and_errors_to_activity_output() {
-        let result_item = serde_json::from_value::<ThreadItem>(serde_json::json!({
-            "id": "mcp-result",
-            "type": "mcpToolCall",
-            "server": "docs",
-            "tool": "search",
-            "arguments": {"query": "rust enum"},
-            "status": "completed",
-            "result": {
-                "content": [
-                    {"type": "text", "text": "first result"},
-                    {"type": "text", "text": "second result"}
-                ],
-                "structuredContent": {}
-            }
-        }))
-        .unwrap();
-        let result = normalize_history_item(result_item).pop().unwrap();
-        assert_eq!(
-            result.content,
-            ThreadMessageContent::Activity(AgentActivity {
-                status: Some(ActivityStatus::Completed),
-                kind: AgentActivityKind::McpCall {
-                    server: "docs".to_owned(),
-                    tool: "search".to_owned(),
-                    input: serde_json::json!({"query": "rust enum"}),
-                    output: Some("first result\nsecond result".to_owned()),
-                },
-            })
-        );
-
-        let error_item = serde_json::from_value::<ThreadItem>(serde_json::json!({
-            "id": "mcp-error",
-            "type": "mcpToolCall",
-            "server": "docs",
-            "tool": "search",
-            "arguments": null,
-            "status": "failed",
-            "error": {"message": "server unavailable"}
-        }))
-        .unwrap();
-        let error = normalize_history_item(error_item).pop().unwrap();
-        assert!(matches!(
-            error.content,
-            ThreadMessageContent::Activity(AgentActivity {
-                status: Some(ActivityStatus::Failed),
-                kind: AgentActivityKind::McpCall {
-                    output: Some(output), ..
-                },
-            }) if output == "server unavailable"
-        ));
-    }
-
-    #[test]
-    fn omits_empty_messages_and_nonconversational_history_items() {
-        let empty_message = ThreadItem::from(ThreadItemPayload::AgentMessage {
-            delivery: None,
-            id: "empty-message".to_owned(),
-            memory_citation: None,
-            moderation: None,
-            phase: None,
-            questions: None,
-            text: String::new(),
-        });
-        let plan = ThreadItem::from(ThreadItemPayload::Plan {
-            id: "plan-1".to_owned(),
-            text: "Internal plan".to_owned(),
-        });
-        let empty_patch = ThreadItem::from(ThreadItemPayload::FileChange {
-            id: "empty-patch".to_owned(),
-            changes: Vec::new(),
-            status: PatchApplyStatus::Completed,
-        });
-
-        assert!(normalize_history_item(empty_message).is_empty());
-        assert!(normalize_history_item(plan).is_empty());
-        assert!(normalize_history_item(empty_patch).is_empty());
     }
 }

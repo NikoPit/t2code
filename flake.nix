@@ -31,6 +31,7 @@
                 ./Cargo.lock
                 ./main
                 ./harness
+                ./harness-acp
                 ./harness-codex
                 ./app
                 ./tui
