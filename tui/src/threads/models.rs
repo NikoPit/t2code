@@ -246,6 +246,12 @@ impl ModelPickerView {
             },
             _ => return,
         };
+        if matches!(code, KeyCode::Left | KeyCode::Char('h')) {
+            if matches!(self.stage, Some(Stage::Efforts { .. })) {
+                self.go_back();
+            }
+            return;
+        }
         if code == KeyCode::Char('/') {
             self.search_mut().active = true;
             return;
@@ -681,7 +687,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn escape_and_control_c_cancel_the_current_page_and_other_back_keys_are_ignored() {
+    async fn picker_back_keys_return_to_models_and_cancel_keys_close_the_current_page() {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
         let previous = ui.app.new_thread_settings().clone();
@@ -691,13 +697,18 @@ mod tests {
                 if effort_page {
                     dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
                 }
-                for code in [
-                    KeyCode::Left,
-                    KeyCode::Right,
-                    KeyCode::Char('h'),
-                    KeyCode::Char('l'),
-                    KeyCode::Char('q'),
-                ] {
+                for back in [KeyCode::Left, KeyCode::Char('h')] {
+                    dispatch(&mut ui, key(back), &harness).await;
+                    assert!(matches!(
+                        ui.threads.models.stage,
+                        Some(Stage::Models { .. })
+                    ));
+                    assert_eq!(*ui.app.new_thread_settings(), previous);
+                    if effort_page {
+                        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+                    }
+                }
+                for code in [KeyCode::Right, KeyCode::Char('l'), KeyCode::Char('q')] {
                     dispatch(&mut ui, key(code), &harness).await;
                     assert!(ui.threads.models.is_open());
                     assert_eq!(
