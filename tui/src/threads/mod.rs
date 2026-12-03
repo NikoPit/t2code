@@ -175,6 +175,8 @@ impl ThreadListView {
         }
         let muted = Style::default().fg(Color::DarkGray);
         let label = Style::default().fg(Color::Gray);
+        let shortcut = Style::default().fg(Color::Gray);
+        let shortcut_key = shortcut.add_modifier(Modifier::BOLD);
         let emphasis = Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD);
@@ -183,15 +185,12 @@ impl ThreadListView {
             WorktreeMode::Off => ("off", label),
             WorktreeMode::On => ("on", emphasis),
         };
-        let mut worktree = vec![
-            Span::styled("Worktree ", label),
-            Span::styled(state, style),
-        ];
+        let mut worktree = vec![Span::styled("Worktree ", label), Span::styled(state, style)];
         if app.worktree_mode() != WorktreeMode::Unavailable {
             worktree.extend([
-                Span::styled(" [", muted),
-                Span::styled("w", emphasis),
-                Span::styled("]", muted),
+                Span::styled(" [", shortcut),
+                Span::styled("w", shortcut_key),
+                Span::styled("]", shortcut),
             ]);
         }
         super::footer::draw(
@@ -295,6 +294,13 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
         assert!(footer.starts_with(" Worktree on [w]"));
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(13, 5)].fg, Color::Gray);
+        assert!(!buffer[(13, 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(14, 5)].fg, Color::Gray);
+        assert!(buffer[(14, 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(15, 5)].fg, Color::Gray);
+        assert!(!buffer[(15, 5)].modifier.contains(Modifier::BOLD));
 
         for event in [
             Event::Key(crossterm::event::KeyEvent::new(
