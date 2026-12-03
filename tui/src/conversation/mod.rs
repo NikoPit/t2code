@@ -623,10 +623,13 @@ mod tests {
             ("allow", 'y', ApprovalDecision::Allow),
             ("deny", 'n', ApprovalDecision::Deny),
         ] {
+            ui.conversation.history_scroll = 5;
             ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: id.to_owned(),
                 description: "cargo test".to_owned(),
             })));
+            assert_eq!(ui.conversation.history_scroll, 5);
+            dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
             dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
             dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
@@ -634,15 +637,13 @@ mod tests {
             dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
             assert_eq!(ui.conversation.history_scroll, 0);
             assert_eq!(ui.conversation.input.lines(), &[""]);
-            assert_eq!(
-                ui.app
-                    .conversation()
-                    .focused_session()
-                    .expect("thread is open")
-                    .approvals
-                    .len(),
-                1
-            );
+            let session = ui
+                .app
+                .conversation()
+                .focused_session()
+                .expect("thread is open");
+            assert_eq!(session.approvals.len(), 1);
+            assert!(session.transcript.is_empty());
 
             dispatch(&mut ui, key(KeyCode::Char(answer)), &harness).await;
             let response = responses.try_recv().unwrap();
@@ -652,14 +653,13 @@ mod tests {
                 (ApprovalDecision::Allow, ApprovalDecision::Allow)
                     | (ApprovalDecision::Deny, ApprovalDecision::Deny)
             ));
-            assert!(
-                ui.app
-                    .conversation()
-                    .focused_session()
-                    .expect("thread is open")
-                    .approvals
-                    .is_empty()
-            );
+            let session = ui
+                .app
+                .conversation()
+                .focused_session()
+                .expect("thread is open");
+            assert!(session.approvals.is_empty());
+            assert!(session.transcript.is_empty());
             assert_eq!(ui.screen, Screen::Conversation);
         }
 
@@ -1005,7 +1005,8 @@ mod tests {
                     .iter()
                     .map(|cell| cell.symbol())
                     .collect::<String>();
-                assert!(text.contains("cargo test"));
+                assert_eq!(text.matches("cargo test").count(), 1);
+                assert!(!text.contains("Approval requested:"));
                 assert!(text.contains("Allow once?"));
                 assert!(!text.contains("Run output"));
                 assert!(!text.contains("t2code"));

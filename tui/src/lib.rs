@@ -184,7 +184,6 @@ impl Tui {
                         | RunEvent::AssistantMessage { .. }
                         | RunEvent::Activity { .. }
                         | RunEvent::FollowUpAccepted { .. }
-                        | RunEvent::ApprovalRequired(_)
                 )
             );
         if transcript_changed {

@@ -154,12 +154,6 @@ impl ThreadSession {
             }
             RunEvent::ApprovalRequired(request) => {
                 self.status = Some(AgentStatus::WaitingForApproval);
-                self.push_entry(TranscriptEntry {
-                    id: format!("approval-{}", request.id),
-                    content: TranscriptContent::System {
-                        text: format!("Approval requested:\n{}", request.description),
-                    },
-                });
                 self.approvals.push_back(request);
             }
             RunEvent::ApprovalResolved { id } => {
