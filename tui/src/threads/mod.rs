@@ -118,7 +118,9 @@ impl ThreadListView {
                 let marker = if selected { "› " } else { "  " };
                 let initial_indent = format!("  {marker}");
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
-                let status = if conversations.thread_is_running(thread) {
+                let status = if conversations.thread_is_waiting_for_approval(thread) {
+                    Some(("(Waiting for approval)", Color::Yellow))
+                } else if conversations.thread_is_running(thread) {
                     Some(("(Running)", Color::Green))
                 } else if conversations.thread_has_unread_completion(thread) {
                     Some(("(Unread)", Color::Blue))
@@ -632,7 +634,9 @@ mod tests {
     }
 
     #[test]
-    fn running_label_is_parenthesized_and_right_aligned() {
+    fn thread_status_labels_are_parenthesized_colored_and_right_aligned() {
+        use t2code_harness::{AgentStatus, ApprovalRequest, RunEvent, RunOutcome};
+
         let thread = test_thread();
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         threads_mut(&mut ui.app).items.push(thread.clone());
@@ -651,15 +655,67 @@ mod tests {
         ));
 
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        let row = (0..60)
-            .map(|x| terminal.backend().buffer()[(x, 2)].symbol())
-            .collect::<String>();
+        for (event, label, color) in [
+            (None, "(Running)", Color::Green),
+            (
+                Some(RunEvent::ApprovalRequired(ApprovalRequest {
+                    id: "approval-1".to_owned(),
+                    description: "Run the command".to_owned(),
+                })),
+                "(Waiting for approval)",
+                Color::Yellow,
+            ),
+            (
+                Some(RunEvent::Status(AgentStatus::Working)),
+                "(Waiting for approval)",
+                Color::Yellow,
+            ),
+            (
+                Some(RunEvent::ApprovalRequired(ApprovalRequest {
+                    id: "approval-2".to_owned(),
+                    description: "Edit the file".to_owned(),
+                })),
+                "(Waiting for approval)",
+                Color::Yellow,
+            ),
+            (
+                Some(RunEvent::ApprovalResolved {
+                    id: "approval-1".to_owned(),
+                }),
+                "(Waiting for approval)",
+                Color::Yellow,
+            ),
+            (
+                Some(RunEvent::ApprovalResolved {
+                    id: "approval-2".to_owned(),
+                }),
+                "(Running)",
+                Color::Green,
+            ),
+            (
+                Some(RunEvent::Finished(RunOutcome::Succeeded)),
+                "(Unread)",
+                Color::Blue,
+            ),
+        ] {
+            if let Some(event) = event {
+                ui.apply_run_update(Some(event));
+            }
+            terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
 
-        assert_eq!(
-            row,
-            format!("  › Test thread{}(Running)", " ".repeat(60 - 4 - 11 - 9))
-        );
+            assert_eq!(
+                row,
+                format!(
+                    "  › Test thread{}{label}",
+                    " ".repeat(60 - 4 - 11 - label.len())
+                )
+            );
+            for x in 60 - label.len() as u16..60 {
+                assert_eq!(buffer[(x, 2)].fg, color);
+            }
+        }
     }
 
     #[tokio::test]
