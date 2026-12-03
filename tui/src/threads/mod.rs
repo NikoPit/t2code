@@ -182,7 +182,7 @@ impl ThreadListView {
             .add_modifier(Modifier::BOLD);
         let (state, style) = match app.worktree_mode() {
             WorktreeMode::Unavailable => ("unavailable", muted),
-            WorktreeMode::Off => ("off", label),
+            WorktreeMode::Off => ("off", emphasis),
             WorktreeMode::On => ("on", emphasis),
         };
         let mut worktree = vec![Span::styled("Worktree ", label), Span::styled(state, style)];
@@ -301,6 +301,8 @@ mod tests {
         assert!(buffer[(14, 5)].modifier.contains(Modifier::BOLD));
         assert_eq!(buffer[(15, 5)].fg, Color::DarkGray);
         assert!(!buffer[(15, 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(10, 5)].fg, Color::White);
+        assert!(buffer[(10, 5)].modifier.contains(Modifier::BOLD));
 
         for event in [
             Event::Key(crossterm::event::KeyEvent::new(
@@ -332,6 +334,9 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
         assert!(footer.starts_with(" Worktree off [w]"));
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(10, 5)].fg, Color::White);
+        assert!(buffer[(10, 5)].modifier.contains(Modifier::BOLD));
     }
 
     #[tokio::test]
