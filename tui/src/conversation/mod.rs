@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 use ratatui_textarea::TextArea;
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
@@ -12,9 +12,11 @@ use t2code_harness::HarnessThread;
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
+mod approval;
 mod input;
 
 use self::activity::render_activity;
+use self::approval::ApprovalPrompt;
 use self::input::prompt_editor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
@@ -70,7 +72,10 @@ impl ConversationView {
         quit_pending: bool,
         harness_name: &str,
     ) {
-        let has_approval = !conversation.approvals.is_empty();
+        let approval = conversation
+            .approvals
+            .front()
+            .map(|request| ApprovalPrompt::new(&request.description, frame.area().width));
         let status_height = u16::from(quit_pending || conversation.status.is_some());
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
@@ -79,8 +84,8 @@ impl ConversationView {
             .area()
             .height
             .saturating_sub(status_height + pending_height + footer_height + 1);
-        let composer_height = if has_approval {
-            6.min(max_composer_height)
+        let composer_height = if let Some(approval) = &approval {
+            approval.height().min(max_composer_height)
         } else {
             let input_width = frame.area().width.saturating_sub(2);
             let input_height = wrapped_input_line_count(self.input.lines(), input_width)
@@ -110,17 +115,8 @@ impl ConversationView {
                 areas[2],
             );
         }
-        if let Some(approval) = conversation.approvals.front() {
-            frame.render_widget(
-                Paragraph::new(format!("Allow once? y / n\n{}", approval.description))
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(Color::Yellow)),
-                    ),
-                areas[3],
-            );
+        if let Some(approval) = &approval {
+            approval.draw(frame, areas[3]);
         } else {
             let input_area = areas[3].inner(Margin {
                 horizontal: 0,
@@ -1006,12 +1002,80 @@ mod tests {
                     .map(|cell| cell.symbol())
                     .collect::<String>();
                 assert!(text.contains("cargo test"));
-                assert!(text.contains("Allow once?"));
+                assert!(text.contains("Allow this action?"));
+                assert!(text.contains("allow y · deny n"));
+                assert!(!text.contains('┌'));
+                assert!(!text.contains("Allow once?"));
                 assert!(!text.contains("Run output"));
                 assert!(!text.contains("t2code"));
                 assert!(!text.contains("Enter send"));
                 assert!(!text.contains("Prompt"));
                 assert_ne!(terminal.backend().buffer()[(0, 0)].symbol(), "┌");
+
+                let buffer = terminal.backend().buffer();
+                let actions_y = (0..height)
+                    .find(|y| {
+                        (0..width)
+                            .map(|x| buffer[(x, *y)].symbol())
+                            .collect::<String>()
+                            .contains("allow y · deny n")
+                    })
+                    .expect("approval choices are visible");
+                for (x, color, bold) in [
+                    (2, Color::Gray, false),
+                    (8, Color::Gray, true),
+                    (10, Color::DarkGray, false),
+                    (12, Color::Red, false),
+                    (17, Color::Red, true),
+                ] {
+                    let style = buffer[(x, actions_y)].style();
+                    assert_eq!(style.fg, Some(color));
+                    assert_eq!(style.add_modifier.contains(Modifier::BOLD), bold);
+                    assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn approval_details_wrap_and_grow_while_choices_remain_visible() {
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-1".to_owned(),
+                description: "cargo test --workspace\nDownload dependencies with network access before running the full test suite.\nRequested write access: /tmp/t2code-tests"
+                    .to_owned(),
+            }),
+        );
+        for height in [8, 28] {
+            let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+            terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = (0..height)
+                .map(|y| {
+                    (0..40)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows[usize::from(height - 3)], "  allow y · deny n");
+            if height == 28 {
+                let title_y = rows
+                    .iter()
+                    .position(|row| row == "  Allow this action?")
+                    .unwrap();
+                assert_eq!(rows[title_y + 1], "");
+                assert_eq!(rows[title_y + 2], "  cargo test --workspace");
+                assert_eq!(rows[title_y + 3], "  Download dependencies with network");
+                assert_eq!(rows[title_y + 4], "  access before running the full test");
+                assert_eq!(rows[title_y + 5], "  suite.");
+                assert_eq!(rows[title_y + 6], "  Requested write access: /tmp/t2code-");
+                assert_eq!(rows[title_y + 7], "  tests");
+            } else {
+                assert!(rows.iter().any(|row| row.ends_with("...")));
             }
         }
     }
