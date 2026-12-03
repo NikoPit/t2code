@@ -1,7 +1,7 @@
 use crossterm::event::{Event, KeyCode, MouseEventKind};
 use ratatui::{
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
@@ -165,7 +165,13 @@ impl ModelPickerView {
             let effort = settings.reasoning_effort.as_deref().unwrap_or("default");
             format!("{harness_name} {model} {effort}")
         };
-        Line::from(Span::styled(label, Style::default().fg(Color::White)))
+        let muted = Style::default().fg(Color::DarkGray);
+        Line::from(vec![
+            Span::styled(label, Style::default().fg(Color::White)),
+            Span::styled(" [", muted),
+            Span::styled("m", muted.add_modifier(Modifier::BOLD)),
+            Span::styled("]", muted),
+        ])
     }
 
     pub(super) fn draw(&self, frame: &mut ratatui::Frame<'_>, harness_name: &str) {
@@ -284,12 +290,12 @@ mod tests {
         for redraw in [false, true] {
             let harness = TestHarness::default();
             let mut ui = ui_with_models(&harness).await;
-            assert!(render(&ui, 100, 14).contains("Test Test model low"));
+            assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
             dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
             let text = render(&ui, 100, 14);
             assert!(!text.contains("Choose a model"));
             assert!(!text.contains("Enter Confirm"));
-            assert!(!text.contains("[m]"));
+            assert!(text.contains("[m]"));
             assert!(text.contains("Test Test model"));
             assert!(text.contains("Test Other model"));
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
@@ -300,11 +306,11 @@ mod tests {
             assert!(text.contains("› medium"));
             assert!(text.contains("medium  medium reasoning"));
             assert!(text.contains("high    high reasoning"));
-            assert!(text.contains("Test Test model low"));
+            assert!(text.contains("Test Test model low [m]"));
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
             assert!(!ui.threads.models.is_open());
-            assert!(render(&ui, 100, 14).contains("Test Other model high"));
+            assert!(render(&ui, 100, 14).contains("Test Other model high [m]"));
 
             if redraw {
                 let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
@@ -393,7 +399,7 @@ mod tests {
         ui.threads
             .models
             .apply_catalog(harness.list_models(ui.app.working_dir()).await, &mut ui.app);
-        assert!(render(&ui, 100, 14).contains("Test Test model low"));
+        assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
     }
 
     #[tokio::test]
