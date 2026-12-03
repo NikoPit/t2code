@@ -1,8 +1,11 @@
 pub mod conversation;
 pub mod threads;
 mod unread_thread_store;
+mod worktrees;
 
-#[cfg(feature = "test-support")]
+pub use worktrees::WorktreeMode;
+
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
 use std::path::{Path, PathBuf};
@@ -13,11 +16,13 @@ pub struct App {
     working_dir: PathBuf,
     threads: threads::Threads,
     conversation: conversation::Conversation,
+    worktree_settings: worktrees::WorktreeSettings,
 }
 
 impl App {
     pub fn new(working_dir: PathBuf) -> Self {
         Self {
+            worktree_settings: worktrees::WorktreeSettings::new(&working_dir),
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
@@ -30,6 +35,18 @@ impl App {
 
     pub fn threads(&self) -> &threads::Threads {
         &self.threads
+    }
+
+    pub fn worktree_mode(&self) -> WorktreeMode {
+        self.worktree_settings.mode()
+    }
+
+    pub fn toggle_worktrees(&mut self) -> anyhow::Result<()> {
+        self.worktree_settings.toggle()
+    }
+
+    pub fn worktree_source_directory(&self, working_dir: &Path) -> Option<PathBuf> {
+        self.worktree_settings.source_directory(working_dir)
     }
 
     pub fn conversation(&self) -> &conversation::Conversation {
@@ -85,6 +102,8 @@ impl App {
             .ok_or_else(|| {
                 anyhow::anyhow!("Cannot locate the directory for unread thread state")
             })?;
+        self.worktree_settings
+            .load(state_directory.join("t2code/worktree-settings.json"))?;
         self.conversation.load_unread_thread_store(
             state_directory
                 .join("t2code")

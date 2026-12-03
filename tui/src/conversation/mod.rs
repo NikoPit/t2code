@@ -18,6 +18,11 @@ use self::activity::render_activity;
 use self::input::prompt_editor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
+pub(super) struct ConversationLocation<'a> {
+    pub working_dir: &'a Path,
+    pub in_worktree: bool,
+}
+
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
     pub(super) history_scroll: u16,
@@ -60,7 +65,7 @@ impl ConversationView {
         &self,
         frame: &mut ratatui::Frame<'_>,
         conversation: &ThreadSession,
-        working_dir: &Path,
+        location: ConversationLocation<'_>,
         spinner_frame: usize,
         quit_pending: bool,
         harness_name: &str,
@@ -144,17 +149,13 @@ impl ConversationView {
                 ),
             );
         }
-        let working_dir = conversation
-            .current_thread
-            .as_ref()
-            .and_then(|thread| thread.working_dir.as_deref())
-            .unwrap_or(working_dir);
         draw_footer(
             frame,
             areas[4],
-            working_dir,
+            location.working_dir,
             conversation.current_thread.as_ref(),
             harness_name,
+            location.in_worktree,
         );
     }
 
@@ -354,9 +355,8 @@ fn draw_footer(
     working_dir: &Path,
     thread: Option<&HarnessThread>,
     harness_name: &str,
+    in_worktree: bool,
 ) {
-    let separator = Style::default().fg(Color::DarkGray);
-    let value = Style::default().fg(Color::White);
     let thread_name = thread
         .and_then(|thread| thread.name.as_deref())
         .filter(|name| !name.trim().is_empty())
@@ -367,29 +367,15 @@ fn draw_footer(
         })
         .unwrap_or("New thread");
 
-    let thread_name = thread_name.to_owned();
-    let details = harness_footer(thread, harness_name);
-    let details_width = details.len().saturating_add(1).min(usize::from(area.width)) as u16;
-    let footer = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(details_width), Constraint::Min(0)])
-        .split(area);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(details, value),
-        ])),
-        footer[0],
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" · ", separator),
-            Span::styled(display_path(working_dir), value),
-            Span::styled(" · ", separator),
-            Span::styled(thread_name, value),
-        ])),
-        footer[1],
-    );
+    let mut values = vec![
+        harness_footer(thread, harness_name),
+        display_path(working_dir),
+    ];
+    if in_worktree {
+        values.push("In worktree".to_owned());
+    }
+    values.push(thread_name.to_owned());
+    crate::footer::draw(frame, area, values);
 }
 
 fn harness_footer(thread: Option<&HarnessThread>, harness_name: &str) -> String {
@@ -467,7 +453,16 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, Some(&thread), "Codex"))
+            .draw(|frame| {
+                draw_footer(
+                    frame,
+                    frame.area(),
+                    &working_dir,
+                    Some(&thread),
+                    "Codex",
+                    false,
+                )
+            })
             .unwrap();
 
         let text = terminal
@@ -507,7 +502,7 @@ mod tests {
         let working_dir = std::path::PathBuf::from(home).join("projects/t2code");
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, None, "Codex"))
+            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, None, "Codex", false))
             .unwrap();
 
         let text = terminal
