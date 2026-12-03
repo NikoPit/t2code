@@ -29,6 +29,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
 
 #[derive(Default)]
 pub(super) struct ThreadListView {
+    // Position in the displayed directory groups, not in the backing thread list.
     pub(super) selected: usize,
     pub(super) refresh_requested: bool,
     pub(super) pending_delete: Option<HarnessThread>,
@@ -69,19 +70,12 @@ impl ThreadListView {
             areas[0],
         );
 
-        let mut groups = Vec::<(Option<std::path::PathBuf>, Vec<usize>)>::new();
-        for (index, thread) in threads.items.iter().enumerate() {
-            let directory = thread.working_dir.as_ref().map(|directory| {
-                app.worktree_source_directory(directory)
-                    .unwrap_or_else(|| directory.clone())
-            });
-            if let Some((_, indices)) = groups.iter_mut().find(|(path, _)| *path == directory) {
-                indices.push(index);
-            } else {
-                groups.push((directory, vec![index]));
-            }
-        }
-
+        let groups = thread_groups(app);
+        let selected_index = groups
+            .iter()
+            .flat_map(|(_, indices)| indices)
+            .nth(self.selected)
+            .copied();
         let mut lines = Vec::new();
         let mut selected_row = 0;
         let group_count = groups.len();
@@ -99,7 +93,7 @@ impl ThreadListView {
 
             for index in thread_indices {
                 let thread = &threads.items[index];
-                let selected = index == self.selected;
+                let selected = Some(index) == selected_index;
                 if selected {
                     selected_row = lines.len();
                 }
@@ -209,6 +203,29 @@ impl ThreadListView {
             draw_delete_confirmation(frame, area, thread);
         }
     }
+}
+
+fn thread_groups(app: &App) -> Vec<(Option<std::path::PathBuf>, Vec<usize>)> {
+    let mut groups = Vec::<(Option<std::path::PathBuf>, Vec<usize>)>::new();
+    for (index, thread) in app.threads().items().iter().enumerate() {
+        let directory = thread.working_dir.as_ref().map(|directory| {
+            app.worktree_source_directory(directory)
+                .unwrap_or_else(|| directory.clone())
+        });
+        if let Some((_, indices)) = groups.iter_mut().find(|(path, _)| *path == directory) {
+            indices.push(index);
+        } else {
+            groups.push((directory, vec![index]));
+        }
+    }
+    groups
+}
+
+fn displayed_threads(app: &App) -> impl Iterator<Item = &HarnessThread> {
+    thread_groups(app)
+        .into_iter()
+        .flat_map(|(_, indices)| indices)
+        .map(|index| &app.threads().items()[index])
 }
 
 fn draw_delete_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread: &HarnessThread) {
@@ -457,6 +474,81 @@ mod tests {
 
         dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollUp), &harness).await;
         assert_eq!(ui.threads.selected, 0);
+    }
+
+    #[tokio::test]
+    async fn navigation_follows_display_order_for_source_and_worktree_threads() {
+        let repository = git_repository();
+        let source = repository.path().canonicalize().unwrap();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(source.clone(), "Test");
+        ui.app.toggle_worktrees().unwrap();
+        let worktree = HarnessThread {
+            id: "worktree".to_owned(),
+            name: Some("Worktree thread".to_owned()),
+            ..ui.app.prepare_thread_creation(&harness).await.unwrap()
+        };
+        let source_thread = HarnessThread {
+            id: "source".to_owned(),
+            name: Some("Source thread".to_owned()),
+            working_dir: Some(source.clone()),
+            ..test_thread()
+        };
+        let other = HarnessThread {
+            id: "other".to_owned(),
+            name: Some("Other thread".to_owned()),
+            working_dir: Some(source.join("src")),
+            ..test_thread()
+        };
+        ui.apply_thread_refresh_result(Ok(vec![
+            source_thread.clone(),
+            other.clone(),
+            worktree.clone(),
+        ]));
+        let mut terminal = Terminal::new(TestBackend::new(160, 14)).unwrap();
+
+        for (event, expected, expected_row) in [
+            (key(KeyCode::Up), "source", 2),
+            (key(KeyCode::Down), "worktree", 3),
+            (key(KeyCode::Down), "other", 6),
+            (key(KeyCode::Down), "other", 6),
+            (key(KeyCode::Up), "worktree", 3),
+            (key(KeyCode::Char('k')), "source", 2),
+            (key(KeyCode::Char('j')), "worktree", 3),
+            (mouse_scroll(MouseEventKind::ScrollDown), "other", 6),
+            (mouse_scroll(MouseEventKind::ScrollUp), "source", 2),
+        ] {
+            dispatch(&mut ui, event, &harness).await;
+            assert_eq!(ui.selected_thread().unwrap().id, expected);
+            terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+            assert_eq!(terminal.backend().buffer()[(2, expected_row)].symbol(), "›");
+        }
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(
+            harness.loaded_threads.lock().unwrap().last(),
+            Some(&(worktree.working_dir.clone().unwrap(), "worktree".to_owned()))
+        );
+        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "worktree");
+        ui.apply_thread_refresh_result(Ok(vec![other, source_thread, worktree]));
+        assert_eq!(ui.selected_thread().unwrap().id, "worktree");
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "source");
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
+        assert_eq!(ui.threads.pending_delete.as_ref().unwrap().id, "worktree");
+        dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "source");
+        assert!(
+            ui.app
+                .threads()
+                .items()
+                .iter()
+                .all(|thread| thread.id != "worktree")
+        );
     }
 
     #[tokio::test]
