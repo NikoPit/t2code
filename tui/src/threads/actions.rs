@@ -5,7 +5,7 @@ use ratatui::backend::Backend;
 use t2code_harness::{Harness, HarnessThread};
 
 use super::super::{Screen, Tui};
-use super::{ThreadAction, thread_title};
+use super::{ThreadAction, displayed_threads, thread_title};
 
 impl Tui {
     pub(crate) fn is_thread_action_event(&self, event: &Event) -> bool {
@@ -211,7 +211,7 @@ impl Tui {
     }
 
     pub(crate) fn selected_thread(&self) -> Option<&HarnessThread> {
-        self.app.threads().items().get(self.threads.selected)
+        displayed_threads(&self.app).nth(self.threads.selected)
     }
 
     #[cfg(test)]
@@ -232,7 +232,7 @@ impl Tui {
     pub(crate) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
         self.threads.selected = selected
             .and_then(|selected| {
-                self.app.threads().items().iter().position(|thread| {
+                displayed_threads(&self.app).position(|thread| {
                     thread.id == selected.id && thread.working_dir == selected.working_dir
                 })
             })
@@ -250,7 +250,7 @@ impl Tui {
             .conversation()
             .focused_session()
             .and_then(|session| session.current_thread.as_ref())
-            && let Some(index) = self.app.threads().items().iter().position(|thread| {
+            && let Some(index) = displayed_threads(&self.app).position(|thread| {
                 thread.id == current.id && thread.working_dir == current.working_dir
             })
         {
