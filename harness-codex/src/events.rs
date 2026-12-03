@@ -2,7 +2,7 @@ use codex_codes::{Notification, ServerRequest};
 
 use t2code_harness::{AgentStatus, RunEvent, ThreadMessageContent};
 
-use super::items::normalize_item as normalize_thread_item;
+use super::{activity::display_command, items::normalize_item as normalize_thread_item};
 
 #[derive(Clone, Copy)]
 pub(super) enum ApprovalKind {
@@ -81,21 +81,25 @@ pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKin
             params
                 .command
                 .as_deref()
-                .unwrap_or("Run the displayed command"),
+                .map(|command| {
+                    let display = display_command(command);
+                    format!("$ {}", display.as_deref().unwrap_or(command))
+                })
+                .unwrap_or_else(|| "Run the displayed command".to_owned()),
             params.reason.as_deref(),
             None,
         ),
         ServerRequest::FileChangeApproval(params) => (
             ApprovalKind::FileChange,
-            "Apply the displayed file changes",
+            "Apply the displayed file changes".to_owned(),
             params.reason.as_deref(),
             params.grant_root.as_deref(),
         ),
         _ => return None,
     };
-    let mut description = action.to_owned();
+    let mut description = action;
     if let Some(reason) = reason {
-        description.push('\n');
+        description.push_str("\n\n");
         description.push_str(reason);
     }
     if let Some(root) = root {
@@ -222,8 +226,54 @@ mod tests {
         .unwrap();
         let (kind, description) = normalize_approval(&request).unwrap();
         assert!(matches!(kind, ApprovalKind::Command));
-        assert!(description.contains("cargo test"));
-        assert!(description.contains("Needs network access"));
+        assert_eq!(description, "$ cargo test\n\nNeeds network access");
+    }
+
+    #[test]
+    fn approval_commands_use_the_activity_display_without_changing_script_text() {
+        for (command, expected) in [
+            ("/bin/zsh -lc 'cargo test --all'", "$ cargo test --all"),
+            (
+                r#"/bin/zsh -lc 'printf "%s\n" "$HOME"
+echo done'"#,
+                r#"$ printf "%s\n" "$HOME"
+echo done"#,
+            ),
+            ("/bin/fish -c 'cargo test'", "$ /bin/fish -c 'cargo test'"),
+            ("/bin/zsh -lc 'unterminated", "$ /bin/zsh -lc 'unterminated"),
+        ] {
+            let request = ServerRequest::from_envelope(
+                "item/commandExecution/requestApproval",
+                Some(json!({ "command": command })),
+            )
+            .unwrap();
+            let (_, description) = normalize_approval(&request).unwrap();
+            assert_eq!(description, expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn file_approvals_and_missing_commands_do_not_get_a_shell_prompt() {
+        let request = ServerRequest::from_envelope(
+            "item/fileChange/requestApproval",
+            Some(json!({
+                "reason": "Update the configuration",
+                "grantRoot": "/tmp/t2code-tests"
+            })),
+        )
+        .unwrap();
+        let (kind, description) = normalize_approval(&request).unwrap();
+        assert!(matches!(kind, ApprovalKind::FileChange));
+        assert_eq!(
+            description,
+            "Apply the displayed file changes\n\nUpdate the configuration\nRequested write access: /tmp/t2code-tests"
+        );
+
+        let request =
+            ServerRequest::from_envelope("item/commandExecution/requestApproval", Some(json!({})))
+                .unwrap();
+        let (_, description) = normalize_approval(&request).unwrap();
+        assert_eq!(description, "Run the displayed command");
     }
 
     #[test]

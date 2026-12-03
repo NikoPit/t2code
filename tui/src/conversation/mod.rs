@@ -4,17 +4,19 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 use ratatui_textarea::TextArea;
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
-use t2code_harness::HarnessThread;
+use t2code_harness::{AgentStatus, HarnessThread};
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
+mod approval;
 mod input;
 
 use self::activity::render_activity;
+use self::approval::ApprovalPrompt;
 use self::input::prompt_editor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
@@ -70,8 +72,15 @@ impl ConversationView {
         quit_pending: bool,
         harness_name: &str,
     ) {
-        let has_approval = !conversation.approvals.is_empty();
-        let status_height = u16::from(quit_pending || conversation.status.is_some());
+        let approval = conversation
+            .approvals
+            .front()
+            .map(|request| ApprovalPrompt::new(&request.description, frame.area().width));
+        let status = conversation
+            .status
+            .as_ref()
+            .filter(|status| !matches!(status, AgentStatus::WaitingForApproval));
+        let status_height = u16::from(quit_pending || status.is_some());
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let footer_height = 1;
@@ -79,8 +88,8 @@ impl ConversationView {
             .area()
             .height
             .saturating_sub(status_height + pending_height + footer_height + 1);
-        let composer_height = if has_approval {
-            6.min(max_composer_height)
+        let composer_height = if let Some(approval) = &approval {
+            approval.height().min(max_composer_height)
         } else {
             let input_width = frame.area().width.saturating_sub(2);
             let input_height = wrapped_input_line_count(self.input.lines(), input_width)
@@ -101,7 +110,7 @@ impl ConversationView {
         self.draw_transcript(frame, areas[0], conversation);
         if quit_pending {
             super::status::draw_quit_confirmation(frame, areas[1]);
-        } else if let Some(status) = conversation.status.as_ref() {
+        } else if let Some(status) = status {
             super::status::draw_run(frame, areas[1], status, spinner_frame);
         }
         if pending_height > 0 {
@@ -110,17 +119,8 @@ impl ConversationView {
                 areas[2],
             );
         }
-        if let Some(approval) = conversation.approvals.front() {
-            frame.render_widget(
-                Paragraph::new(format!("Allow once? y / n\n{}", approval.description))
-                    .wrap(Wrap { trim: false })
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(Color::Yellow)),
-                    ),
-                areas[3],
-            );
+        if let Some(approval) = &approval {
+            approval.draw(frame, areas[3]);
         } else {
             let input_area = areas[3].inner(Margin {
                 horizontal: 0,
@@ -720,20 +720,27 @@ mod tests {
     }
 
     #[test]
-    fn waiting_run_status_does_not_show_a_spinner() {
+    fn waiting_run_status_does_not_render_or_reserve_a_row() {
         let mut ui = conversation_ui();
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "message-1".to_owned(),
+                content: TranscriptContent::System {
+                    text: "first\nsecond\nthird\nfourth\nfifth\nsixth".to_owned(),
+                },
+            });
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let without_status = terminal.backend().buffer().clone();
         apply_run_event(
             &mut ui,
             RunEvent::Status(t2code_harness::AgentStatus::WaitingForApproval),
         );
-        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
-        let status_y = 10 - 1 - 3 - 1;
-        let status_text = (0..80)
-            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
-            .collect::<String>();
-        assert!(status_text.starts_with("Waiting for approval"));
+        assert_eq!(terminal.backend().buffer(), &without_status);
     }
 
     #[test]
@@ -991,7 +998,7 @@ mod tests {
             &mut ui,
             RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-1".to_owned(),
-                description: "cargo test".to_owned(),
+                description: "$ cargo test".to_owned(),
             }),
         );
         for (width, height) in [(1, 1), (20, 8), (100, 28)] {
@@ -1006,12 +1013,82 @@ mod tests {
                     .map(|cell| cell.symbol())
                     .collect::<String>();
                 assert!(text.contains("cargo test"));
-                assert!(text.contains("Allow once?"));
+                assert!(text.contains("Allow this action?"));
+                assert!(text.contains("allow y · deny n"));
+                assert!(!text.contains("Waiting for approval"));
+                assert!(!text.contains('┌'));
+                assert!(!text.contains("Allow once?"));
                 assert!(!text.contains("Run output"));
                 assert!(!text.contains("t2code"));
                 assert!(!text.contains("Enter send"));
                 assert!(!text.contains("Prompt"));
                 assert_ne!(terminal.backend().buffer()[(0, 0)].symbol(), "┌");
+
+                let buffer = terminal.backend().buffer();
+                let actions_y = (0..height)
+                    .find(|y| {
+                        (0..width)
+                            .map(|x| buffer[(x, *y)].symbol())
+                            .collect::<String>()
+                            .contains("allow y · deny n")
+                    })
+                    .expect("approval choices are visible");
+                for (x, color, bold) in [
+                    (2, Color::Gray, false),
+                    (8, Color::Gray, true),
+                    (10, Color::DarkGray, false),
+                    (12, Color::Gray, false),
+                    (17, Color::Gray, true),
+                ] {
+                    let style = buffer[(x, actions_y)].style();
+                    assert_eq!(style.fg, Some(color));
+                    assert_eq!(style.add_modifier.contains(Modifier::BOLD), bold);
+                    assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn approval_details_wrap_and_grow_while_choices_remain_visible() {
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-1".to_owned(),
+                description: "$ cargo test --workspace\n\nDownload dependencies with network access before running the full test suite.\nRequested write access: /tmp/t2code-tests"
+                    .to_owned(),
+            }),
+        );
+        for height in [8, 28] {
+            let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+            terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = (0..height)
+                .map(|y| {
+                    (0..40)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows[usize::from(height - 3)], "  allow y · deny n");
+            if height == 28 {
+                let title_y = rows
+                    .iter()
+                    .position(|row| row == "  Allow this action?")
+                    .unwrap();
+                assert_eq!(rows[title_y + 1], "");
+                assert_eq!(rows[title_y + 2], "  $ cargo test --workspace");
+                assert_eq!(rows[title_y + 3], "");
+                assert_eq!(rows[title_y + 4], "  Download dependencies with network");
+                assert_eq!(rows[title_y + 5], "  access before running the full test");
+                assert_eq!(rows[title_y + 6], "  suite.");
+                assert_eq!(rows[title_y + 7], "  Requested write access: /tmp/t2code-");
+                assert_eq!(rows[title_y + 8], "  tests");
+            } else {
+                assert!(rows.iter().any(|row| row.ends_with("...")));
             }
         }
     }
