@@ -37,8 +37,14 @@ pub(super) struct ConversationView {
 #[derive(Default)]
 struct TranscriptRenderCache {
     key: Option<(u16, bool)>,
+    dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
+    entries: Vec<(
+        t2code_app::conversation::TranscriptEntry,
+        Vec<Line<'static>>,
+        Vec<usize>,
+    )>,
 }
 
 impl Default for ConversationView {
@@ -58,7 +64,7 @@ impl Default for ConversationView {
 
 impl ConversationView {
     pub(super) fn invalidate_transcript_cache(&self) {
-        self.transcript_cache.borrow_mut().key = None;
+        self.transcript_cache.borrow_mut().dirty = true;
     }
 
     pub(super) fn draw(
@@ -167,12 +173,25 @@ impl ConversationView {
     ) {
         let key = (area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
-        if cache.key != Some(key) {
-            let (lines, content_starts) =
-                render_transcript(conversation, area.width, self.full_activity_details);
+        if cache.key != Some(key)
+            || cache.dirty
+            || cache.entries.len() != conversation.transcript.len()
+        {
+            let (lines, content_starts, entries) = render_transcript(
+                conversation,
+                area.width,
+                self.full_activity_details,
+                if cache.key == Some(key) {
+                    &cache.entries
+                } else {
+                    &[]
+                },
+            );
             cache.lines = Rc::from(lines);
             cache.content_starts = Rc::from(content_starts);
+            cache.entries = entries;
             cache.key = Some(key);
+            cache.dirty = false;
         }
 
         let mut selection = self.selection.borrow_mut();
@@ -200,10 +219,33 @@ fn render_transcript(
     conversation: &ThreadSession,
     width: u16,
     full_activity_details: bool,
-) -> (Vec<Line<'static>>, Vec<usize>) {
+    cached: &[(
+        t2code_app::conversation::TranscriptEntry,
+        Vec<Line<'static>>,
+        Vec<usize>,
+    )],
+) -> (
+    Vec<Line<'static>>,
+    Vec<usize>,
+    Vec<(
+        t2code_app::conversation::TranscriptEntry,
+        Vec<Line<'static>>,
+        Vec<usize>,
+    )>,
+) {
     let mut lines = Vec::new();
     let mut content_starts = Vec::new();
+    let mut rendered_entries = Vec::with_capacity(conversation.transcript.len());
     for entry in &conversation.transcript {
+        if let Some((_, cached_lines, cached_starts)) =
+            cached.iter().find(|(old, _, _)| old == entry)
+        {
+            lines.extend(cached_lines.iter().cloned());
+            content_starts.extend(cached_starts.iter().copied());
+            rendered_entries.push((entry.clone(), cached_lines.clone(), cached_starts.clone()));
+            continue;
+        }
+        let start = lines.len();
         let (text, marker, text_style) = match &entry.content {
             TranscriptContent::User { text } => (
                 text.as_str(),
@@ -224,6 +266,11 @@ fn render_transcript(
                 content_starts.resize(lines.len(), 2);
                 lines.push(Line::default());
                 content_starts.push(0);
+                rendered_entries.push((
+                    entry.clone(),
+                    lines[start..].to_vec(),
+                    content_starts[start..].to_vec(),
+                ));
                 continue;
             }
             TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
@@ -232,6 +279,11 @@ fn render_transcript(
                 content_starts.resize(lines.len(), 0);
                 lines.push(Line::default());
                 content_starts.push(0);
+                rendered_entries.push((
+                    entry.clone(),
+                    lines[start..].to_vec(),
+                    content_starts[start..].to_vec(),
+                ));
                 continue;
             }
         };
@@ -252,8 +304,13 @@ fn render_transcript(
         }
         lines.push(Line::default());
         content_starts.push(0);
+        rendered_entries.push((
+            entry.clone(),
+            lines[start..].to_vec(),
+            content_starts[start..].to_vec(),
+        ));
     }
-    (lines, content_starts)
+    (lines, content_starts, rendered_entries)
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
