@@ -220,7 +220,13 @@ impl ModelPickerView {
             self.stage = None;
             return;
         }
-        if matches!(code, KeyCode::Esc | KeyCode::Left | KeyCode::Char('h')) {
+        if code == KeyCode::Left {
+            if matches!(self.stage, Some(Stage::Efforts { .. })) {
+                self.go_back();
+            }
+            return;
+        }
+        if matches!(code, KeyCode::Esc | KeyCode::Char('h')) {
             self.go_back();
             return;
         }
@@ -631,7 +637,16 @@ mod tests {
                 Some(Stage::Models { selected: 1 })
             ));
             dispatch(&mut ui, key(back), &harness).await;
-            assert!(!ui.threads.models.is_open());
+            if back == KeyCode::Left {
+                assert!(matches!(
+                    ui.threads.models.stage,
+                    Some(Stage::Models { selected: 1 })
+                ));
+                assert_eq!(*ui.app.new_thread_settings(), previous);
+                dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
+            } else {
+                assert!(!ui.threads.models.is_open());
+            }
         }
         for efforts in [false, true] {
             dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
