@@ -59,15 +59,14 @@ impl ApprovalPrompt {
         }
         frame.render_widget(Paragraph::new(lines), body_area);
 
-        let allow_style = Style::default().fg(Color::Gray);
-        let deny_style = Style::default().fg(Color::Red);
+        let action_style = Style::default().fg(Color::Gray);
         let actions = Line::from(vec![
             Span::raw(ACTIVITY_INDENT),
-            Span::styled("allow ", allow_style),
-            Span::styled("y", allow_style.add_modifier(Modifier::BOLD)),
+            Span::styled("allow ", action_style),
+            Span::styled("y", action_style.add_modifier(Modifier::BOLD)),
             Span::styled(" · ", Style::default().fg(Color::DarkGray)),
-            Span::styled("deny ", deny_style),
-            Span::styled("n", deny_style.add_modifier(Modifier::BOLD)),
+            Span::styled("deny ", action_style),
+            Span::styled("n", action_style.add_modifier(Modifier::BOLD)),
         ]);
         frame.render_widget(
             Paragraph::new(actions),
