@@ -1,6 +1,6 @@
-use crossterm::event::{Event, KeyCode, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 use ratatui::{
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
@@ -15,9 +15,23 @@ enum Stage {
 }
 
 #[derive(Default)]
+struct Search {
+    query: String,
+    draft: Option<String>,
+}
+
+impl Search {
+    fn text(&self) -> &str {
+        self.draft.as_deref().unwrap_or(&self.query)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct ModelPickerView {
     models: Vec<HarnessModel>,
     stage: Option<Stage>,
+    model_search: Search,
+    effort_search: Search,
     pub(crate) loading: bool,
     error: Option<String>,
     pub(crate) refresh_requested: bool,
@@ -35,6 +49,8 @@ impl ModelPickerView {
     }
 
     pub(super) fn open(&mut self, settings: &ModelSettings) {
+        self.model_search = Search::default();
+        self.effort_search = Search::default();
         self.stage = Some(Stage::Models {
             selected: self.model_index(settings),
         });
@@ -56,6 +72,7 @@ impl ModelPickerView {
                     self.stage = Some(Stage::Models {
                         selected: self.model_index(app.new_thread_settings()),
                     });
+                    self.reconcile_selection();
                 }
             }
             Ok(_) => self.error = Some("No models available".to_owned()),
@@ -82,9 +99,116 @@ impl ModelPickerView {
         }
     }
 
+    fn search(&self) -> &Search {
+        match self.stage {
+            Some(Stage::Efforts { .. }) => &self.effort_search,
+            _ => &self.model_search,
+        }
+    }
+
+    fn search_mut(&mut self) -> &mut Search {
+        match self.stage {
+            Some(Stage::Efforts { .. }) => &mut self.effort_search,
+            _ => &mut self.model_search,
+        }
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        let query = self.search().text().to_lowercase();
+        match self.stage {
+            Some(Stage::Models { .. }) => self
+                .models
+                .iter()
+                .enumerate()
+                .filter_map(|(index, model)| {
+                    (model.display_name.to_lowercase().contains(&query)
+                        || model.id.to_lowercase().contains(&query))
+                    .then_some(index)
+                })
+                .collect(),
+            Some(Stage::Efforts { model, .. }) => self
+                .efforts(model)
+                .iter()
+                .enumerate()
+                .filter_map(|(index, option)| {
+                    (option.effort.to_lowercase().contains(&query)
+                        || option.description.to_lowercase().contains(&query))
+                    .then_some(index)
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    fn selected_mut(&mut self) -> Option<&mut usize> {
+        match self.stage.as_mut()? {
+            Stage::Models { selected } | Stage::Efforts { selected, .. } => Some(selected),
+        }
+    }
+
+    fn reconcile_selection(&mut self) {
+        let visible = self.visible_indices();
+        if let Some(selected) = self.selected_mut()
+            && !visible.contains(selected)
+        {
+            *selected = visible.first().copied().unwrap_or(0);
+        }
+    }
+
+    pub(crate) fn accepts_repeat(&self, code: KeyCode) -> bool {
+        self.is_open()
+            && (matches!(code, KeyCode::Up | KeyCode::Down)
+                || if self.search().draft.is_some() {
+                    matches!(code, KeyCode::Char(_) | KeyCode::Backspace)
+                } else {
+                    matches!(code, KeyCode::Char('j' | 'k'))
+                })
+    }
+
+    fn go_back(&mut self) {
+        self.stage = match self.stage {
+            Some(Stage::Efforts { model, .. }) => Some(Stage::Models { selected: model }),
+            _ => None,
+        };
+        self.reconcile_selection();
+    }
+
     pub(super) fn handle_event(&mut self, event: Event, app: &mut App) {
+        if self.search().draft.is_some() {
+            if let Event::Paste(text) = &event {
+                self.search_mut()
+                    .draft
+                    .as_mut()
+                    .unwrap()
+                    .extend(text.chars().filter(|ch| !ch.is_control()));
+                self.reconcile_selection();
+                return;
+            }
+            if let Event::Key(key) = &event {
+                if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+                    return;
+                }
+                let search = self.search_mut();
+                match key.code {
+                    KeyCode::Esc => search.draft = None,
+                    KeyCode::Enter => search.query = search.draft.take().unwrap(),
+                    KeyCode::Backspace => {
+                        search.draft.as_mut().unwrap().pop();
+                    }
+                    KeyCode::Char(ch) => search.draft.as_mut().unwrap().push(ch),
+                    _ => return,
+                }
+                self.reconcile_selection();
+                return;
+            }
+        }
         let code = match event {
-            Event::Key(key) if key.modifiers.is_empty() => key.code,
+            Event::Key(key)
+                if key.modifiers.is_empty()
+                    || key.code == KeyCode::Char('/') && key.modifiers == KeyModifiers::SHIFT =>
+            {
+                key.code
+            }
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => KeyCode::Up,
                 MouseEventKind::ScrollDown => KeyCode::Down,
@@ -92,11 +216,17 @@ impl ModelPickerView {
             },
             _ => return,
         };
-        if code == KeyCode::Esc {
-            self.stage = match self.stage {
-                Some(Stage::Efforts { model, .. }) => Some(Stage::Models { selected: model }),
-                _ => None,
-            };
+        if code == KeyCode::Char('q') {
+            self.stage = None;
+            return;
+        }
+        if matches!(code, KeyCode::Esc | KeyCode::Left | KeyCode::Char('h')) {
+            self.go_back();
+            return;
+        }
+        if code == KeyCode::Char('/') {
+            let search = self.search_mut();
+            search.draft = Some(search.query.clone());
             return;
         }
         if self.error.is_some() && code == KeyCode::Char('r') {
@@ -106,19 +236,24 @@ impl ModelPickerView {
         if self.loading || self.models.is_empty() {
             return;
         }
-        let count = match self.stage {
-            Some(Stage::Models { .. }) => self.models.len(),
-            Some(Stage::Efforts { model, .. }) => self.efforts(model).len(),
-            None => return,
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let Some(selected) = self.selected_mut() else {
+            return;
         };
-        let selected = match self.stage.as_mut().expect("picker is open") {
-            Stage::Models { selected } | Stage::Efforts { selected, .. } => selected,
-        };
+        let position = visible
+            .iter()
+            .position(|index| index == selected)
+            .unwrap_or(0);
         match code {
-            KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => *selected = (*selected + 1).min(count - 1),
-            KeyCode::Home => *selected = 0,
-            KeyCode::End => *selected = count - 1,
+            KeyCode::Up | KeyCode::Char('k') => *selected = visible[position.saturating_sub(1)],
+            KeyCode::Down | KeyCode::Char('j') => {
+                *selected = visible[(position + 1).min(visible.len() - 1)]
+            }
+            KeyCode::Home => *selected = visible[0],
+            KeyCode::End => *selected = *visible.last().unwrap(),
             KeyCode::Enter => match self.stage {
                 Some(Stage::Models { selected: model }) => {
                     let current = app.new_thread_settings();
@@ -136,6 +271,7 @@ impl ModelPickerView {
                         .position(|option| option.effort == effort)
                         .unwrap_or(0);
                     self.stage = Some(Stage::Efforts { model, selected });
+                    self.effort_search = Search::default();
                 }
                 Some(Stage::Efforts { model, selected }) => {
                     let effort = self.efforts(model)[selected].effort.clone();
@@ -176,13 +312,19 @@ impl ModelPickerView {
 
     pub(super) fn draw(&self, frame: &mut ratatui::Frame<'_>, harness_name: &str) {
         let Some(stage) = &self.stage else { return };
+        let visible = self.visible_indices();
         let (items, selected) = match *stage {
             Stage::Models { selected } => (
-                self.models
+                visible
                     .iter()
-                    .map(|model| ListItem::new(format!("{harness_name} {}", model.display_name)))
+                    .map(|&index| {
+                        ListItem::new(format!(
+                            "{harness_name} {}",
+                            self.models[index].display_name
+                        ))
+                    })
                     .collect::<Vec<_>>(),
-                selected,
+                visible.iter().position(|&index| index == selected),
             ),
             Stage::Efforts { model, selected } => {
                 let efforts = self.efforts(model);
@@ -191,11 +333,12 @@ impl ModelPickerView {
                     .map(|option| option.effort.width())
                     .max()
                     .unwrap_or(0);
-                let items = efforts
-                    .into_iter()
-                    .map(|option| {
+                let items = visible
+                    .iter()
+                    .map(|&index| {
+                        let option = &efforts[index];
                         let label = if option.description.is_empty() {
-                            option.effort
+                            option.effort.clone()
                         } else {
                             let padding = " ".repeat(effort_width - option.effort.width() + 2);
                             format!("{}{padding}{}", option.effort, option.description)
@@ -203,14 +346,16 @@ impl ModelPickerView {
                         ListItem::new(label)
                     })
                     .collect();
-                (items, selected)
+                (items, visible.iter().position(|&index| index == selected))
             }
         };
         let area = frame.area();
         let width = area.width.min(76);
+        let search = self.search();
+        let show_search = search.draft.is_some() || !search.query.is_empty();
         let height = area
             .height
-            .min((items.len().max(1) + 2).min(u16::MAX as usize) as u16);
+            .min((items.len().max(1) + 2 + usize::from(show_search)).min(u16::MAX as usize) as u16);
         let dialog = Rect {
             x: area.x + area.width.saturating_sub(width) / 2,
             y: area.y + area.height.saturating_sub(height) / 2,
@@ -223,21 +368,49 @@ impl ModelPickerView {
             .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(dialog);
         frame.render_widget(block, dialog);
+        let areas = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(u16::from(show_search)),
+        ])
+        .split(inner);
+        if show_search {
+            let query = format!("/{}", search.text());
+            let offset = query
+                .width()
+                .saturating_sub(areas[1].width.saturating_sub(1) as usize)
+                .min(u16::MAX as usize) as u16;
+            frame.render_widget(Paragraph::new(query.as_str()).scroll((0, offset)), areas[1]);
+            if search.draft.is_some() && areas[1].width > 0 && areas[1].height > 0 {
+                let cursor = query
+                    .width()
+                    .saturating_sub(offset as usize)
+                    .min(areas[1].width.saturating_sub(1) as usize)
+                    as u16;
+                frame.set_cursor_position((areas[1].x + cursor, areas[1].y));
+            }
+        }
         if self.loading {
-            frame.render_widget(Paragraph::new("Loading models..."), inner);
+            frame.render_widget(Paragraph::new("Loading models..."), areas[0]);
         } else if let Some(error) = &self.error {
             frame.render_widget(
                 Paragraph::new(error.as_str()).style(Style::default().fg(Color::Red)),
-                inner,
+                areas[0],
+            );
+        } else if items.is_empty() {
+            frame.render_widget(
+                Paragraph::new("No matches").style(Style::default().fg(Color::DarkGray)),
+                areas[0],
             );
         } else {
-            let list = List::new(items)
-                .highlight_symbol("› ")
-                .highlight_style(Style::default().fg(Color::Cyan));
+            let list = List::new(items).highlight_symbol("› ").highlight_style(
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            );
             frame.render_stateful_widget(
                 list,
-                inner,
-                &mut ListState::default().with_selected(Some(selected)),
+                areas[0],
+                &mut ListState::default().with_selected(selected),
             );
         }
     }
@@ -285,6 +458,17 @@ mod tests {
             .collect()
     }
 
+    fn assert_selection_style(ui: &Tui) {
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, ui)).unwrap();
+        let cells = &terminal.backend().buffer().content;
+        let marker = cells.iter().position(|cell| cell.symbol() == "›").unwrap();
+        for index in [marker, marker + 2] {
+            assert_eq!(cells[index].fg, Color::White);
+            assert!(cells[index].modifier.contains(Modifier::BOLD));
+        }
+    }
+
     #[tokio::test]
     async fn model_and_effort_picker_updates_footer_and_creates_with_that_selection() {
         for redraw in [false, true] {
@@ -298,6 +482,7 @@ mod tests {
             assert!(text.contains("[m]"));
             assert!(text.contains("Test Test model"));
             assert!(text.contains("Test Other model"));
+            assert_selection_style(&ui);
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
             let text = render(&ui, 100, 14);
@@ -307,6 +492,7 @@ mod tests {
             assert!(text.contains("medium  medium reasoning"));
             assert!(text.contains("high    high reasoning"));
             assert!(text.contains("Test Test model low [m]"));
+            assert_selection_style(&ui);
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
             assert!(!ui.threads.models.is_open());
@@ -344,7 +530,7 @@ mod tests {
         let mut ui = ui_with_models(&harness).await;
         let previous = ui.app.new_thread_settings().clone();
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
-        for code in ['n', 'd', 'w', 'q'] {
+        for code in ['n', 'd', 'w'] {
             let event = key(KeyCode::Char(code));
             assert!(!ui.is_thread_action_event(&event));
             dispatch(&mut ui, event, &harness).await;
@@ -421,5 +607,133 @@ mod tests {
         for size in [(0, 0), (1, 1), (12, 4), (24, 8)] {
             render(&ui, size.0, size.1);
         }
+    }
+
+    #[tokio::test]
+    async fn back_keys_return_to_models_and_q_closes_either_page() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        let previous = ui.app.new_thread_settings().clone();
+        for back in [KeyCode::Left, KeyCode::Char('h'), KeyCode::Esc] {
+            dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+            dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+            dispatch(&mut ui, key(back), &harness).await;
+            assert!(matches!(
+                ui.threads.models.stage,
+                Some(Stage::Models { selected: 1 })
+            ));
+            dispatch(&mut ui, key(back), &harness).await;
+            assert!(!ui.threads.models.is_open());
+        }
+        for efforts in [false, true] {
+            dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+            if efforts {
+                dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+            }
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                dispatch(
+                    &mut ui,
+                    Event::Key(KeyEvent::new_with_kind(
+                        KeyCode::Char('q'),
+                        KeyModifiers::NONE,
+                        kind,
+                    )),
+                    &harness,
+                )
+                .await;
+                assert!(ui.threads.models.is_open());
+            }
+            dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
+            assert!(!ui.threads.models.is_open());
+            assert_eq!(ui.screen, Screen::Threads);
+            assert_eq!(*ui.app.new_thread_settings(), previous);
+        }
+    }
+
+    async fn type_query(ui: &mut Tui, text: &str, harness: &TestHarness) {
+        dispatch(ui, key(KeyCode::Char('/')), harness).await;
+        for ch in text.chars() {
+            dispatch(ui, key(KeyCode::Char(ch)), harness).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn search_selects_the_matching_model_and_effort_and_keeps_model_filter_when_going_back() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        type_query(&mut ui, "OTHER", &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [1]);
+        let text = render(&ui, 100, 14);
+        assert!(text.contains("› Test Other model"));
+        assert!(text.contains("/OTHER"));
+        assert!(ui.threads.models.is_open());
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: 1 })
+        ));
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Efforts { model: 1, .. })
+        ));
+        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [1]);
+        assert!(render(&ui, 100, 14).contains("/OTHER"));
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        type_query(&mut ui, "high reasoning", &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [1]);
+        assert!(render(&ui, 100, 14).contains("› high    high reasoning"));
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(!ui.threads.models.is_open());
+        assert_eq!(
+            *ui.app.new_thread_settings(),
+            ModelSettings {
+                model: Some("other-model".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn search_cancellation_empty_results_and_editing_do_not_activate_entries() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        let previous = ui.app.new_thread_settings().clone();
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        type_query(&mut ui, "q", &harness).await;
+        assert!(render(&ui, 100, 14).contains("No matches"));
+        assert!(ui.threads.models.is_open());
+        for size in [(0, 0), (1, 1), (12, 4), (24, 8)] {
+            render(&ui, size.0, size.1);
+        }
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        for code in [KeyCode::Down, KeyCode::Up, KeyCode::End, KeyCode::Enter] {
+            dispatch(&mut ui, key(code), &harness).await;
+        }
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { .. })
+        ));
+        assert_eq!(*ui.app.new_thread_settings(), previous);
+
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Backspace), &harness).await;
+        dispatch(&mut ui, Event::Paste("other-model".to_owned()), &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [1]);
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.threads.models.search().text(), "q");
+        assert!(ui.threads.models.visible_indices().is_empty());
+
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Backspace), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [0, 1]);
+        assert!(!render(&ui, 100, 14).contains("No matches"));
+        dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
+        assert!(!ui.threads.models.is_open());
     }
 }

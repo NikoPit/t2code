@@ -104,12 +104,8 @@ impl Tui {
         self.reset_quit_on_input(&event);
         if let Event::Key(key) = &event {
             let picker_navigation = self.screen == Screen::Threads
-                && self.threads.models.is_open()
                 && key.kind == KeyEventKind::Repeat
-                && matches!(
-                    key.code,
-                    KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
-                );
+                && self.threads.models.accepts_repeat(key.code);
             if key.kind != KeyEventKind::Press
                 && !self.is_thread_action_event(&event)
                 && !picker_navigation
