@@ -1,14 +1,13 @@
 use crossterm::event::{Event, KeyCode, MouseEventKind};
 use ratatui::{
-    layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    layout::Rect,
+    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use t2code_app::App;
 use t2code_harness::{HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort};
-
-use crate::wrapping::truncate_with_ellipsis;
+use unicode_width::UnicodeWidthStr;
 
 enum Stage {
     Models { selected: usize },
@@ -166,55 +165,46 @@ impl ModelPickerView {
             let effort = settings.reasoning_effort.as_deref().unwrap_or("default");
             format!("{harness_name} {model} {effort}")
         };
-        let muted = Style::default().fg(Color::DarkGray);
-        Line::from(vec![
-            Span::styled(
-                label,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" [", muted),
-            Span::styled("m", muted.add_modifier(Modifier::BOLD)),
-            Span::styled("]", muted),
-        ])
+        Line::from(Span::styled(label, Style::default().fg(Color::White)))
     }
 
     pub(super) fn draw(&self, frame: &mut ratatui::Frame<'_>, harness_name: &str) {
         let Some(stage) = &self.stage else { return };
-        let (title, items, selected) = match *stage {
+        let (items, selected) = match *stage {
             Stage::Models { selected } => (
-                "Choose a model".to_owned(),
                 self.models
                     .iter()
                     .map(|model| ListItem::new(format!("{harness_name} {}", model.display_name)))
                     .collect::<Vec<_>>(),
                 selected,
             ),
-            Stage::Efforts { model, selected } => (
-                format!(
-                    "{harness_name} {} · reasoning effort",
-                    self.models[model].display_name
-                ),
-                self.efforts(model)
+            Stage::Efforts { model, selected } => {
+                let efforts = self.efforts(model);
+                let effort_width = efforts
+                    .iter()
+                    .map(|option| option.effort.width())
+                    .max()
+                    .unwrap_or(0);
+                let items = efforts
                     .into_iter()
                     .map(|option| {
                         let label = if option.description.is_empty() {
                             option.effort
                         } else {
-                            format!("{}  {}", option.effort, option.description)
+                            let padding = " ".repeat(effort_width - option.effort.width() + 2);
+                            format!("{}{padding}{}", option.effort, option.description)
                         };
                         ListItem::new(label)
                     })
-                    .collect(),
-                selected,
-            ),
+                    .collect();
+                (items, selected)
+            }
         };
         let area = frame.area();
         let width = area.width.min(76);
         let height = area
             .height
-            .min((items.len().max(1) + 4).min(u16::MAX as usize) as u16);
+            .min((items.len().max(1) + 2).min(u16::MAX as usize) as u16);
         let dialog = Rect {
             x: area.x + area.width.saturating_sub(width) / 2,
             y: area.y + area.height.saturating_sub(height) / 2,
@@ -224,44 +214,26 @@ impl ModelPickerView {
         frame.render_widget(Clear, dialog);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(truncate_with_ellipsis(&title, width.saturating_sub(2)));
+            .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(dialog);
         frame.render_widget(block, dialog);
-        let areas = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .split(inner);
         if self.loading {
-            frame.render_widget(Paragraph::new("Loading models..."), areas[0]);
+            frame.render_widget(Paragraph::new("Loading models..."), inner);
         } else if let Some(error) = &self.error {
             frame.render_widget(
                 Paragraph::new(error.as_str()).style(Style::default().fg(Color::Red)),
-                areas[0],
+                inner,
             );
         } else {
-            let list = List::new(items).highlight_symbol("› ").highlight_style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let list = List::new(items)
+                .highlight_symbol("› ")
+                .highlight_style(Style::default().fg(Color::Cyan));
             frame.render_stateful_widget(
                 list,
-                areas[0],
+                inner,
                 &mut ListState::default().with_selected(Some(selected)),
             );
         }
-        let help = if self.error.is_some() {
-            "r Retry · Esc Cancel"
-        } else {
-            "↑/↓ Select · Enter Confirm · Esc Back"
-        };
-        frame.render_widget(
-            Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
-            areas[2],
-        );
     }
 }
 
@@ -312,23 +284,27 @@ mod tests {
         for redraw in [false, true] {
             let harness = TestHarness::default();
             let mut ui = ui_with_models(&harness).await;
-            assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
+            assert!(render(&ui, 100, 14).contains("Test Test model low"));
             dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
             let text = render(&ui, 100, 14);
-            assert!(text.contains("Choose a model"));
+            assert!(!text.contains("Choose a model"));
+            assert!(!text.contains("Enter Confirm"));
+            assert!(!text.contains("[m]"));
             assert!(text.contains("Test Test model"));
             assert!(text.contains("Test Other model"));
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
             let text = render(&ui, 100, 14);
-            assert!(text.contains("Test Other model · reasoning effort"));
+            assert!(!text.contains("reasoning effort"));
+            assert!(!text.contains("Enter Confirm"));
             assert!(text.contains("› medium"));
-            assert!(text.contains("high reasoning"));
-            assert!(text.contains("Test Test model low [m]"));
+            assert!(text.contains("medium  medium reasoning"));
+            assert!(text.contains("high    high reasoning"));
+            assert!(text.contains("Test Test model low"));
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
             assert!(!ui.threads.models.is_open());
-            assert!(render(&ui, 100, 14).contains("Test Other model high [m]"));
+            assert!(render(&ui, 100, 14).contains("Test Other model high"));
 
             if redraw {
                 let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
@@ -387,7 +363,7 @@ mod tests {
         assert!(ui.threads.models.is_open());
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
-        assert!(render(&ui, 100, 14).contains("Choose a model"));
+        assert!(render(&ui, 100, 14).contains("Test Other model"));
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(!ui.threads.models.is_open());
         assert_eq!(*ui.app.new_thread_settings(), previous);
@@ -408,7 +384,7 @@ mod tests {
             .apply_catalog(Err(anyhow::anyhow!("catalog unavailable")), &mut ui.app);
         let text = render(&ui, 100, 14);
         assert!(text.contains("catalog unavailable"));
-        assert!(text.contains("r Retry"));
+        assert!(!text.contains("r Retry"));
         dispatch(&mut ui, key(KeyCode::Char('r')), &harness).await;
         assert!(ui.threads.models.loading);
         assert!(ui.threads.models.refresh_requested);
@@ -417,7 +393,7 @@ mod tests {
         ui.threads
             .models
             .apply_catalog(harness.list_models(ui.app.working_dir()).await, &mut ui.app);
-        assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
+        assert!(render(&ui, 100, 14).contains("Test Test model low"));
     }
 
     #[tokio::test]
