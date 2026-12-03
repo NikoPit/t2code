@@ -129,6 +129,27 @@ impl ConversationView {
         if let Some(approval) = &approval {
             approval.draw(frame, areas[3]);
         } else {
+            let input_text = self.input.lines().join("\n");
+            if areas[3].height >= 3
+                && let Some((command, description)) = commands::suggestions(&input_text).next()
+            {
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            command.name(),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  Tab · {description}"),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ])),
+                    Rect::new(areas[3].x, areas[3].y, areas[3].width, 1),
+                );
+            }
             let input_area = areas[3].inner(Margin {
                 horizontal: 0,
                 vertical: 1,
@@ -461,6 +482,28 @@ mod tests {
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn command_suggestion_completes_input_with_tab() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        dispatch(&mut ui, Event::Paste("/mo".to_owned()), &harness).await;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("/model"));
+        assert!(rendered.contains("Tab"));
+
+        dispatch(&mut ui, key(KeyCode::Tab), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["/model"]);
+    }
 
     fn command_activity(command: &str) -> AgentActivity {
         AgentActivity {

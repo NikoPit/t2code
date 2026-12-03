@@ -84,6 +84,14 @@ impl Tui {
             return;
         }
 
+        if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+            let input = self.conversation.input.lines().join("\n");
+            if let Some(completed) = super::commands::complete(&input) {
+                self.conversation.set_input_text(completed);
+                return;
+            }
+        }
+
         if key.code == KeyCode::Enter {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 self.conversation.input.insert_newline();
