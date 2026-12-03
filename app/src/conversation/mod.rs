@@ -16,7 +16,7 @@ pub struct RunUpdate {
     pub event: Option<RunEvent>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
     pub id: String,
     pub content: TranscriptContent,
@@ -29,7 +29,7 @@ pub struct PendingFollowUp {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptContent {
     User { text: String },
     Assistant { text: String },
