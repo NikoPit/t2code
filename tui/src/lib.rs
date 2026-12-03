@@ -105,11 +105,19 @@ impl Tui {
         if let Event::Key(key) = &event {
             let picker_navigation = self.screen == Screen::Threads
                 && key.kind == KeyEventKind::Repeat
-                && self.threads.models.accepts_repeat(key.code);
+                && self.threads.models.accepts_repeat(*key);
             if key.kind != KeyEventKind::Press
                 && !self.is_thread_action_event(&event)
                 && !picker_navigation
             {
+                return ControlFlow::Continue(());
+            }
+            if self.screen == Screen::Threads
+                && self.threads.models.is_open()
+                && key.code == KeyCode::Char('c')
+                && key.modifiers == KeyModifiers::CONTROL
+            {
+                self.threads.models.handle_event(event, &mut self.app);
                 return ControlFlow::Continue(());
             }
             if is_copy_key(key.code, key.modifiers) {

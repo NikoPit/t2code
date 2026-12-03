@@ -1,4 +1,6 @@
-use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
+use std::cell::Cell;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -17,13 +19,7 @@ enum Stage {
 #[derive(Default)]
 struct Search {
     query: String,
-    draft: Option<String>,
-}
-
-impl Search {
-    fn text(&self) -> &str {
-        self.draft.as_deref().unwrap_or(&self.query)
-    }
+    active: bool,
 }
 
 #[derive(Default)]
@@ -32,6 +28,7 @@ pub(crate) struct ModelPickerView {
     stage: Option<Stage>,
     model_search: Search,
     effort_search: Search,
+    visible_rows: Cell<usize>,
     pub(crate) loading: bool,
     error: Option<String>,
     pub(crate) refresh_requested: bool,
@@ -114,7 +111,7 @@ impl ModelPickerView {
     }
 
     fn visible_indices(&self) -> Vec<usize> {
-        let query = self.search().text().to_lowercase();
+        let query = self.search().query.to_lowercase();
         match self.stage {
             Some(Stage::Models { .. }) => self
                 .models
@@ -155,14 +152,42 @@ impl ModelPickerView {
         }
     }
 
-    pub(crate) fn accepts_repeat(&self, code: KeyCode) -> bool {
+    fn navigation_key(key: KeyEvent, searching: bool) -> Option<KeyCode> {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => Some(KeyCode::Up),
+            (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => Some(KeyCode::Down),
+            (KeyCode::Char('b'), KeyModifiers::CONTROL) => Some(KeyCode::PageUp),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL) => Some(KeyCode::PageDown),
+            (KeyCode::Char('k'), KeyModifiers::NONE) if !searching => Some(KeyCode::Up),
+            (KeyCode::Char('j'), KeyModifiers::NONE) if !searching => Some(KeyCode::Down),
+            (
+                code @ (KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End),
+                KeyModifiers::NONE,
+            ) => Some(code),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn accepts_repeat(&self, key: KeyEvent) -> bool {
         self.is_open()
-            && (matches!(code, KeyCode::Up | KeyCode::Down)
-                || if self.search().draft.is_some() {
-                    matches!(code, KeyCode::Char(_) | KeyCode::Backspace)
-                } else {
-                    matches!(code, KeyCode::Char('j' | 'k'))
-                })
+            && (Self::navigation_key(key, self.search().active).is_some()
+                || self.search().active
+                    && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
+                    && (key.modifiers - KeyModifiers::SHIFT).is_empty())
+    }
+
+    fn cancel(&mut self) {
+        if self.search().active {
+            *self.search_mut() = Search::default();
+            self.reconcile_selection();
+        } else {
+            self.go_back();
+        }
     }
 
     fn go_back(&mut self) {
@@ -173,66 +198,56 @@ impl ModelPickerView {
         self.reconcile_selection();
     }
 
-    pub(super) fn handle_event(&mut self, event: Event, app: &mut App) {
-        if self.search().draft.is_some() {
-            if let Event::Paste(text) = &event {
+    pub(crate) fn handle_event(&mut self, event: Event, app: &mut App) {
+        let searching = self.search().active;
+        let code = match event {
+            Event::Paste(text) if searching => {
                 self.search_mut()
-                    .draft
-                    .as_mut()
-                    .unwrap()
+                    .query
                     .extend(text.chars().filter(|ch| !ch.is_control()));
                 self.reconcile_selection();
                 return;
             }
-            if let Event::Key(key) = &event {
-                if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+            Event::Key(key) => {
+                if key.code == KeyCode::Esc && key.modifiers.is_empty()
+                    || key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL
+                {
+                    self.cancel();
                     return;
                 }
-                let search = self.search_mut();
-                match key.code {
-                    KeyCode::Esc => search.draft = None,
-                    KeyCode::Enter => search.query = search.draft.take().unwrap(),
-                    KeyCode::Backspace => {
-                        search.draft.as_mut().unwrap().pop();
+                if let Some(code) = Self::navigation_key(key, searching) {
+                    code
+                } else if searching && (key.modifiers - KeyModifiers::SHIFT).is_empty() {
+                    match key.code {
+                        KeyCode::Backspace => {
+                            self.search_mut().query.pop();
+                        }
+                        KeyCode::Char(ch) if !ch.is_control() => self.search_mut().query.push(ch),
+                        KeyCode::Enter => {
+                            self.accept(app);
+                            return;
+                        }
+                        _ => return,
                     }
-                    KeyCode::Char(ch) => search.draft.as_mut().unwrap().push(ch),
-                    _ => return,
+                    self.reconcile_selection();
+                    return;
+                } else if key.modifiers.is_empty()
+                    || key.code == KeyCode::Char('/') && key.modifiers == KeyModifiers::SHIFT
+                {
+                    key.code
+                } else {
+                    return;
                 }
-                self.reconcile_selection();
-                return;
             }
-        }
-        let code = match event {
-            Event::Key(key)
-                if key.modifiers.is_empty()
-                    || key.code == KeyCode::Char('/') && key.modifiers == KeyModifiers::SHIFT =>
-            {
-                key.code
-            }
-            Event::Mouse(mouse) => match mouse.kind {
+            Event::Mouse(mouse) if mouse.modifiers.is_empty() => match mouse.kind {
                 MouseEventKind::ScrollUp => KeyCode::Up,
                 MouseEventKind::ScrollDown => KeyCode::Down,
                 _ => return,
             },
             _ => return,
         };
-        if code == KeyCode::Char('q') {
-            self.stage = None;
-            return;
-        }
-        if code == KeyCode::Left {
-            if matches!(self.stage, Some(Stage::Efforts { .. })) {
-                self.go_back();
-            }
-            return;
-        }
-        if matches!(code, KeyCode::Esc | KeyCode::Char('h')) {
-            self.go_back();
-            return;
-        }
         if code == KeyCode::Char('/') {
-            let search = self.search_mut();
-            search.draft = Some(search.query.clone());
+            self.search_mut().active = true;
             return;
         }
         if self.error.is_some() && code == KeyCode::Char('r') {
@@ -242,10 +257,28 @@ impl ModelPickerView {
         if self.loading || self.models.is_empty() {
             return;
         }
+        if code == KeyCode::Enter {
+            self.accept(app);
+            return;
+        }
+        if let KeyCode::Char(ch @ '1'..='9') = code {
+            let index = ch as usize - '1' as usize;
+            let count = match self.stage {
+                Some(Stage::Models { .. }) => self.models.len(),
+                Some(Stage::Efforts { model, .. }) => self.efforts(model).len(),
+                None => return,
+            };
+            if index < count {
+                *self.selected_mut().unwrap() = index;
+                self.accept(app);
+            }
+            return;
+        }
         let visible = self.visible_indices();
         if visible.is_empty() {
             return;
         }
+        let page_size = self.visible_rows.get().max(1);
         let Some(selected) = self.selected_mut() else {
             return;
         };
@@ -254,43 +287,67 @@ impl ModelPickerView {
             .position(|index| index == selected)
             .unwrap_or(0);
         match code {
-            KeyCode::Up | KeyCode::Char('k') => *selected = visible[position.saturating_sub(1)],
-            KeyCode::Down | KeyCode::Char('j') => {
-                *selected = visible[(position + 1).min(visible.len() - 1)]
+            KeyCode::Up => *selected = visible[(position + visible.len() - 1) % visible.len()],
+            KeyCode::Down => *selected = visible[(position + 1) % visible.len()],
+            KeyCode::PageUp => *selected = visible[position.saturating_sub(page_size)],
+            KeyCode::PageDown => {
+                *selected = visible[position.saturating_add(page_size).min(visible.len() - 1)]
             }
             KeyCode::Home => *selected = visible[0],
             KeyCode::End => *selected = *visible.last().unwrap(),
-            KeyCode::Enter => match self.stage {
-                Some(Stage::Models { selected: model }) => {
-                    let current = app.new_thread_settings();
-                    let effort = if Some(&self.models[model].id) == current.model.as_ref() {
-                        current
-                            .reasoning_effort
-                            .as_deref()
-                            .unwrap_or(&self.models[model].default_reasoning_effort)
-                    } else {
-                        &self.models[model].default_reasoning_effort
-                    };
-                    let selected = self
-                        .efforts(model)
-                        .iter()
-                        .position(|option| option.effort == effort)
-                        .unwrap_or(0);
-                    self.stage = Some(Stage::Efforts { model, selected });
-                    self.effort_search = Search::default();
-                }
-                Some(Stage::Efforts { model, selected }) => {
-                    let effort = self.efforts(model)[selected].effort.clone();
-                    app.set_new_thread_settings(ModelSettings {
-                        model: Some(self.models[model].id.clone()),
-                        reasoning_effort: (effort != "default").then_some(effort),
-                    });
-                    self.stage = None;
-                }
-                None => {}
-            },
             _ => {}
         }
+    }
+
+    fn accept(&mut self, app: &mut App) {
+        if self.loading || self.error.is_some() {
+            return;
+        }
+        if self.visible_indices().is_empty() {
+            self.go_back();
+            return;
+        }
+        match self.stage {
+            Some(Stage::Models { selected: model }) => {
+                let efforts = self.efforts(model);
+                if efforts.len() == 1 && !matches!(efforts[0].effort.as_str(), "max" | "ultra") {
+                    self.apply_selection(model, &efforts[0].effort, app);
+                    return;
+                }
+                let current = app.new_thread_settings();
+                let effort = if Some(&self.models[model].id) == current.model.as_ref() {
+                    current
+                        .reasoning_effort
+                        .as_deref()
+                        .unwrap_or(&self.models[model].default_reasoning_effort)
+                } else {
+                    &self.models[model].default_reasoning_effort
+                };
+                let selected = efforts
+                    .iter()
+                    .position(|option| option.effort == effort)
+                    .or_else(|| {
+                        efforts.iter().position(|option| {
+                            option.effort == self.models[model].default_reasoning_effort
+                        })
+                    })
+                    .unwrap_or(0);
+                self.stage = Some(Stage::Efforts { model, selected });
+                self.effort_search = Search::default();
+            }
+            Some(Stage::Efforts { model, selected }) => {
+                self.apply_selection(model, &self.efforts(model)[selected].effort, app);
+            }
+            None => {}
+        }
+    }
+
+    fn apply_selection(&mut self, model: usize, effort: &str, app: &mut App) {
+        app.set_new_thread_settings(ModelSettings {
+            model: Some(self.models[model].id.clone()),
+            reasoning_effort: (effort != "default").then(|| effort.to_owned()),
+        });
+        self.stage = None;
     }
 
     pub(super) fn footer(&self, settings: &ModelSettings, harness_name: &str) -> Line<'static> {
@@ -358,7 +415,7 @@ impl ModelPickerView {
         let area = frame.area();
         let width = area.width.min(76);
         let search = self.search();
-        let show_search = search.draft.is_some() || !search.query.is_empty();
+        let show_search = search.active;
         let height = area
             .height
             .min((items.len().max(1) + 2 + usize::from(show_search)).min(u16::MAX as usize) as u16);
@@ -379,14 +436,15 @@ impl ModelPickerView {
             Constraint::Length(u16::from(show_search)),
         ])
         .split(inner);
+        self.visible_rows.set(areas[0].height as usize);
         if show_search {
-            let query = format!("/{}", search.text());
+            let query = format!("/{}", search.query);
             let offset = query
                 .width()
                 .saturating_sub(areas[1].width.saturating_sub(1) as usize)
                 .min(u16::MAX as usize) as u16;
             frame.render_widget(Paragraph::new(query.as_str()).scroll((0, offset)), areas[1]);
-            if search.draft.is_some() && areas[1].width > 0 && areas[1].height > 0 {
+            if search.active && areas[1].width > 0 && areas[1].height > 0 {
                 let cursor = query
                     .width()
                     .saturating_sub(offset as usize)
@@ -623,54 +681,171 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn back_keys_return_to_models_and_q_closes_either_page() {
+    async fn escape_and_control_c_cancel_the_current_page_and_other_back_keys_are_ignored() {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
         let previous = ui.app.new_thread_settings().clone();
-        for back in [KeyCode::Left, KeyCode::Char('h'), KeyCode::Esc] {
+        for cancel in [key(KeyCode::Esc), control_key('c')] {
             dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
-            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
-            dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-            dispatch(&mut ui, key(back), &harness).await;
+            for effort_page in [false, true] {
+                if effort_page {
+                    dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+                }
+                for code in [
+                    KeyCode::Left,
+                    KeyCode::Right,
+                    KeyCode::Char('h'),
+                    KeyCode::Char('l'),
+                    KeyCode::Char('q'),
+                ] {
+                    dispatch(&mut ui, key(code), &harness).await;
+                    assert!(ui.threads.models.is_open());
+                    assert_eq!(
+                        matches!(ui.threads.models.stage, Some(Stage::Efforts { .. })),
+                        effort_page
+                    );
+                }
+            }
+            dispatch(&mut ui, cancel.clone(), &harness).await;
+            assert!(matches!(
+                ui.threads.models.stage,
+                Some(Stage::Models { .. })
+            ));
+            dispatch(&mut ui, cancel, &harness).await;
+            assert!(!ui.threads.models.is_open());
+            assert_eq!(ui.screen, Screen::Threads);
+            assert_eq!(*ui.app.new_thread_settings(), previous);
+            assert!(ui.quit_deadline.is_none());
+        }
+    }
+
+    fn control_key(ch: char) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL))
+    }
+
+    #[tokio::test]
+    async fn codex_navigation_wraps_supports_control_keys_and_number_selection() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        for up in [
+            key(KeyCode::Up),
+            key(KeyCode::Char('k')),
+            control_key('p'),
+            control_key('k'),
+        ] {
+            dispatch(&mut ui, up, &harness).await;
             assert!(matches!(
                 ui.threads.models.stage,
                 Some(Stage::Models { selected: 1 })
             ));
-            dispatch(&mut ui, key(back), &harness).await;
-            if back == KeyCode::Left {
-                assert!(matches!(
-                    ui.threads.models.stage,
-                    Some(Stage::Models { selected: 1 })
-                ));
-                assert_eq!(*ui.app.new_thread_settings(), previous);
-                dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
+            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+            assert!(matches!(
+                ui.threads.models.stage,
+                Some(Stage::Models { selected: 0 })
+            ));
+        }
+        for down in [
+            key(KeyCode::Down),
+            key(KeyCode::Char('j')),
+            control_key('n'),
+            control_key('j'),
+        ] {
+            dispatch(&mut ui, key(KeyCode::End), &harness).await;
+            dispatch(&mut ui, down, &harness).await;
+            assert!(matches!(
+                ui.threads.models.stage,
+                Some(Stage::Models { selected: 0 })
+            ));
+        }
+        dispatch(&mut ui, key(KeyCode::Char('9')), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: 0 })
+        ));
+        dispatch(&mut ui, key(KeyCode::Char('2')), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Efforts {
+                model: 1,
+                selected: 0
+            })
+        ));
+        dispatch(&mut ui, key(KeyCode::Char('2')), &harness).await;
+        assert!(!ui.threads.models.is_open());
+        assert_eq!(
+            *ui.app.new_thread_settings(),
+            ModelSettings {
+                model: Some("other-model".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_with_one_supported_effort_is_selected_without_an_effort_page() {
+        for custom in [false, true] {
+            let harness = TestHarness::default();
+            let mut ui = ui_with_models(&harness).await;
+            let model = &mut ui.threads.models.models[1];
+            model.reasoning_efforts = if custom {
+                Vec::new()
             } else {
-                assert!(!ui.threads.models.is_open());
-            }
-        }
-        for efforts in [false, true] {
+                vec![ReasoningEffort {
+                    effort: "high".to_owned(),
+                    description: "More reasoning".to_owned(),
+                }]
+            };
             dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
-            if efforts {
-                dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-            }
-            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
-                dispatch(
-                    &mut ui,
-                    Event::Key(KeyEvent::new_with_kind(
-                        KeyCode::Char('q'),
-                        KeyModifiers::NONE,
-                        kind,
-                    )),
-                    &harness,
-                )
-                .await;
-                assert!(ui.threads.models.is_open());
-            }
-            dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
+            dispatch(&mut ui, key(KeyCode::Char('2')), &harness).await;
             assert!(!ui.threads.models.is_open());
-            assert_eq!(ui.screen, Screen::Threads);
-            assert_eq!(*ui.app.new_thread_settings(), previous);
+            assert_eq!(
+                ui.app.new_thread_settings().model.as_deref(),
+                Some("other-model")
+            );
+            assert_eq!(
+                ui.app.new_thread_settings().reasoning_effort.as_deref(),
+                Some(if custom { "medium" } else { "high" })
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn page_navigation_moves_by_visible_rows_and_clamps_at_each_end() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        for index in 0..20 {
+            let mut model = ui.threads.models.models[0].clone();
+            model.id = format!("model-{index}");
+            ui.threads.models.models.push(model);
+        }
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        render(&ui, 100, 8);
+        for down in [key(KeyCode::PageDown), control_key('f')] {
+            dispatch(&mut ui, key(KeyCode::Home), &harness).await;
+            dispatch(&mut ui, down, &harness).await;
+            assert!(matches!(
+                ui.threads.models.stage,
+                Some(Stage::Models { selected: 6 })
+            ));
+        }
+        dispatch(&mut ui, key(KeyCode::End), &harness).await;
+        dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: 21 })
+        ));
+        dispatch(&mut ui, control_key('b'), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: 15 })
+        ));
+        dispatch(&mut ui, key(KeyCode::Home), &harness).await;
+        dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: 0 })
+        ));
     }
 
     async fn type_query(ui: &mut Tui, text: &str, harness: &TestHarness) {
@@ -690,25 +865,18 @@ mod tests {
         let text = render(&ui, 100, 14);
         assert!(text.contains("› Test Other model"));
         assert!(text.contains("/OTHER"));
-        assert!(ui.threads.models.is_open());
-        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        assert!(matches!(
-            ui.threads.models.stage,
-            Some(Stage::Models { selected: 1 })
-        ));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(matches!(
             ui.threads.models.stage,
             Some(Stage::Efforts { model: 1, .. })
         ));
-        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
         assert!(render(&ui, 100, 14).contains("/OTHER"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         type_query(&mut ui, "high reasoning", &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
         assert!(render(&ui, 100, 14).contains("› high    high reasoning"));
-        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(!ui.threads.models.is_open());
         assert_eq!(
@@ -721,41 +889,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_cancellation_empty_results_and_editing_do_not_activate_entries() {
+    async fn escape_clears_search_and_enter_with_no_matches_cancels_the_page() {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
         let previous = ui.app.new_thread_settings().clone();
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         type_query(&mut ui, "q", &harness).await;
         assert!(render(&ui, 100, 14).contains("No matches"));
-        assert!(ui.threads.models.is_open());
         for size in [(0, 0), (1, 1), (12, 4), (24, 8)] {
             render(&ui, size.0, size.1);
         }
-        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        for code in [KeyCode::Down, KeyCode::Up, KeyCode::End, KeyCode::Enter] {
-            dispatch(&mut ui, key(code), &harness).await;
-        }
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(ui.threads.models.is_open());
+        assert!(!ui.threads.models.search().active);
+        assert_eq!(ui.threads.models.visible_indices(), [0, 1]);
+
+        type_query(&mut ui, "1", &harness).await;
+        assert!(ui.threads.models.visible_indices().is_empty());
         assert!(matches!(
             ui.threads.models.stage,
             Some(Stage::Models { .. })
         ));
-        assert_eq!(*ui.app.new_thread_settings(), previous);
-
-        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
         dispatch(&mut ui, key(KeyCode::Backspace), &harness).await;
         dispatch(&mut ui, Event::Paste("other-model".to_owned()), &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
-        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
-        assert_eq!(ui.threads.models.search().text(), "q");
-        assert!(ui.threads.models.visible_indices().is_empty());
-
-        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
-        dispatch(&mut ui, key(KeyCode::Backspace), &harness).await;
-        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        dispatch(&mut ui, control_key('c'), &harness).await;
+        assert!(ui.threads.models.is_open());
+        assert!(!ui.threads.models.search().active);
         assert_eq!(ui.threads.models.visible_indices(), [0, 1]);
-        assert!(!render(&ui, 100, 14).contains("No matches"));
-        dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
+        type_query(&mut ui, "no-match", &harness).await;
+        for code in [KeyCode::Down, KeyCode::Up, KeyCode::End] {
+            dispatch(&mut ui, key(code), &harness).await;
+        }
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(!ui.threads.models.is_open());
+        assert_eq!(*ui.app.new_thread_settings(), previous);
+    }
+
+    #[tokio::test]
+    async fn arrows_and_control_navigation_work_while_searching() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        type_query(&mut ui, "model", &harness).await;
+        for navigate in [key(KeyCode::Down), control_key('n')] {
+            dispatch(&mut ui, key(KeyCode::Home), &harness).await;
+            dispatch(&mut ui, navigate, &harness).await;
+            assert!(matches!(
+                ui.threads.models.stage,
+                Some(Stage::Models { selected: 1 })
+            ));
+        }
+        dispatch(&mut ui, key(KeyCode::Char('h')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
+        assert_eq!(ui.threads.models.search().query, "modelhq");
+        assert!(ui.threads.models.is_open());
     }
 }
