@@ -175,7 +175,7 @@ impl ThreadListView {
         }
         let muted = Style::default().fg(Color::DarkGray);
         let label = Style::default().fg(Color::Gray);
-        let shortcut = Style::default().fg(Color::Gray);
+        let shortcut = muted;
         let shortcut_key = shortcut.add_modifier(Modifier::BOLD);
         let emphasis = Style::default()
             .fg(Color::White)
@@ -295,11 +295,11 @@ mod tests {
             .collect::<String>();
         assert!(footer.starts_with(" Worktree on [w]"));
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(13, 5)].fg, Color::Gray);
+        assert_eq!(buffer[(13, 5)].fg, Color::DarkGray);
         assert!(!buffer[(13, 5)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buffer[(14, 5)].fg, Color::Gray);
+        assert_eq!(buffer[(14, 5)].fg, Color::DarkGray);
         assert!(buffer[(14, 5)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buffer[(15, 5)].fg, Color::Gray);
+        assert_eq!(buffer[(15, 5)].fg, Color::DarkGray);
         assert!(!buffer[(15, 5)].modifier.contains(Modifier::BOLD));
 
         for event in [
