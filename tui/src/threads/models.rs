@@ -402,11 +402,18 @@ impl ModelPickerView {
                 areas[0],
             );
         } else {
-            let list = List::new(items).highlight_symbol("› ").highlight_style(
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            );
+            let list = List::new(items)
+                .highlight_symbol(Line::from(Span::styled(
+                    "› ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )))
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                );
             frame.render_stateful_widget(
                 list,
                 areas[0],
@@ -463,8 +470,8 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, ui)).unwrap();
         let cells = &terminal.backend().buffer().content;
         let marker = cells.iter().position(|cell| cell.symbol() == "›").unwrap();
-        for index in [marker, marker + 2] {
-            assert_eq!(cells[index].fg, Color::White);
+        for (index, color) in [(marker, Color::Cyan), (marker + 2, Color::White)] {
+            assert_eq!(cells[index].fg, color);
             assert!(cells[index].modifier.contains(Modifier::BOLD));
         }
     }
