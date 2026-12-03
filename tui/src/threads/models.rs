@@ -16,6 +16,13 @@ enum Stage {
     Efforts { model: usize, selected: usize },
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ModelPickerTarget {
+    #[default]
+    NewThread,
+    CurrentThread,
+}
+
 #[derive(Default)]
 struct Search {
     query: String,
@@ -33,6 +40,7 @@ pub(crate) struct ModelPickerView {
     pub(crate) loading: bool,
     error: Option<String>,
     pub(crate) refresh_requested: bool,
+    target: ModelPickerTarget,
 }
 
 impl ModelPickerView {
@@ -46,8 +54,14 @@ impl ModelPickerView {
         self.refresh_requested = true;
     }
 
-    pub(super) fn open(&mut self, settings: &ModelSettings, harness_name: &str) {
+    pub(crate) fn open(
+        &mut self,
+        settings: &ModelSettings,
+        harness_name: &str,
+        target: ModelPickerTarget,
+    ) {
         harness_name.clone_into(&mut self.harness_name);
+        self.target = target;
         self.model_search = Search::default();
         self.effort_search = Search::default();
         self.stage = Some(Stage::Models {
@@ -64,12 +78,18 @@ impl ModelPickerView {
             Ok(catalog) if !catalog.models.is_empty() => {
                 self.models = catalog.models;
                 self.error = None;
-                if app.new_thread_settings().model.is_none() {
+                if matches!(self.target, ModelPickerTarget::NewThread)
+                    && app.new_thread_settings().model.is_none()
+                {
                     app.set_new_thread_settings(catalog.default_settings);
                 }
                 if self.is_open() {
+                    let settings = match self.target {
+                        ModelPickerTarget::NewThread => app.new_thread_settings(),
+                        ModelPickerTarget::CurrentThread => app.focused_model_settings(),
+                    };
                     self.stage = Some(Stage::Models {
-                        selected: self.model_index(app.new_thread_settings()),
+                        selected: self.model_index(settings),
                     });
                     self.reconcile_selection();
                 }
@@ -328,7 +348,10 @@ impl ModelPickerView {
                     self.apply_selection(model, &efforts[0].effort, app);
                     return;
                 }
-                let current = app.new_thread_settings();
+                let current = match self.target {
+                    ModelPickerTarget::NewThread => app.new_thread_settings(),
+                    ModelPickerTarget::CurrentThread => app.focused_model_settings(),
+                };
                 let effort = if Some(&self.models[model].id) == current.model.as_ref() {
                     current
                         .reasoning_effort
@@ -357,10 +380,14 @@ impl ModelPickerView {
     }
 
     fn apply_selection(&mut self, model: usize, effort: &str, app: &mut App) {
-        app.set_new_thread_settings(ModelSettings {
+        let settings = ModelSettings {
             model: Some(self.models[model].id.clone()),
             reasoning_effort: (effort != "default").then(|| effort.to_owned()),
-        });
+        };
+        match self.target {
+            ModelPickerTarget::NewThread => app.set_new_thread_settings(settings),
+            ModelPickerTarget::CurrentThread => app.set_focused_model_settings(settings),
+        }
         self.stage = None;
     }
 
@@ -387,7 +414,7 @@ impl ModelPickerView {
         ])
     }
 
-    pub(super) fn draw(&self, frame: &mut ratatui::Frame<'_>, harness_name: &str) {
+    pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>, harness_name: &str) {
         let Some(stage) = &self.stage else { return };
         let visible = self.visible_indices();
         let (items, selected) = match *stage {
@@ -529,6 +556,32 @@ mod tests {
         });
         ui.threads.models.apply_catalog(Ok(catalog), &mut ui.app);
         ui
+    }
+
+    #[tokio::test]
+    async fn model_command_opens_picker_for_the_current_conversation() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        ui.app
+            .apply_thread_refresh_result(Ok(vec![t2code_harness::test_support::test_thread()]));
+        ui.app
+            .open_loaded_thread(t2code_harness::test_support::test_thread(), Vec::new());
+        ui.screen = Screen::Conversation;
+
+        for character in "/model".chars() {
+            dispatch(&mut ui, key(KeyCode::Char(character)), &harness).await;
+        }
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        assert!(ui.threads.models.is_open());
+        assert!(render(&ui, 100, 14).contains("Test Test model"));
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(!ui.threads.models.is_open());
+        assert_eq!(
+            ui.app.focused_model_settings().model.as_deref(),
+            Some("test-model")
+        );
     }
 
     fn render(ui: &Tui, width: u16, height: u16) -> String {

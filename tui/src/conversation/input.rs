@@ -1,3 +1,4 @@
+use super::super::threads::models::ModelPickerTarget;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
@@ -15,6 +16,10 @@ impl Tui {
     }
 
     pub(crate) async fn handle_conversation_event(&mut self, event: Event, harness: &impl Harness) {
+        if self.threads.models.is_open() {
+            self.threads.models.handle_event(event, &mut self.app);
+            return;
+        }
         match event {
             Event::Key(key) => self.handle_conversation_key(key, harness).await,
             Event::Mouse(mouse) => match mouse.kind {
@@ -194,6 +199,19 @@ impl Tui {
 
     async fn submit_prompt(&mut self, harness: &impl Harness) {
         let prompt = self.conversation.input.lines().join("\n");
+        if let Some(command) = super::commands::parse(&prompt) {
+            match command {
+                super::commands::Command::Model => {
+                    self.threads.models.open(
+                        self.app.focused_model_settings(),
+                        self.harness_name,
+                        ModelPickerTarget::CurrentThread,
+                    );
+                    self.conversation.clear_prompt();
+                }
+            }
+            return;
+        }
         if self.app.submit_prompt(prompt, harness).await {
             self.conversation.invalidate_transcript_cache();
             self.conversation.clear_prompt();

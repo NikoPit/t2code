@@ -21,7 +21,7 @@ pub(super) enum ThreadAction {
 }
 
 mod actions;
-mod models;
+pub(crate) mod models;
 
 #[cfg(test)]
 use crate::{Screen, Tui};

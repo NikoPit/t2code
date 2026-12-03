@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 mod activity;
 mod approval;
+mod commands;
 mod input;
 
 use self::activity::render_activity;
