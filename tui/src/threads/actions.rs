@@ -12,6 +12,9 @@ impl Tui {
         if self.screen != Screen::Threads {
             return false;
         }
+        if self.threads.models.is_open() {
+            return false;
+        }
         let Event::Key(key) = event else {
             return false;
         };
@@ -31,6 +34,9 @@ impl Tui {
     }
 
     pub(crate) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
+        if self.threads.models.is_open() {
+            return None;
+        }
         let Event::Key(key) = event else {
             return None;
         };
@@ -73,6 +79,9 @@ impl Tui {
                 }
             }
             ThreadAction::Create => {
+                if self.threads.models.loading {
+                    return;
+                }
                 if self.app.create_thread(harness).await.is_ok() {
                     self.open_conversation();
                 }
@@ -114,6 +123,9 @@ impl Tui {
     {
         match action {
             ThreadAction::Create => {
+                if self.threads.models.loading {
+                    return Ok(());
+                }
                 let future = self.app.prepare_thread_creation(harness);
                 let result = self.wait_for_future_with_redraw(terminal, future).await?;
                 if self.app.apply_thread_creation_result(result).is_ok() {
@@ -261,6 +273,10 @@ impl Tui {
     }
 
     pub(crate) async fn handle_threads_event(&mut self, event: Event, harness: &impl Harness) {
+        if self.threads.models.is_open() {
+            self.threads.models.handle_event(event, &mut self.app);
+            return;
+        }
         let key = match event {
             Event::Key(key) => key,
             Event::Mouse(mouse) => {
@@ -288,6 +304,9 @@ impl Tui {
             return;
         }
         match key.code {
+            KeyCode::Char('m') if key.modifiers.is_empty() => {
+                self.threads.models.open(self.app.new_thread_settings());
+            }
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self
                 .threads

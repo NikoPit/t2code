@@ -21,6 +21,7 @@ pub(super) enum ThreadAction {
 }
 
 mod actions;
+mod models;
 
 #[cfg(test)]
 use crate::{Screen, Tui};
@@ -32,6 +33,7 @@ pub(super) struct ThreadListView {
     pub(super) selected: usize,
     pub(super) refresh_requested: bool,
     pub(super) pending_delete: Option<HarnessThread>,
+    pub(super) models: models::ModelPickerView,
 }
 
 impl ThreadListView {
@@ -51,6 +53,7 @@ impl ThreadListView {
         app: &App,
         spinner_frame: usize,
         quit_pending: bool,
+        harness_name: &str,
     ) {
         let threads = app.threads();
         let conversations = app.conversation();
@@ -200,6 +203,7 @@ impl ThreadListView {
             frame,
             areas[3],
             [
+                self.models.footer(app.new_thread_settings(), harness_name),
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
             ],
@@ -208,6 +212,7 @@ impl ThreadListView {
             let area = frame.area();
             draw_delete_confirmation(frame, area, thread);
         }
+        self.models.draw(frame, harness_name);
     }
 }
 
@@ -288,24 +293,25 @@ mod tests {
         let repository = git_repository();
         let harness = TestHarness::default();
         let mut ui = Tui::new(repository.path().to_owned(), "Test");
-        let mut terminal = Terminal::new(TestBackend::new(24, 6)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::Off);
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::On);
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        let footer = (0..24)
+        let footer = (0..100)
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
-        assert!(footer.starts_with(" Worktree on [w]"));
+        assert!(footer.contains("Worktree on [w]"));
+        let start = UnicodeWidthStr::width(&footer[..footer.find("Worktree").unwrap()]) as u16;
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(13, 5)].fg, Color::DarkGray);
-        assert!(!buffer[(13, 5)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buffer[(14, 5)].fg, Color::DarkGray);
-        assert!(buffer[(14, 5)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buffer[(15, 5)].fg, Color::DarkGray);
-        assert!(!buffer[(15, 5)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buffer[(10, 5)].fg, Color::White);
-        assert!(buffer[(10, 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(start + 12, 5)].fg, Color::DarkGray);
+        assert!(!buffer[(start + 12, 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(start + 13, 5)].fg, Color::DarkGray);
+        assert!(buffer[(start + 13, 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(start + 14, 5)].fg, Color::DarkGray);
+        assert!(!buffer[(start + 14, 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(start + 9, 5)].fg, Color::White);
+        assert!(buffer[(start + 9, 5)].modifier.contains(Modifier::BOLD));
 
         for event in [
             Event::Key(crossterm::event::KeyEvent::new(
@@ -333,13 +339,13 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::Off);
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        let footer = (0..24)
+        let footer = (0..100)
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
-        assert!(footer.starts_with(" Worktree off [w]"));
+        assert!(footer.contains("Worktree off [w]"));
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(10, 5)].fg, Color::White);
-        assert!(buffer[(10, 5)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(start + 9, 5)].fg, Color::White);
+        assert!(buffer[(start + 9, 5)].modifier.contains(Modifier::BOLD));
     }
 
     #[tokio::test]

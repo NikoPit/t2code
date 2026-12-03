@@ -6,13 +6,13 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use codex_codes::{
-    AsyncClient, ModelListParams, ModelListResponse, SortDirection, Thread, ThreadDeleteParams,
-    ThreadItemsListCursor, ThreadItemsListParams, ThreadItemsListResponse, ThreadListParams,
-    ThreadListResponse, ThreadResumeParams, ThreadSortKey,
+    AsyncClient, SortDirection, Thread, ThreadDeleteParams, ThreadItemsListCursor,
+    ThreadItemsListParams, ThreadItemsListResponse, ThreadListParams, ThreadListResponse,
+    ThreadResumeParams, ThreadSortKey,
 };
 use tokio::time::timeout;
 
-use t2code_harness::{HarnessThread, ThreadMessage};
+use t2code_harness::{HarnessThread, ModelSettings, ThreadMessage};
 
 use super::items::normalize_history_item;
 use super::session::{STARTUP_TIMEOUT, connect, thread_params};
@@ -83,10 +83,11 @@ async fn list_with_client(client: &mut AsyncClient) -> Result<Vec<HarnessThread>
         .collect())
 }
 
-pub(super) async fn create(working_dir: &Path) -> Result<HarnessThread> {
+pub(super) async fn create(working_dir: &Path, settings: &ModelSettings) -> Result<HarnessThread> {
     let mut client = connect(working_dir).await?;
     let result = async {
-        let params = thread_params(working_dir)?;
+        let mut params = thread_params(working_dir)?;
+        super::models::apply_settings(&mut params, settings);
         let response = timeout(STARTUP_TIMEOUT, client.thread_start(&params))
             .await
             .context("Codex thread creation timed out")??;
@@ -136,35 +137,12 @@ async fn model_display_names(
     model_provider: Option<String>,
 ) -> Result<HashMap<String, String>> {
     let mut display_names = HashMap::new();
-    let mut cursor = None;
-    let mut seen_cursors = HashSet::new();
-    loop {
-        let params = ModelListParams {
-            cursor,
-            limit: Some(PAGE_SIZE),
-            model_provider: model_provider.clone(),
-            ..Default::default()
-        };
-        let page: ModelListResponse = timeout(
-            STARTUP_TIMEOUT,
-            client.request(codex_codes::protocol::methods::MODEL_LIST, &params),
-        )
-        .await
-        .context("Codex model listing timed out")??;
-        for model in page.data {
-            if model.display_name.trim().is_empty() {
-                continue;
-            }
-            display_names.insert(model.id, model.display_name.clone());
-            display_names.insert(model.model, model.display_name);
+    for model in super::models::list_with_client(client, model_provider).await? {
+        if model.display_name.trim().is_empty() {
+            continue;
         }
-        match page.next_cursor {
-            Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
-                cursor = Some(next_cursor);
-            }
-            Some(_) => bail!("Codex returned a repeated model-list cursor"),
-            None => break,
-        }
+        display_names.insert(model.id, model.display_name.clone());
+        display_names.insert(model.model, model.display_name);
     }
     Ok(display_names)
 }

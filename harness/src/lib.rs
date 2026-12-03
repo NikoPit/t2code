@@ -18,6 +18,33 @@ pub struct RunRequest {
     pub working_dir: PathBuf,
     pub thread_id: String,
     pub prompt: String,
+    pub model_settings: ModelSettings,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelSettings {
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningEffort {
+    pub effort: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessModel {
+    pub id: String,
+    pub display_name: String,
+    pub reasoning_efforts: Vec<ReasoningEffort>,
+    pub default_reasoning_effort: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCatalog {
+    pub models: Vec<HarnessModel>,
+    pub default_settings: ModelSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,7 +301,13 @@ pub trait Harness: Send + Sync {
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>>;
 
-    async fn create_thread(&self, working_dir: &Path) -> Result<HarnessThread>;
+    async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog>;
+
+    async fn create_thread(
+        &self,
+        working_dir: &Path,
+        settings: &ModelSettings,
+    ) -> Result<HarnessThread>;
 
     async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
 

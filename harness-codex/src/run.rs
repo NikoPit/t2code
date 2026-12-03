@@ -87,7 +87,8 @@ async fn drive<C: CodexSession + ?Sized>(
     {
         Ok(Ok(())) => requested_thread_id.clone(),
         Ok(Err(ResumeError::NoSavedRollout)) => {
-            let params = thread_params(&request.working_dir)?;
+            let mut params = thread_params(&request.working_dir)?;
+            super::models::apply_settings(&mut params, &request.model_settings);
             timeout(STARTUP_TIMEOUT, client.begin_thread(params))
                 .await
                 .context("Codex thread creation timed out")??
@@ -99,7 +100,7 @@ async fn drive<C: CodexSession + ?Sized>(
     };
     let turn_id = timeout(
         STARTUP_TIMEOUT,
-        client.begin_turn(thread_id.clone(), request.prompt),
+        client.begin_turn(thread_id.clone(), request.prompt, request.model_settings),
     )
     .await
     .context("Codex did not start the run in time")??;
@@ -200,7 +201,8 @@ mod tests {
         resume_error: Option<codex_codes::Error>,
         resume_without_rollout: bool,
         resumed_thread: Option<String>,
-        started_thread: bool,
+        started_thread: Option<codex_codes::ThreadStartParams>,
+        started_settings: Vec<t2code_harness::ModelSettings>,
         started_turn: Option<(String, String)>,
         started_prompts: Arc<tokio::sync::Mutex<Vec<String>>>,
         begin_turn_barrier: Option<Arc<tokio::sync::Barrier>>,
@@ -212,7 +214,7 @@ mod tests {
     impl CodexSession for FakeSession {
         async fn begin_thread(&mut self, params: codex_codes::ThreadStartParams) -> Result<String> {
             assert_eq!(params.ephemeral, Some(false));
-            self.started_thread = true;
+            self.started_thread = Some(params);
             Ok("thread-created".to_owned())
         }
 
@@ -230,7 +232,13 @@ mod tests {
             Ok(())
         }
 
-        async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {
+        async fn begin_turn(
+            &mut self,
+            thread_id: String,
+            prompt: String,
+            settings: t2code_harness::ModelSettings,
+        ) -> Result<String> {
+            self.started_settings.push(settings);
             self.started_prompts.lock().await.push(prompt.clone());
             self.started_turn = Some((thread_id, prompt));
             if let Some(barrier) = &self.begin_turn_barrier {
@@ -306,7 +314,8 @@ mod tests {
                 }),
                 resume_without_rollout: false,
                 resumed_thread: None,
-                started_thread: false,
+                started_thread: None,
+                started_settings: Vec::new(),
                 started_turn: None,
                 started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
                 begin_turn_barrier: None,
@@ -319,6 +328,7 @@ mod tests {
             let error = run_with_session(
                 &mut client,
                 RunRequest {
+                    model_settings: Default::default(),
                     working_dir: directory.path().to_owned(),
                     thread_id: "thread-1".to_owned(),
                     prompt: "hello".to_owned(),
@@ -406,7 +416,8 @@ mod tests {
             resume_error: None,
             resume_without_rollout: false,
             resumed_thread: None,
-            started_thread: false,
+            started_thread: None,
+            started_settings: Vec::new(),
             started_turn: None,
             started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             begin_turn_barrier: None,
@@ -436,6 +447,7 @@ mod tests {
         let mut drive = Box::pin(drive(
             &mut client,
             RunRequest {
+                model_settings: Default::default(),
                 working_dir: directory.path().to_owned(),
                 thread_id: "thread-1".to_owned(),
                 prompt: "Run the tests".to_owned(),
@@ -467,7 +479,7 @@ mod tests {
         let events = consumer.await.unwrap();
 
         assert_eq!(client.resumed_thread.as_deref(), Some("thread-1"));
-        assert!(!client.started_thread);
+        assert!(client.started_thread.is_none());
         assert_eq!(
             client.started_turn,
             Some(("thread-1".to_owned(), "Run the tests".to_owned()))
@@ -533,7 +545,8 @@ mod tests {
             resume_error: None,
             resume_without_rollout: true,
             resumed_thread: None,
-            started_thread: false,
+            started_thread: None,
+            started_settings: Vec::new(),
             started_turn: None,
             started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             begin_turn_barrier: None,
@@ -548,6 +561,10 @@ mod tests {
         drive(
             &mut client,
             RunRequest {
+                model_settings: t2code_harness::ModelSettings {
+                    model: Some("chosen-model".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                },
                 working_dir: directory.path().to_owned(),
                 thread_id: "turnless-thread".to_owned(),
                 prompt: "hello".to_owned(),
@@ -560,7 +577,19 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(client.started_thread);
+        let params = client.started_thread.as_ref().unwrap();
+        assert_eq!(params.model.as_deref(), Some("chosen-model"));
+        assert_eq!(
+            params.config.as_ref().unwrap()["model_reasoning_effort"],
+            "high"
+        );
+        assert_eq!(
+            client.started_settings,
+            [t2code_harness::ModelSettings {
+                model: Some("chosen-model".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            }]
+        );
         assert_eq!(
             client.started_turn,
             Some(("thread-created".to_owned(), "hello".to_owned()))
@@ -597,7 +626,8 @@ mod tests {
                 resume_error: None,
                 resume_without_rollout: false,
                 resumed_thread: None,
-                started_thread: false,
+                started_thread: None,
+                started_settings: Vec::new(),
                 started_turn: None,
                 started_prompts: Arc::clone(&started_prompts),
                 begin_turn_barrier: Some(Arc::clone(&begin_turn_barrier)),
@@ -620,6 +650,7 @@ mod tests {
             run_with_session(
                 &mut first_client,
                 RunRequest {
+                    model_settings: Default::default(),
                     working_dir: directory.path().to_owned(),
                     thread_id: "thread-1".to_owned(),
                     prompt: "first prompt".to_owned(),
@@ -632,6 +663,7 @@ mod tests {
             run_with_session(
                 &mut second_client,
                 RunRequest {
+                    model_settings: Default::default(),
                     working_dir: directory.path().to_owned(),
                     thread_id: "thread-2".to_owned(),
                     prompt: "second prompt".to_owned(),
@@ -669,7 +701,8 @@ mod tests {
             resume_error: None,
             resume_without_rollout: false,
             resumed_thread: None,
-            started_thread: false,
+            started_thread: None,
+            started_settings: Vec::new(),
             started_turn: None,
             started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             begin_turn_barrier: None,
@@ -696,6 +729,7 @@ mod tests {
         let mut drive = Box::pin(drive(
             &mut client,
             RunRequest {
+                model_settings: Default::default(),
                 working_dir: directory.path().to_owned(),
                 thread_id: "thread-1".to_owned(),
                 prompt: "Run the tests".to_owned(),

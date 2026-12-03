@@ -12,7 +12,7 @@ use codex_codes::{
 use tokio::time::timeout;
 
 use super::events::ApprovalKind;
-use t2code_harness::ApprovalDecision;
+use t2code_harness::{ApprovalDecision, ModelSettings};
 
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -50,7 +50,12 @@ pub(super) fn thread_params(directory: &Path) -> Result<ThreadStartParams> {
 pub(super) trait CodexSession: Send {
     async fn begin_thread(&mut self, params: ThreadStartParams) -> Result<String>;
     async fn resume_thread(&mut self, thread_id: String) -> std::result::Result<(), ResumeError>;
-    async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String>;
+    async fn begin_turn(
+        &mut self,
+        thread_id: String,
+        prompt: String,
+        settings: ModelSettings,
+    ) -> Result<String>;
     async fn steer_turn(
         &mut self,
         thread_id: String,
@@ -97,11 +102,18 @@ impl CodexSession for AsyncClient {
         }
     }
 
-    async fn begin_turn(&mut self, thread_id: String, prompt: String) -> Result<String> {
+    async fn begin_turn(
+        &mut self,
+        thread_id: String,
+        prompt: String,
+        settings: ModelSettings,
+    ) -> Result<String> {
         let turn = AsyncClient::turn_start(
             self,
             &TurnStartParams {
                 thread_id,
+                model: settings.model,
+                effort: settings.reasoning_effort.map(codex_codes::ReasoningEffort),
                 input: vec![UserInput::Text {
                     text: prompt,
                     text_elements: None,

@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::{Harness, HarnessThread, RunHandle, RunRequest, ThreadMessage, ThreadMessageContent};
+use super::{
+    Harness, HarnessModel, HarnessThread, ModelCatalog, ModelSettings, ReasoningEffort, RunHandle,
+    RunRequest, ThreadMessage, ThreadMessageContent,
+};
 
 #[derive(Default)]
 pub struct TestHarness {
@@ -13,6 +16,9 @@ pub struct TestHarness {
     pub started_prompts: Mutex<Vec<String>>,
     pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
     pub created_working_dirs: Mutex<Vec<std::path::PathBuf>>,
+    pub created_settings: Mutex<Vec<ModelSettings>>,
+    pub started_settings: Mutex<Vec<ModelSettings>>,
+    pub model_catalog: Option<ModelCatalog>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub deleted_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
@@ -59,7 +65,33 @@ impl Harness for TestHarness {
             .collect())
     }
 
-    async fn create_thread(&self, working_dir: &std::path::Path) -> Result<HarnessThread> {
+    async fn list_models(&self, _: &std::path::Path) -> Result<ModelCatalog> {
+        Ok(self.model_catalog.clone().unwrap_or_else(|| ModelCatalog {
+            models: vec![HarnessModel {
+                id: "test-model".to_owned(),
+                display_name: "Test model".to_owned(),
+                reasoning_efforts: ["low", "high"]
+                    .into_iter()
+                    .map(|effort| ReasoningEffort {
+                        effort: effort.to_owned(),
+                        description: format!("{effort} reasoning"),
+                    })
+                    .collect(),
+                default_reasoning_effort: "low".to_owned(),
+            }],
+            default_settings: ModelSettings {
+                model: Some("test-model".to_owned()),
+                reasoning_effort: Some("low".to_owned()),
+            },
+        }))
+    }
+
+    async fn create_thread(
+        &self,
+        working_dir: &std::path::Path,
+        settings: &ModelSettings,
+    ) -> Result<HarnessThread> {
+        self.created_settings.lock().unwrap().push(settings.clone());
         self.created_working_dirs
             .lock()
             .unwrap()
@@ -93,6 +125,10 @@ impl Harness for TestHarness {
     }
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle> {
+        self.started_settings
+            .lock()
+            .unwrap()
+            .push(request.model_settings);
         self.started_threads.lock().unwrap().push(request.thread_id);
         self.started_prompts.lock().unwrap().push(request.prompt);
         self.started_working_dirs
