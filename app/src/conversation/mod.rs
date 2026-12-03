@@ -118,6 +118,14 @@ impl Conversation {
             .any(|session| session.active_run.is_some() && session.matches_thread(thread))
     }
 
+    pub fn thread_is_waiting_for_approval(&self, thread: &HarnessThread) -> bool {
+        self.sessions.values().any(|session| {
+            session.active_run.is_some()
+                && !session.approvals.is_empty()
+                && session.matches_thread(thread)
+        })
+    }
+
     /// Whether an ended run has an unviewed result and should display `(Unread)`.
     /// An ended run may have succeeded, failed, been cancelled, or disconnected.
     pub fn thread_has_unread_completion(&self, thread: &HarnessThread) -> bool {
