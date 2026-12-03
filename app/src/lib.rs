@@ -10,13 +10,14 @@ pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
-use t2code_harness::Harness;
+use t2code_harness::{Harness, ModelSettings};
 
 pub struct App {
     working_dir: PathBuf,
     threads: threads::Threads,
     conversation: conversation::Conversation,
     worktree_settings: worktrees::WorktreeSettings,
+    new_thread_settings: ModelSettings,
 }
 
 impl App {
@@ -26,6 +27,7 @@ impl App {
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
+            new_thread_settings: ModelSettings::default(),
         }
     }
 
@@ -35,6 +37,14 @@ impl App {
 
     pub fn threads(&self) -> &threads::Threads {
         &self.threads
+    }
+
+    pub fn new_thread_settings(&self) -> &ModelSettings {
+        &self.new_thread_settings
+    }
+
+    pub fn set_new_thread_settings(&mut self, settings: ModelSettings) {
+        self.new_thread_settings = settings;
     }
 
     pub fn worktree_mode(&self) -> WorktreeMode {

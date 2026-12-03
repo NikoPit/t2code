@@ -26,7 +26,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
 use t2code_app::App;
-use t2code_harness::{Harness, HarnessThread, RunEvent};
+use t2code_harness::{Harness, HarnessThread, ModelCatalog, RunEvent};
 use threads::ThreadListView;
 
 const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -103,7 +103,21 @@ impl Tui {
     ) -> ControlFlow<()> {
         self.reset_quit_on_input(&event);
         if let Event::Key(key) = &event {
-            if key.kind != KeyEventKind::Press && !self.is_thread_action_event(&event) {
+            let picker_navigation = self.screen == Screen::Threads
+                && key.kind == KeyEventKind::Repeat
+                && self.threads.models.accepts_repeat(*key);
+            if key.kind != KeyEventKind::Press
+                && !self.is_thread_action_event(&event)
+                && !picker_navigation
+            {
+                return ControlFlow::Continue(());
+            }
+            if self.screen == Screen::Threads
+                && self.threads.models.is_open()
+                && key.code == KeyCode::Char('c')
+                && key.modifiers == KeyModifiers::CONTROL
+            {
+                self.threads.models.handle_event(event, &mut self.app);
                 return ControlFlow::Continue(());
             }
             if is_copy_key(key.code, key.modifiers) {
@@ -133,6 +147,7 @@ impl Tui {
                 return ControlFlow::Continue(());
             }
             if self.screen == Screen::Threads
+                && !self.threads.models.is_open()
                 && key.code == KeyCode::Char('q')
                 && key.modifiers.is_empty()
             {
@@ -236,10 +251,13 @@ fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
     match ui.screen {
-        Screen::Threads => {
-            ui.threads
-                .draw(frame, &ui.app, ui.spinner_frame, ui.quit_deadline.is_some())
-        }
+        Screen::Threads => ui.threads.draw(
+            frame,
+            &ui.app,
+            ui.spinner_frame,
+            ui.quit_deadline.is_some(),
+            ui.harness_name,
+        ),
         Screen::Conversation => {
             let conversation = ui
                 .app
@@ -275,6 +293,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
 enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
     ThreadsLoaded(Result<Vec<HarnessThread>>),
+    ModelsLoaded(Result<ModelCatalog>),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
     QuitConfirmationExpired,
@@ -303,18 +322,24 @@ async fn run_terminal(
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
     ui.app.load_state(&harness)?;
+    ui.threads.models.request_refresh();
     terminal.draw(|frame| draw(frame, &ui))?;
     let mut thread_load = Some(Box::pin(load_threads(
         ui.app.working_dir().to_path_buf(),
         &harness,
     )));
     let mut initial_thread_load_pending = true;
+    let mut model_load = None;
     let mut input_events = EventStream::new();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let result = async {
         loop {
+            if ui.threads.models.refresh_requested && model_load.is_none() {
+                ui.threads.models.refresh_requested = false;
+                model_load = Some(Box::pin(load_models(ui.app.working_dir().to_path_buf(), &harness)));
+            }
             if let Some(error) = ui.app.take_unread_thread_store_error() {
                 ui.app.set_thread_status(Some(
                     t2code_app::threads::ThreadStatus::error(format!("{error:#}")),
@@ -339,11 +364,17 @@ async fn run_terminal(
                     if thread_load.is_some() => {
                     RuntimeInput::ThreadsLoaded(result)
                 },
+                result = async { model_load.as_mut().expect("model load is pending").await },
+                    if model_load.is_some() => RuntimeInput::ModelsLoaded(result),
                 event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
                 _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
             };
 
             match event {
+                RuntimeInput::ModelsLoaded(result) => {
+                    model_load = None;
+                    ui.threads.models.apply_catalog(result, &mut ui.app);
+                }
                 RuntimeInput::ThreadsLoaded(result) => {
                     initial_thread_load_pending = false;
                     thread_load = None;
@@ -401,6 +432,12 @@ async fn load_threads(working_dir: PathBuf, harness: &impl Harness) -> Result<Ve
                 THREAD_LOAD_TIMEOUT.as_secs()
             ))
         })
+}
+
+async fn load_models(working_dir: PathBuf, harness: &impl Harness) -> Result<ModelCatalog> {
+    tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_models(&working_dir))
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("model listing timed out")))
 }
 
 #[cfg(test)]

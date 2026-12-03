@@ -156,6 +156,7 @@ impl crate::App {
             .focused_session_mut()
             .expect("thread is open");
         session.pending_listing = true;
+        session.model_settings = self.new_thread_settings.clone();
         self.threads.upsert_session_thread(session);
         self.threads.status = None;
     }
@@ -191,18 +192,22 @@ impl crate::App {
     ) -> impl Future<Output = Result<HarnessThread>> + use<'a, H> {
         self.mark_thread_creation_pending();
         let working_dir = self.working_dir.clone();
+        let settings = self.new_thread_settings.clone();
         let use_worktree = self.worktree_mode() == crate::WorktreeMode::On;
         async move {
             if !use_worktree {
-                return harness.create_thread(&working_dir).await;
+                return harness.create_thread(&working_dir, &settings).await;
             }
             let working_dir = crate::worktrees::create(working_dir).await?;
-            let mut thread = harness.create_thread(&working_dir).await.with_context(|| {
-                format!(
-                    "Could not create thread. The worktree was kept at {}",
-                    working_dir.display()
-                )
-            })?;
+            let mut thread = harness
+                .create_thread(&working_dir, &settings)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Could not create thread. The worktree was kept at {}",
+                        working_dir.display()
+                    )
+                })?;
             thread.working_dir = Some(working_dir);
             Ok(thread)
         }
@@ -358,11 +363,19 @@ mod tests {
             self.inner.list_threads(working_dir).await
         }
 
-        async fn create_thread(&self, working_dir: &Path) -> Result<HarnessThread> {
+        async fn list_models(&self, working_dir: &Path) -> Result<t2code_harness::ModelCatalog> {
+            self.inner.list_models(working_dir).await
+        }
+
+        async fn create_thread(
+            &self,
+            working_dir: &Path,
+            settings: &t2code_harness::ModelSettings,
+        ) -> Result<HarnessThread> {
             if matches!(self.failure, Failure::Create) {
                 anyhow::bail!("create failed");
             }
-            self.inner.create_thread(working_dir).await
+            self.inner.create_thread(working_dir, settings).await
         }
 
         async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
@@ -396,6 +409,31 @@ mod tests {
             working_dir: Some(PathBuf::from(working_dir)),
             model: "unknown".to_owned(),
             reasoning_effort: "default".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn created_threads_keep_their_model_settings_when_new_thread_defaults_change() {
+        for use_worktree in [false, true] {
+            let repository = crate::test_support::git_repository();
+            let harness = TestHarness::default();
+            let mut app = App::new(repository.path().to_owned());
+            if use_worktree {
+                app.toggle_worktrees().unwrap();
+            }
+            let settings = t2code_harness::ModelSettings {
+                model: Some("chosen-model".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            };
+            app.set_new_thread_settings(settings.clone());
+            app.create_thread(&harness).await.unwrap();
+            app.set_new_thread_settings(t2code_harness::ModelSettings::default());
+            assert!(app.submit_prompt("work".to_owned(), &harness).await);
+            assert_eq!(
+                harness.created_settings.lock().unwrap().as_slice(),
+                std::slice::from_ref(&settings)
+            );
+            assert_eq!(*harness.started_settings.lock().unwrap(), [settings]);
         }
     }
 
