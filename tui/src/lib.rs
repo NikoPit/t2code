@@ -125,16 +125,7 @@ impl Tui {
                     && let Some(text) = self.conversation.selection.borrow().text()
                 {
                     self.quit_deadline = None;
-                    let payload = BASE64_STANDARD.encode(text);
-                    let sequence = if std::env::var_os("TMUX").is_some() {
-                        format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")
-                    } else {
-                        format!("\x1b]52;c;{payload}\x07")
-                    };
-                    use std::io::Write;
-                    let mut stdout = std::io::stdout().lock();
-                    let _ = stdout.write_all(sequence.as_bytes());
-                    let _ = stdout.flush();
+                    copy_to_clipboard(&text);
                     return ControlFlow::Continue(());
                 }
                 if key.modifiers == KeyModifiers::CONTROL {
@@ -247,6 +238,32 @@ fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
         && (modifiers == KeyModifiers::CONTROL
             || modifiers == KeyModifiers::SUPER
             || modifiers == (KeyModifiers::SUPER | KeyModifiers::SHIFT))
+}
+
+fn copy_to_clipboard(text: &str) {
+    #[cfg(target_os = "macos")]
+    if let Ok(mut child) = std::process::Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    {
+        let write_succeeded = child.stdin.take().is_some_and(|mut stdin| {
+            std::io::Write::write_all(&mut stdin, text.as_bytes()).is_ok()
+        });
+        if child.wait().is_ok_and(|status| status.success()) && write_succeeded {
+            return;
+        }
+    }
+
+    let payload = BASE64_STANDARD.encode(text);
+    let sequence = if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{payload}\x07")
+    };
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(sequence.as_bytes());
+    let _ = stdout.flush();
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
