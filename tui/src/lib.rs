@@ -16,7 +16,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
+        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
 };
@@ -319,14 +320,20 @@ enum RuntimeInput {
 pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     let result = async {
-        execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+        execute!(
+            std::io::stdout(),
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
         run_terminal(&mut terminal, working_dir, harness).await
     }
     .await;
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
-        DisableMouseCapture
+        DisableMouseCapture,
+        PopKeyboardEnhancementFlags
     );
     ratatui::restore();
     result
