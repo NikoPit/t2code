@@ -18,6 +18,11 @@ use self::activity::render_activity;
 use self::input::prompt_editor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
+pub(super) struct ConversationLocation<'a> {
+    pub working_dir: &'a Path,
+    pub in_worktree: bool,
+}
+
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
     pub(super) history_scroll: u16,
@@ -60,7 +65,7 @@ impl ConversationView {
         &self,
         frame: &mut ratatui::Frame<'_>,
         conversation: &ThreadSession,
-        working_dir: &Path,
+        location: ConversationLocation<'_>,
         spinner_frame: usize,
         quit_pending: bool,
         harness_name: &str,
@@ -144,17 +149,13 @@ impl ConversationView {
                 ),
             );
         }
-        let working_dir = conversation
-            .current_thread
-            .as_ref()
-            .and_then(|thread| thread.working_dir.as_deref())
-            .unwrap_or(working_dir);
         draw_footer(
             frame,
             areas[4],
-            working_dir,
+            location.working_dir,
             conversation.current_thread.as_ref(),
             harness_name,
+            location.in_worktree,
         );
     }
 
@@ -354,6 +355,7 @@ fn draw_footer(
     working_dir: &Path,
     thread: Option<&HarnessThread>,
     harness_name: &str,
+    in_worktree: bool,
 ) {
     let thread_name = thread
         .and_then(|thread| thread.name.as_deref())
@@ -365,15 +367,15 @@ fn draw_footer(
         })
         .unwrap_or("New thread");
 
-    crate::footer::draw(
-        frame,
-        area,
-        [
-            harness_footer(thread, harness_name),
-            display_path(working_dir),
-            thread_name.to_owned(),
-        ],
-    );
+    let mut values = vec![
+        harness_footer(thread, harness_name),
+        display_path(working_dir),
+    ];
+    if in_worktree {
+        values.push("In worktree".to_owned());
+    }
+    values.push(thread_name.to_owned());
+    crate::footer::draw(frame, area, values);
 }
 
 fn harness_footer(thread: Option<&HarnessThread>, harness_name: &str) -> String {
@@ -451,7 +453,16 @@ mod tests {
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, Some(&thread), "Codex"))
+            .draw(|frame| {
+                draw_footer(
+                    frame,
+                    frame.area(),
+                    &working_dir,
+                    Some(&thread),
+                    "Codex",
+                    false,
+                )
+            })
             .unwrap();
 
         let text = terminal
@@ -491,7 +502,7 @@ mod tests {
         let working_dir = std::path::PathBuf::from(home).join("projects/t2code");
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, None, "Codex"))
+            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, None, "Codex", false))
             .unwrap();
 
         let text = terminal

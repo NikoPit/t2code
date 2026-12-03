@@ -53,6 +53,22 @@ impl WorktreeSettings {
         }
     }
 
+    pub(crate) fn source_directory(&self, working_dir: &Path) -> Option<PathBuf> {
+        let repository = self.repository.as_ref()?;
+        let worktrees = repository.common_dir.join("t2code/worktrees");
+        let relative = working_dir.strip_prefix(&worktrees).ok()?;
+        let mut components = relative.components();
+        let name = components.next()?.as_os_str();
+        if !name.to_string_lossy().starts_with("thread-") {
+            return None;
+        }
+        let worktree = worktrees.join(name);
+        if !worktree.join(".git").is_file() {
+            return None;
+        }
+        Some(repository.root.join(components.as_path()))
+    }
+
     pub(crate) fn load(&mut self, path: PathBuf) -> Result<()> {
         let settings = read_settings(&path)?;
         self.enabled = self.repository.as_ref().is_some_and(|repository| {
@@ -204,6 +220,20 @@ mod tests {
 
         let from_linked = create(first).await.unwrap();
         assert_eq!(git(&from_linked, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[tokio::test]
+    async fn source_directory_maps_managed_worktrees_to_the_original_checkout() {
+        let repository = git_repository();
+        let source = repository.path().canonicalize().unwrap().join("src");
+        let working_dir = create(source.clone()).await.unwrap();
+        let settings = WorktreeSettings::new(repository.path());
+
+        assert_eq!(settings.source_directory(&working_dir), Some(source));
+        assert_eq!(
+            settings.source_directory(&repository.path().canonicalize().unwrap()),
+            None
+        );
     }
 
     #[tokio::test]

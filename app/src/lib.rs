@@ -45,6 +45,10 @@ impl App {
         self.worktree_settings.toggle()
     }
 
+    pub fn worktree_source_directory(&self, working_dir: &Path) -> Option<PathBuf> {
+        self.worktree_settings.source_directory(working_dir)
+    }
+
     pub fn conversation(&self) -> &conversation::Conversation {
         &self.conversation
     }

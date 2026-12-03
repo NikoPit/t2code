@@ -24,7 +24,7 @@ use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use conversation::ConversationView;
+use conversation::{ConversationLocation, ConversationView};
 use t2code_app::App;
 use t2code_harness::{Harness, HarnessThread, RunEvent};
 use threads::ThreadListView;
@@ -241,17 +241,35 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             ui.threads
                 .draw(frame, &ui.app, ui.spinner_frame, ui.quit_deadline.is_some())
         }
-        Screen::Conversation => ui.conversation.draw(
-            frame,
-            ui.app
+        Screen::Conversation => {
+            let conversation = ui
+                .app
                 .conversation()
                 .focused_session()
-                .expect("thread is open"),
-            ui.app.working_dir(),
-            ui.spinner_frame,
-            ui.quit_deadline.is_some(),
-            ui.harness_name,
-        ),
+                .expect("thread is open");
+            let worktree_source = conversation
+                .current_thread
+                .as_ref()
+                .and_then(|thread| thread.working_dir.as_deref())
+                .and_then(|working_dir| ui.app.worktree_source_directory(working_dir));
+            let working_dir = conversation
+                .current_thread
+                .as_ref()
+                .and_then(|thread| thread.working_dir.as_deref())
+                .unwrap_or(ui.app.working_dir());
+            let location = ConversationLocation {
+                working_dir: worktree_source.as_deref().unwrap_or(working_dir),
+                in_worktree: worktree_source.is_some(),
+            };
+            ui.conversation.draw(
+                frame,
+                conversation,
+                location,
+                ui.spinner_frame,
+                ui.quit_deadline.is_some(),
+                ui.harness_name,
+            )
+        }
     }
 }
 
@@ -391,7 +409,7 @@ mod tests {
     use super::*;
     use crate::test_support::{apply_run_event, conversation_ui, dispatch, key, primary_text};
     use crossterm::event::KeyEvent;
-    use t2code_app::test_support::{focused_session_mut, threads_mut};
+    use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
         HarnessThread, RunHandle, RunOutcome,
         test_support::{TestHarness, test_thread},
@@ -739,6 +757,58 @@ mod tests {
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &["n"]);
+    }
+
+    #[tokio::test]
+    async fn worktree_threads_show_the_source_directory_and_conversation_marker() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let repository = git_repository();
+        let repository_dir = repository.path().canonicalize().unwrap();
+        let working_dir = repository_dir.join("src");
+        let mut ui = Tui::new(working_dir.clone(), "Test");
+        let harness = TestHarness::default();
+        dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
+
+        let thread = ui
+            .app
+            .conversation()
+            .focused_session()
+            .unwrap()
+            .current_thread
+            .as_ref()
+            .unwrap();
+        let worktree_dir = thread.working_dir.as_ref().unwrap();
+        assert!(worktree_dir.starts_with(repository_dir.join(".git/t2code/worktrees")));
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        let text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains(&working_dir.display().to_string()));
+        assert!(text.contains("In worktree"));
+        assert!(!text.contains(".git/t2code/worktrees"));
+
+        ui.screen = Screen::Threads;
+        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        let rows = (0..12)
+            .map(|y| {
+                (0..140)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows[1], working_dir.display().to_string());
+        assert!(rows[2].contains("Test thread"));
+        assert!(!rows.join(" ").contains(".git/t2code/worktrees"));
     }
 
     #[tokio::test]

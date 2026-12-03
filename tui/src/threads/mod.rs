@@ -71,7 +71,10 @@ impl ThreadListView {
 
         let mut groups = Vec::<(Option<std::path::PathBuf>, Vec<usize>)>::new();
         for (index, thread) in threads.items.iter().enumerate() {
-            let directory = thread.working_dir.clone();
+            let directory = thread.working_dir.as_ref().map(|directory| {
+                app.worktree_source_directory(directory)
+                    .unwrap_or_else(|| directory.clone())
+            });
             if let Some((_, indices)) = groups.iter_mut().find(|(path, _)| *path == directory) {
                 indices.push(index);
             } else {
