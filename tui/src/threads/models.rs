@@ -25,6 +25,7 @@ struct Search {
 #[derive(Default)]
 pub(crate) struct ModelPickerView {
     models: Vec<HarnessModel>,
+    harness_name: String,
     stage: Option<Stage>,
     model_search: Search,
     effort_search: Search,
@@ -45,7 +46,8 @@ impl ModelPickerView {
         self.refresh_requested = true;
     }
 
-    pub(super) fn open(&mut self, settings: &ModelSettings) {
+    pub(super) fn open(&mut self, settings: &ModelSettings, harness_name: &str) {
+        harness_name.clone_into(&mut self.harness_name);
         self.model_search = Search::default();
         self.effort_search = Search::default();
         self.stage = Some(Stage::Models {
@@ -118,8 +120,12 @@ impl ModelPickerView {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, model)| {
-                    (model.display_name.to_lowercase().contains(&query)
-                        || model.id.to_lowercase().contains(&query))
+                    (format!("{} {}", self.harness_name, model.display_name)
+                        .to_lowercase()
+                        .contains(&query)
+                        || format!("{} {}", self.harness_name, model.id)
+                            .to_lowercase()
+                            .contains(&query))
                     .then_some(index)
                 })
                 .collect(),
@@ -128,9 +134,11 @@ impl ModelPickerView {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, option)| {
-                    (option.effort.to_lowercase().contains(&query)
-                        || option.description.to_lowercase().contains(&query))
-                    .then_some(index)
+                    option
+                        .effort
+                        .to_lowercase()
+                        .contains(&query)
+                        .then_some(index)
                 })
                 .collect(),
             None => Vec::new(),
@@ -867,6 +875,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_search_matches_harness_name_and_model_labels_or_ids() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        ui.harness_name = "Codex";
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        for (query, expected) in [
+            ("CODEX", vec![0, 1]),
+            ("codex other model", vec![1]),
+            ("codex other-model", vec![1]),
+            ("Other model", vec![1]),
+            ("other-model", vec![1]),
+            ("unknown-harness", vec![]),
+        ] {
+            type_query(&mut ui, query, &harness).await;
+            assert_eq!(
+                ui.threads.models.visible_indices(),
+                expected,
+                "query: {query}"
+            );
+            if expected == [1] {
+                assert!(render(&ui, 100, 14).contains("› Codex Other model"));
+            }
+            dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        }
+        type_query(&mut ui, "codex other", &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Efforts { model: 1, .. })
+        ));
+        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [1]);
+        assert!(render(&ui, 100, 14).contains("/codex other"));
+    }
+
+    #[tokio::test]
+    async fn effort_search_matches_names_and_ignores_descriptions_and_harness() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        ui.threads.models.models[1].reasoning_efforts[0].description =
+            "High quality reasoning".to_owned();
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('2')), &harness).await;
+        for (query, expected) in [
+            ("HIGH", vec![1]),
+            ("med", vec![0]),
+            ("reasoning", vec![]),
+            ("quality", vec![]),
+            ("Test", vec![]),
+        ] {
+            type_query(&mut ui, query, &harness).await;
+            assert_eq!(
+                ui.threads.models.visible_indices(),
+                expected,
+                "query: {query}"
+            );
+            dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        }
+        assert!(render(&ui, 100, 14).contains("High quality reasoning"));
+    }
+
+    #[tokio::test]
     async fn search_selects_the_matching_model_and_effort_and_keeps_model_filter_when_going_back() {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
@@ -885,7 +955,7 @@ mod tests {
         assert_eq!(ui.threads.models.visible_indices(), [1]);
         assert!(render(&ui, 100, 14).contains("/OTHER"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        type_query(&mut ui, "high reasoning", &harness).await;
+        type_query(&mut ui, "HIGH", &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
         assert!(render(&ui, 100, 14).contains("› high    high reasoning"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;

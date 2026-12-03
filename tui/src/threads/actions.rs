@@ -305,7 +305,9 @@ impl Tui {
         }
         match key.code {
             KeyCode::Char('m') if key.modifiers.is_empty() => {
-                self.threads.models.open(self.app.new_thread_settings());
+                self.threads
+                    .models
+                    .open(self.app.new_thread_settings(), self.harness_name);
             }
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self
