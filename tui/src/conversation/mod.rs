@@ -33,11 +33,11 @@ pub(super) struct ConversationLocation<'a> {
 pub(super) struct ConversationView {
     pub(super) input: RefCell<TextArea<'static>>,
     input_area: RefCell<Option<Rect>>,
-    pub(super) history_scroll: u16,
+    pub(super) history_scroll: Cell<usize>,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
     transcript_cache: RefCell<TranscriptRenderCache>,
-    transcript_viewport: Cell<Option<(Rect, u16)>>,
+    transcript_viewport: Cell<Option<(Rect, usize)>>,
     pub(super) command_suggestion_selected: usize,
 }
 
@@ -59,7 +59,7 @@ impl Default for ConversationView {
         Self {
             input: RefCell::new(prompt_editor()),
             input_area: RefCell::new(None),
-            history_scroll: 0,
+            history_scroll: Cell::new(0),
             full_activity_details: false,
             selection: RefCell::default(),
             transcript_cache: RefCell::default(),
@@ -236,6 +236,10 @@ impl ConversationView {
     ) {
         let key = (area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
+        let previous_max_scroll = self
+            .transcript_viewport
+            .get()
+            .map(|(area, _)| cache.lines.len().saturating_sub(usize::from(area.height)));
         if cache.key != Some(key)
             || cache.dirty
             || cache.entries.len() != conversation.transcript.len()
@@ -257,18 +261,27 @@ impl ConversationView {
             cache.dirty = false;
         }
 
+        if self.history_scroll.get() > 0
+            && let Some(previous_max_scroll) = previous_max_scroll
+        {
+            // Keep the same top line as the distance to the bottom changes.
+            let top = previous_max_scroll.saturating_sub(self.history_scroll.get());
+            let max_scroll = cache.lines.len().saturating_sub(usize::from(area.height));
+            self.history_scroll.set(max_scroll.saturating_sub(top));
+        }
+
         let mut selection = self.selection.borrow_mut();
         let scroll = selection.update_rendered(
             Rc::clone(&cache.lines),
             Rc::clone(&cache.content_starts),
             area,
-            self.history_scroll,
+            self.history_scroll.get(),
         );
         self.transcript_viewport.set(Some((area, scroll)));
         let visible_lines = cache
             .lines
             .iter()
-            .skip(usize::from(scroll))
+            .skip(scroll)
             .take(usize::from(area.height))
             .cloned()
             .collect::<Vec<_>>();
@@ -283,7 +296,7 @@ impl ConversationView {
         if !area.contains((column, row).into()) {
             return None;
         }
-        let line_index = usize::from(scroll + row.saturating_sub(area.y));
+        let line_index = scroll + usize::from(row.saturating_sub(area.y));
         let cache = self.transcript_cache.borrow();
         let mut entry_start = 0;
         for (entry, lines, _) in &cache.entries {
@@ -776,10 +789,10 @@ mod tests {
         let mut ui = conversation_ui();
 
         dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollUp), &harness).await;
-        assert_eq!(ui.conversation.history_scroll, 3);
+        assert_eq!(ui.conversation.history_scroll.get(), 3);
 
         dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollDown), &harness).await;
-        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(ui.conversation.history_scroll.get(), 0);
     }
 
     #[tokio::test]
@@ -797,11 +810,11 @@ mod tests {
             });
 
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.conversation.history_scroll, 1);
+        assert_eq!(ui.conversation.history_scroll.get(), 1);
         assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
 
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
-        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(ui.conversation.history_scroll.get(), 0);
 
         ui.conversation
             .input
@@ -813,7 +826,7 @@ mod tests {
             ui.conversation.input.borrow().lines(),
             &["unfinished draft"]
         );
-        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(ui.conversation.history_scroll.get(), 0);
     }
 
     #[tokio::test]
@@ -840,7 +853,7 @@ mod tests {
             &["draft line one", "draft line two"]
         );
         assert_eq!(ui.conversation.input.borrow().cursor().0, 0);
-        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(ui.conversation.history_scroll.get(), 0);
     }
 
     #[tokio::test]
@@ -879,19 +892,19 @@ mod tests {
             ("allow", 'y', ApprovalDecision::Allow),
             ("deny", 'n', ApprovalDecision::Deny),
         ] {
-            ui.conversation.history_scroll = 5;
+            ui.conversation.history_scroll.set(5);
             ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: id.to_owned(),
                 description: "cargo test".to_owned(),
             })));
-            assert_eq!(ui.conversation.history_scroll, 5);
+            assert_eq!(ui.conversation.history_scroll.get(), 5);
             dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
             dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
             dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
-            assert_eq!(ui.conversation.history_scroll, 5);
+            assert_eq!(ui.conversation.history_scroll.get(), 5);
             dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
-            assert_eq!(ui.conversation.history_scroll, 0);
+            assert_eq!(ui.conversation.history_scroll.get(), 0);
             assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
             let session = ui
                 .app
@@ -1595,11 +1608,11 @@ mod tests {
         let mut ui = conversation_ui();
         assert!(ui.app.submit_prompt("first".to_owned(), &harness).await);
         ui.conversation.input.get_mut().insert_str("next prompt");
-        ui.conversation.history_scroll = 5;
+        ui.conversation.history_scroll.set(5);
 
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert_eq!(ui.conversation.input.borrow().lines(), &["next prompt"]);
-        assert_eq!(ui.conversation.history_scroll, 5);
+        assert_eq!(ui.conversation.history_scroll.get(), 5);
         assert_eq!(&*harness.started_prompts.lock().unwrap(), &["first"]);
     }
 
