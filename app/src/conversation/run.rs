@@ -81,12 +81,7 @@ impl App {
     /// Returns whether the prompt was accepted for dispatch.
     ///
     /// Follow-ups stay pending until the run reports that the backend accepted them.
-    pub async fn submit_prompt(&mut self, prompt: String, harness: &impl Harness) -> bool {
-        self.submit_prompt_with_images(prompt, Vec::new(), harness)
-            .await
-    }
-
-    pub async fn submit_prompt_with_images(
+    pub async fn submit_prompt(
         &mut self,
         prompt: String,
         images: Vec<PromptImage>,
@@ -105,7 +100,7 @@ impl App {
             .focused_session_mut()
             .expect("focused session remains available");
         let accepted = session
-            .submit_prompt_with_images(working_dir, prompt, images, harness)
+            .submit_prompt(working_dir, prompt, images, harness)
             .await;
         if accepted {
             self.threads.upsert_session_thread(session);

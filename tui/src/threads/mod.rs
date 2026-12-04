@@ -826,7 +826,9 @@ mod tests {
         ui.app.load_unread_thread_store(path.clone()).unwrap();
         ui.app.open_created_thread(thread.clone());
         ui.open_conversation();
-        ui.app.submit_prompt("work".to_owned(), &harness).await;
+        ui.app
+            .submit_prompt("work".to_owned(), Vec::new(), &harness)
+            .await;
         ui.show_threads();
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
@@ -888,7 +890,9 @@ mod tests {
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.open_created_thread(thread.clone());
         assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
-        ui.app.submit_prompt("work".to_owned(), &harness).await;
+        ui.app
+            .submit_prompt("work".to_owned(), Vec::new(), &harness)
+            .await;
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
         )));
@@ -933,7 +937,9 @@ mod tests {
             let mut ui = Tui::new(std::env::temp_dir(), "Test");
             ui.app.open_created_thread(thread.clone());
             ui.open_conversation();
-            ui.app.submit_prompt("work".to_owned(), &harness).await;
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await;
             let session_id = ui.app.conversation().focused_id().unwrap();
             if !viewing_completed_thread {
                 let other = HarnessThread {
@@ -955,7 +961,9 @@ mod tests {
             );
             if !viewing_completed_thread {
                 ui.app.focus_thread(&thread);
-                ui.app.submit_prompt("more work".to_owned(), &harness).await;
+                ui.app
+                    .submit_prompt("more work".to_owned(), Vec::new(), &harness)
+                    .await;
                 assert!(ui.app.conversation().thread_is_running(&thread));
                 assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
             }

@@ -13,6 +13,7 @@ t2code-app = { path = "app", version = "0.1.0" }
 t2code-tui = { path = "tui", version = "0.1.0" }
 
 anyhow = "1"
+arboard = { version = "3", features = ["image-data"] }
 base64 = "0.23"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
@@ -26,6 +27,7 @@ textwrap = { version = "0.16", default-features = false, features = ["std", "uni
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 ratatui-textarea = "0.9"
+png = "0.17"
 tui-markdown = "0.3.13"
 serde_json = "1"
 shlex = "2"

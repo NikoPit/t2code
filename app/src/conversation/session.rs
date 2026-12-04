@@ -214,7 +214,7 @@ impl ThreadSession {
         }
     }
 
-    pub(super) async fn submit_prompt_with_images(
+    pub(super) async fn submit_prompt(
         &mut self,
         working_dir: PathBuf,
         prompt: String,
@@ -244,7 +244,7 @@ impl ThreadSession {
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
             let id = format!("local-follow-up-{}", self.next_follow_up_id);
-            match run.queue_follow_up_with_images(id.clone(), prompt.clone(), images.clone()) {
+            match run.queue_follow_up(id.clone(), prompt.clone(), images.clone()) {
                 Ok(()) => {
                     self.pending_follow_ups.push(PendingFollowUp {
                         id,

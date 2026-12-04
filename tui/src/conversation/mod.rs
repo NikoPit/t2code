@@ -1369,7 +1369,11 @@ mod tests {
     async fn submitting_during_an_active_run_keeps_the_draft_and_scroll_position() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        assert!(ui.app.submit_prompt("first".to_owned(), &harness).await);
+        assert!(
+            ui.app
+                .submit_prompt("first".to_owned(), Vec::new(), &harness)
+                .await
+        );
         ui.conversation.input.insert_str("next prompt");
         ui.conversation.history_scroll = 5;
 

@@ -1,5 +1,3 @@
-use std::process::Command;
-
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
@@ -199,7 +197,7 @@ impl Tui {
         let images = std::mem::take(&mut self.conversation.pending_images);
         if self
             .app
-            .submit_prompt_with_images(prompt, images.clone(), harness)
+            .submit_prompt(prompt, images.clone(), harness)
             .await
         {
             self.conversation.invalidate_transcript_cache();
@@ -222,9 +220,23 @@ impl ConversationView {
     }
 
     pub(crate) fn paste_image(&mut self) -> bool {
-        let Some(encoded) = clipboard_png() else {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
             return false;
         };
+        let Ok(image) = clipboard.get_image() else {
+            return false;
+        };
+        let mut encoded = Vec::new();
+        let mut encoder = png::Encoder::new(&mut encoded, image.width as u32, image.height as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let Ok(mut writer) = encoder.write_header() else {
+            return false;
+        };
+        if writer.write_image_data(&image.bytes).is_err() {
+            return false;
+        }
+        drop(writer);
         self.pending_images.push(PromptImage {
             mime_type: "image/png".to_owned(),
             data: encoded,
@@ -252,25 +264,6 @@ impl ConversationView {
             self.history_scroll = self.history_scroll.saturating_sub(lines.unsigned_abs());
         }
     }
-}
-
-fn clipboard_png() -> Option<Vec<u8>> {
-    let commands = if cfg!(target_os = "macos") {
-        vec![("pbpaste", vec!["-Prefer", "png"])]
-    } else {
-        vec![
-            ("wl-paste", vec!["--type", "image/png", "--no-newline"]),
-            (
-                "xclip",
-                vec!["-selection", "clipboard", "-target", "image/png", "-o"],
-            ),
-        ]
-    };
-    commands.into_iter().find_map(|(program, args)| {
-        let output = Command::new(program).args(args).output().ok()?;
-        (output.status.success() && output.stdout.starts_with(b"\x89PNG\r\n\x1a\n"))
-            .then_some(output.stdout)
-    })
 }
 
 pub(super) fn prompt_editor() -> TextArea<'static> {

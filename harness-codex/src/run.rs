@@ -740,6 +740,7 @@ mod tests {
             .queue_follow_up(
                 "follow-up-1".to_owned(),
                 "Please check the tests".to_owned(),
+                Vec::new(),
             )
             .unwrap();
         let mut active_turn = None;

@@ -272,11 +272,7 @@ impl RunHandle {
     }
 
     /// Queues a tracked follow-up without waiting for the backend response.
-    pub fn queue_follow_up(&self, id: String, text: String) -> Result<()> {
-        self.queue_follow_up_with_images(id, text, Vec::new())
-    }
-
-    pub fn queue_follow_up_with_images(
+    pub fn queue_follow_up(
         &self,
         id: String,
         text: String,

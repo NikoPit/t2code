@@ -324,14 +324,17 @@ mod tests {
     async fn prompts_append_to_the_selected_persistent_thread() {
         let harness = TestHarness::default();
         let mut app = conversation_app();
-        assert!(app.submit_prompt("first prompt".to_owned(), &harness).await);
+        assert!(
+            app.submit_prompt("first prompt".to_owned(), Vec::new(), &harness)
+                .await
+        );
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-0".to_owned(),
             text: "first answer".to_owned(),
         });
         app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
         assert!(
-            app.submit_prompt("second prompt".to_owned(), &harness)
+            app.submit_prompt("second prompt".to_owned(), Vec::new(), &harness)
                 .await
         );
         assert_eq!(
@@ -401,7 +404,10 @@ mod tests {
         let mut thread = test_thread();
         thread.working_dir = Some(thread_working_dir.clone());
         app.conversation.open(thread, Vec::new());
-        assert!(app.submit_prompt("hello".to_owned(), &harness).await);
+        assert!(
+            app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
+                .await
+        );
 
         assert_eq!(
             &*harness.started_working_dirs.lock().unwrap(),
@@ -433,7 +439,7 @@ mod tests {
         });
 
         assert!(
-            app.submit_prompt("  check this result  ".to_owned(), &harness)
+            app.submit_prompt("  check this result  ".to_owned(), Vec::new(), &harness)
                 .await
         );
         assert!(
@@ -522,7 +528,7 @@ mod tests {
         });
 
         assert!(
-            app.submit_prompt("please continue".to_owned(), &harness)
+            app.submit_prompt("please continue".to_owned(), Vec::new(), &harness)
                 .await
         );
         let id = backend.await.unwrap();
@@ -873,11 +879,17 @@ mod tests {
     async fn prompt_submission_rejects_missing_threads_empty_text_and_overlapping_runs() {
         let harness = TestHarness::default();
         let mut app = App::new(std::env::temp_dir());
-        assert!(!app.submit_prompt("hello".to_owned(), &harness).await);
+        assert!(
+            !app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
+                .await
+        );
         assert!(app.conversation.focused_session().is_none());
 
         app.conversation.open(test_thread(), Vec::new());
-        assert!(!app.submit_prompt(" \n ".to_owned(), &harness).await);
+        assert!(
+            !app.submit_prompt(" \n ".to_owned(), Vec::new(), &harness)
+                .await
+        );
         assert!(
             app.conversation
                 .focused_session()
@@ -888,10 +900,13 @@ mod tests {
         assert!(harness.started_prompts.lock().unwrap().is_empty());
 
         assert!(
-            app.submit_prompt("  hello\nworld  ".to_owned(), &harness)
+            app.submit_prompt("  hello\nworld  ".to_owned(), Vec::new(), &harness)
                 .await
         );
-        assert!(!app.submit_prompt("second".to_owned(), &harness).await);
+        assert!(
+            !app.submit_prompt("second".to_owned(), Vec::new(), &harness)
+                .await
+        );
         assert_eq!(
             app.conversation
                 .focused_session()
