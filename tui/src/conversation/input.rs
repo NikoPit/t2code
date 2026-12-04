@@ -225,7 +225,7 @@ impl ConversationView {
         self.selection.get_mut().clear();
         *self.input.get_mut() = prompt_editor();
         *self.input_area.get_mut() = None;
-        self.history_scroll = 0;
+        self.history_scroll.set(0);
     }
 
     pub(super) fn set_input_text(&mut self, text: &str) {
@@ -242,11 +242,11 @@ impl ConversationView {
             self.selection.get_mut().scroll_lines(lines);
             return;
         }
-        if lines > 0 {
-            self.history_scroll = self.history_scroll.saturating_add(lines as u16);
-        } else {
-            self.history_scroll = self.history_scroll.saturating_sub(lines.unsigned_abs());
-        }
+        self.history_scroll.set(
+            self.history_scroll
+                .get()
+                .saturating_add_signed(isize::from(lines)),
+        );
     }
 }
 
