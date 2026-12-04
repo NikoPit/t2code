@@ -36,7 +36,7 @@ impl Tui {
                     .approvals
                     .is_empty() =>
             {
-                self.conversation.input.insert_str(text);
+                self.conversation.input.get_mut().insert_str(text);
             }
             _ => {}
         }
@@ -64,6 +64,7 @@ impl Tui {
             && self
                 .conversation
                 .input
+                .borrow()
                 .lines()
                 .iter()
                 .all(|line| line.is_empty())
@@ -84,7 +85,7 @@ impl Tui {
             return;
         }
 
-        let input = self.conversation.input.lines().join("\n");
+        let input = self.conversation.input.borrow().lines().join("\n");
         let suggestions = super::commands::suggestions(&input).collect::<Vec<_>>();
         if !suggestions.is_empty() && key.modifiers.is_empty() {
             match key.code {
@@ -124,7 +125,7 @@ impl Tui {
 
         if key.code == KeyCode::Enter {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
-                self.conversation.input.insert_newline();
+                self.conversation.input.get_mut().insert_newline();
             } else {
                 self.submit_prompt(harness).await;
             }
@@ -132,7 +133,7 @@ impl Tui {
         }
 
         if !self.handle_history_scroll_key(key.code) && !self.handle_prompt_history_key(key) {
-            self.conversation.input.input(key);
+            self.conversation.input.get_mut().input(key);
         }
     }
 
@@ -151,7 +152,7 @@ impl Tui {
             return false;
         }
         match key.code {
-            KeyCode::Up if self.conversation.input.cursor().0 == 0 => {
+            KeyCode::Up if self.conversation.input.get_mut().cursor().0 == 0 => {
                 if self.conversation.prompt_history_index.is_none() {
                     let history = self
                         .app
@@ -170,7 +171,7 @@ impl Tui {
                     }
                     self.conversation.prompt_history = history;
                     self.conversation.prompt_history_draft =
-                        Some(self.conversation.input.lines().join("\n"));
+                        Some(self.conversation.input.get_mut().lines().join("\n"));
                     self.conversation.prompt_history_index =
                         Some(self.conversation.prompt_history.len() - 1);
                 } else if let Some(index) = self.conversation.prompt_history_index.as_mut() {
@@ -185,8 +186,8 @@ impl Tui {
             }
             KeyCode::Down
                 if self.conversation.prompt_history_index.is_some()
-                    && self.conversation.input.cursor().0 + 1
-                        >= self.conversation.input.lines().len() =>
+                    && self.conversation.input.get_mut().cursor().0 + 1
+                        >= self.conversation.input.get_mut().lines().len() =>
             {
                 let index = self
                     .conversation
@@ -236,7 +237,7 @@ impl Tui {
     }
 
     async fn submit_prompt(&mut self, harness: &impl Harness) {
-        let prompt = self.conversation.input.lines().join("\n");
+        let prompt = self.conversation.input.get_mut().lines().join("\n");
         if let Some(command) = super::commands::parse(&prompt) {
             match command {
                 super::commands::Command::Model => {
@@ -260,7 +261,8 @@ impl Tui {
 impl ConversationView {
     pub(super) fn clear_prompt(&mut self) {
         self.selection.get_mut().clear();
-        self.input = prompt_editor();
+        *self.input.get_mut() = prompt_editor();
+        *self.input_area.get_mut() = None;
         self.history_scroll = 0;
         self.prompt_history.clear();
         self.prompt_history_index = None;
@@ -268,8 +270,8 @@ impl ConversationView {
     }
 
     pub(super) fn set_input_text(&mut self, text: &str) {
-        self.input = prompt_editor();
-        self.input.insert_str(text);
+        *self.input.get_mut() = prompt_editor();
+        self.input.get_mut().insert_str(text);
     }
 
     pub(super) fn toggle_activity_details(&mut self) {

@@ -228,6 +228,7 @@ impl Tui {
         if !self
             .conversation
             .input
+            .borrow()
             .lines()
             .iter()
             .all(|line| line.is_empty())
@@ -237,7 +238,7 @@ impl Tui {
         let Some(pending) = self.app.take_failed_follow_up() else {
             return;
         };
-        self.conversation.input.insert_str(&pending.text);
+        self.conversation.input.get_mut().insert_str(&pending.text);
         self.conversation.history_scroll = 0;
     }
 }
@@ -715,12 +716,12 @@ mod tests {
     async fn left_stays_in_the_conversation_when_the_composer_has_text() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("draft");
+        ui.conversation.input.get_mut().insert_str("draft");
 
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
 
         assert_eq!(ui.screen, Screen::Conversation);
-        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
     }
 
     #[tokio::test]
@@ -812,7 +813,7 @@ mod tests {
         );
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["n"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["n"]);
     }
 
     #[tokio::test]
@@ -894,7 +895,7 @@ mod tests {
             .await
             .unwrap();
         let session_id = ui.app.conversation().focused_id().unwrap();
-        ui.conversation.input.insert_str("first message");
+        ui.conversation.input.get_mut().insert_str("first message");
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         // Returning must complete before the backend is allowed to answer.
@@ -983,7 +984,7 @@ mod tests {
                 .is_continue()
         );
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
 
         ui.app.open_loaded_thread(test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
@@ -1036,7 +1037,7 @@ mod tests {
         dispatch(&mut ui, quit.clone(), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('x')), &harness).await;
         assert!(ui.quit_deadline.is_none());
-        assert_eq!(ui.conversation.input.lines(), &["x"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["x"]);
         dispatch(&mut ui, quit.clone(), &harness).await;
         ui.quit_deadline = Some(Instant::now() - Duration::from_millis(1));
         dispatch(&mut ui, quit.clone(), &harness).await;
@@ -1123,7 +1124,7 @@ mod tests {
     #[test]
     fn transcript_updates_follow_output_without_resetting_display_preferences() {
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("draft");
+        ui.conversation.input.get_mut().insert_str("draft");
         ui.conversation.history_scroll = 10;
         ui.conversation.full_activity_details = true;
         apply_run_event(
@@ -1140,7 +1141,7 @@ mod tests {
             },
         );
         assert_eq!(ui.conversation.history_scroll, 0);
-        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
         assert!(ui.conversation.full_activity_details);
         assert_eq!(
             primary_text(
