@@ -6,7 +6,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Paragraph, Wrap},
 };
-use ratatui_textarea::TextArea;
+use ratatui_textarea::{CursorMove, TextArea};
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
 use t2code_harness::{AgentStatus, HarnessThread};
 use unicode_width::UnicodeWidthStr;
@@ -26,7 +26,8 @@ pub(super) struct ConversationLocation<'a> {
 }
 
 pub(super) struct ConversationView {
-    pub(super) input: TextArea<'static>,
+    pub(super) input: RefCell<TextArea<'static>>,
+    input_area: RefCell<Option<Rect>>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
@@ -52,7 +53,8 @@ struct TranscriptRenderCache {
 impl Default for ConversationView {
     fn default() -> Self {
         Self {
-            input: prompt_editor(),
+            input: RefCell::new(prompt_editor()),
+            input_area: RefCell::new(None),
             history_scroll: 0,
             full_activity_details: false,
             selection: RefCell::default(),
@@ -98,7 +100,8 @@ impl ConversationView {
             approval.height().min(max_composer_height)
         } else {
             let input_width = frame.area().width.saturating_sub(2);
-            let input_height = wrapped_input_line_count(self.input.lines(), input_width)
+            let input = self.input.borrow();
+            let input_height = wrapped_input_line_count(input.lines(), input_width)
                 .min(usize::from(u16::MAX - 2)) as u16;
             input_height.saturating_add(2).min(max_composer_height)
         };
@@ -132,6 +135,23 @@ impl ConversationView {
                 horizontal: 0,
                 vertical: 1,
             });
+            let editor_area = Rect::new(
+                input_area.x.saturating_add(2),
+                input_area.y,
+                input_area.width.saturating_sub(2),
+                input_area.height,
+            );
+            let mut input = self.input.borrow_mut();
+            let mut previous_area = self.input_area.borrow_mut();
+            if previous_area.is_some_and(|area| area != editor_area) {
+                let cursor = input.cursor();
+                let text = input.lines().join("\n");
+                *input = prompt_editor();
+                input.insert_str(&text);
+                input.move_cursor(CursorMove::Jump(cursor.0 as u16, cursor.1 as u16));
+            }
+            *previous_area = Some(editor_area);
+            drop(previous_area);
             frame.render_widget(
                 Paragraph::new("›").style(
                     Style::default()
@@ -145,15 +165,7 @@ impl ConversationView {
                     input_area.height,
                 ),
             );
-            frame.render_widget(
-                &self.input,
-                Rect::new(
-                    input_area.x.saturating_add(2),
-                    input_area.y,
-                    input_area.width.saturating_sub(2),
-                    input_area.height,
-                ),
-            );
+            frame.render_widget(&*input, editor_area);
         }
         draw_footer(
             frame,
@@ -603,19 +615,25 @@ mod tests {
                 },
             },
         ]);
-        ui.conversation.input.insert_str("unfinished draft");
+        ui.conversation
+            .input
+            .get_mut()
+            .insert_str("unfinished draft");
 
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["second prompt"]);
 
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["first prompt"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["first prompt"]);
 
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["second prompt"]);
 
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["unfinished draft"]);
+        assert_eq!(
+            ui.conversation.input.borrow().lines(),
+            &["unfinished draft"]
+        );
     }
 
     #[tokio::test]
@@ -631,33 +649,33 @@ mod tests {
                     text: "previous prompt".to_owned(),
                 },
             });
-        ui.conversation.input.insert_str("draft line one");
-        ui.conversation.input.insert_newline();
-        ui.conversation.input.insert_str("draft line two");
+        ui.conversation.input.get_mut().insert_str("draft line one");
+        ui.conversation.input.get_mut().insert_newline();
+        ui.conversation.input.get_mut().insert_str("draft line two");
 
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
 
         assert_eq!(
-            ui.conversation.input.lines(),
+            ui.conversation.input.borrow().lines(),
             &["draft line one", "draft line two"]
         );
-        assert_eq!(ui.conversation.input.cursor().0, 0);
+        assert_eq!(ui.conversation.input.borrow().cursor().0, 0);
     }
 
     #[tokio::test]
     async fn ctrl_t_toggles_full_activity_details_without_changing_the_prompt() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("draft");
+        ui.conversation.input.get_mut().insert_str("draft");
         let toggle = Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
 
         dispatch(&mut ui, toggle.clone(), &harness).await;
         assert!(ui.conversation.full_activity_details);
-        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
 
         dispatch(&mut ui, toggle, &harness).await;
         assert!(!ui.conversation.full_activity_details);
-        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
     }
 
     #[tokio::test]
@@ -693,7 +711,7 @@ mod tests {
             assert_eq!(ui.conversation.history_scroll, 5);
             dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
             assert_eq!(ui.conversation.history_scroll, 0);
-            assert_eq!(ui.conversation.input.lines(), &[""]);
+            assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
             let session = ui
                 .app
                 .conversation()
@@ -721,7 +739,7 @@ mod tests {
         }
 
         dispatch(&mut ui, Event::Paste("next prompt".to_owned()), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["next prompt"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["next prompt"]);
         assert!(harness.started_threads.lock().unwrap().is_empty());
     }
 
@@ -1154,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn prompt_is_not_underlined_and_enter_keys_have_the_requested_actions() {
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("plain prompt");
+        ui.conversation.input.get_mut().insert_str("plain prompt");
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         assert!(
@@ -1173,11 +1191,14 @@ mod tests {
             &harness,
         )
         .await;
-        assert_eq!(ui.conversation.input.lines(), &["plain prompt", ""]);
+        assert_eq!(
+            ui.conversation.input.borrow().lines(),
+            &["plain prompt", ""]
+        );
         assert!(harness.started_threads.lock().unwrap().is_empty());
 
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
         assert_eq!(
             primary_text(
                 &ui.app
@@ -1195,7 +1216,7 @@ mod tests {
     fn long_prompt_lines_wrap_and_expand_the_composer() {
         let mut ui = conversation_ui();
         let prompt = "1234567890123456789012345";
-        ui.conversation.input.insert_str(prompt);
+        ui.conversation.input.get_mut().insert_str(prompt);
         let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
 
@@ -1211,7 +1232,7 @@ mod tests {
 
         assert!(rows.iter().any(|row| row == "› 123456789012345678"));
         assert!(rows.iter().any(|row| row == "  9012345"));
-        assert_eq!(ui.conversation.input.lines(), &[prompt]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &[prompt]);
     }
 
     #[test]
@@ -1219,6 +1240,7 @@ mod tests {
         let mut ui = conversation_ui();
         ui.conversation
             .input
+            .get_mut()
             .insert_str("1234567890 1234567890 1234567890");
         let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -1235,6 +1257,30 @@ mod tests {
             rows.iter().filter(|row| row.contains("1234567890")).count(),
             3
         );
+    }
+
+    #[test]
+    fn resizing_composer_reveals_the_first_prompt_line() {
+        let mut ui = conversation_ui();
+        ui.conversation
+            .input
+            .get_mut()
+            .insert_str("first line\nsecond line\nthird line\nfourth line");
+        let mut small_terminal = Terminal::new(TestBackend::new(30, 6)).unwrap();
+        small_terminal
+            .draw(|frame| crate::draw(frame, &ui))
+            .unwrap();
+        assert!(ui.conversation.input.borrow().scroll_offset().0 > 0);
+
+        let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows = (0..10)
+            .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(rows.iter().any(|row| row.contains("first line")));
+        assert!(rows.iter().any(|row| row.contains("fourth line")));
     }
 
     #[test]
@@ -1367,11 +1413,11 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         assert!(ui.app.submit_prompt("first".to_owned(), &harness).await);
-        ui.conversation.input.insert_str("next prompt");
+        ui.conversation.input.get_mut().insert_str("next prompt");
         ui.conversation.history_scroll = 5;
 
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["next prompt"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["next prompt"]);
         assert_eq!(ui.conversation.history_scroll, 5);
         assert_eq!(&*harness.started_prompts.lock().unwrap(), &["first"]);
     }
@@ -1396,12 +1442,15 @@ mod tests {
             assert_eq!(request.text, "please check this");
             request.id
         });
-        ui.conversation.input.insert_str("please check this");
+        ui.conversation
+            .input
+            .get_mut()
+            .insert_str("please check this");
 
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         let id = backend.await.unwrap();
-        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
         assert!(
             ui.app
                 .conversation()
@@ -1462,7 +1511,7 @@ mod tests {
     #[test]
     fn rejected_follow_up_stays_visible_above_the_composer() {
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("another draft");
+        ui.conversation.input.get_mut().insert_str("another draft");
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .pending_follow_ups
@@ -1480,7 +1529,7 @@ mod tests {
             },
         );
 
-        assert_eq!(ui.conversation.input.lines(), &["another draft"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["another draft"]);
         let lines = pending_follow_up_lines(
             ui.app
                 .conversation()
@@ -1516,7 +1565,10 @@ mod tests {
             },
         );
 
-        assert_eq!(ui.conversation.input.lines(), &["please check this"]);
+        assert_eq!(
+            ui.conversation.input.borrow().lines(),
+            &["please check this"]
+        );
         assert!(
             ui.app
                 .conversation()
