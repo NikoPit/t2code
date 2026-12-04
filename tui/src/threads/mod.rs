@@ -70,7 +70,6 @@ impl ThreadListView {
         frame: &mut ratatui::Frame<'_>,
         app: &App,
         spinner_frame: usize,
-        quit_pending: bool,
         harness_name: &str,
     ) {
         let threads = app.threads();
@@ -80,7 +79,7 @@ impl ThreadListView {
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
-                Constraint::Length(u16::from(quit_pending || threads.status.is_some())),
+                Constraint::Length(u16::from(threads.status.is_some())),
                 Constraint::Length(1),
             ])
             .split(frame.area());
@@ -190,11 +189,8 @@ impl ThreadListView {
             Paragraph::new(Text::from(lines)).scroll((offset.min(u16::MAX as usize) as u16, 0)),
             areas[1],
         );
-        if !quit_pending && let Some(status) = &threads.status {
+        if let Some(status) = &threads.status {
             super::status::draw_thread(frame, areas[2], status, spinner_frame);
-        }
-        if quit_pending {
-            super::status::draw_quit_confirmation(frame, areas[2]);
         }
         let muted = Style::default().fg(Color::DarkGray);
         let label = Style::default().fg(Color::Gray);
@@ -692,7 +688,6 @@ mod tests {
             KeyModifiers::CONTROL,
         ));
         assert!(!ui.is_thread_action_event(&quit));
-        dispatch(&mut ui, quit.clone(), &harness).await;
         assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
 
         let cancel = key(KeyCode::Esc);
@@ -897,15 +892,6 @@ mod tests {
         )));
         assert!(ui.app.take_unread_thread_store_error().is_none());
         assert!(path.exists());
-        dispatch(
-            &mut ui,
-            Event::Key(crossterm::event::KeyEvent::new(
-                KeyCode::Char('c'),
-                KeyModifiers::CONTROL,
-            )),
-            &harness,
-        )
-        .await;
         assert!(
             ui.handle_terminal_event(
                 Event::Key(crossterm::event::KeyEvent::new(

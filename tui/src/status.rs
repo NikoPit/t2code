@@ -70,10 +70,3 @@ fn draw_status(
         );
     }
 }
-
-pub(crate) fn draw_quit_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect) {
-    frame.render_widget(
-        Paragraph::new("Press Ctrl+C again to quit").style(Style::default().fg(Color::Yellow)),
-        area,
-    );
-}

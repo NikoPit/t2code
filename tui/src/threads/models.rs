@@ -760,7 +760,7 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
         let previous = ui.app.new_thread_settings().clone();
-        for cancel in [key(KeyCode::Esc), control_key('c')] {
+        for cancel in [key(KeyCode::Esc)] {
             dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
             for effort_page in [false, true] {
                 if effort_page {
@@ -795,7 +795,6 @@ mod tests {
             assert!(!ui.threads.models.is_open());
             assert_eq!(ui.screen, Screen::Threads);
             assert_eq!(*ui.app.new_thread_settings(), previous);
-            assert!(ui.quit_deadline.is_none());
         }
     }
 
@@ -1055,10 +1054,9 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Backspace), &harness).await;
         dispatch(&mut ui, Event::Paste("other-model".to_owned()), &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
-        dispatch(&mut ui, control_key('c'), &harness).await;
         assert!(ui.threads.models.is_open());
-        assert!(!ui.threads.models.search().active);
-        assert_eq!(ui.threads.models.visible_indices(), [0, 1]);
+        assert!(ui.threads.models.search().active);
+        assert_eq!(ui.threads.models.visible_indices(), [1]);
         type_query(&mut ui, "no-match", &harness).await;
         for code in [KeyCode::Down, KeyCode::Up, KeyCode::End] {
             dispatch(&mut ui, key(code), &harness).await;

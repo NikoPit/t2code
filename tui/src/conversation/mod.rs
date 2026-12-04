@@ -80,7 +80,6 @@ impl ConversationView {
         conversation: &ThreadSession,
         location: ConversationLocation<'_>,
         spinner_frame: usize,
-        quit_pending: bool,
         harness_name: &str,
         model_settings: &ModelSettings,
         model_display_name: Option<&str>,
@@ -93,7 +92,7 @@ impl ConversationView {
             .status
             .as_ref()
             .filter(|status| !matches!(status, AgentStatus::WaitingForApproval));
-        let status_height = u16::from(quit_pending || status.is_some());
+        let status_height = u16::from(status.is_some());
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let command_input = self.input.borrow().lines().join("\n");
@@ -128,9 +127,7 @@ impl ConversationView {
             .split(frame.area());
 
         self.draw_transcript(frame, areas[0], conversation);
-        if quit_pending {
-            super::status::draw_quit_confirmation(frame, areas[1]);
-        } else if let Some(status) = status {
+        if let Some(status) = status {
             super::status::draw_run(frame, areas[1], status, spinner_frame);
         }
         if pending_height > 0 {
