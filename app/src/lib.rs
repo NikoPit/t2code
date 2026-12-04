@@ -47,6 +47,20 @@ impl App {
         self.new_thread_settings = settings;
     }
 
+    pub fn focused_model_settings(&self) -> &ModelSettings {
+        &self
+            .conversation
+            .focused_session()
+            .expect("thread is open")
+            .model_settings
+    }
+
+    pub fn set_focused_model_settings(&mut self, settings: ModelSettings) {
+        if let Some(session) = self.conversation.focused_session_mut() {
+            session.model_settings = settings;
+        }
+    }
+
     pub fn worktree_mode(&self) -> WorktreeMode {
         self.worktree_settings.mode()
     }

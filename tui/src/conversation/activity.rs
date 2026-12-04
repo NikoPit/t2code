@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{path::Path, sync::LazyLock};
 
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -12,7 +12,8 @@ use syntect::{
 use t2code_harness::{ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind};
 
 use super::super::wrapping::{
-    ACTIVITY_INDENT, ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent,
+    ACTIVITY_INDENT, display_path, ellipsis_line, truncate_with_ellipsis, wrap_styled_line,
+    wrap_with_indent,
 };
 
 pub(super) fn render_activity(
@@ -40,9 +41,12 @@ pub(super) fn render_activity(
             (action.to_owned(), input, output)
         }
         AgentActivityKind::FileChange { change } => {
+            let path = display_path(Path::new(&change.path));
             let description = match &change.kind {
-                FileChangeKind::Renamed { to } => format!("{} to {to}", change.path),
-                _ => change.path.clone(),
+                FileChangeKind::Renamed { to } => {
+                    format!("{path} to {}", display_path(Path::new(to)))
+                }
+                _ => path,
             };
             let heading = format!("{action} {description}");
             let mut lines = if show_full {
@@ -556,5 +560,30 @@ mod tests {
                 format!("  {expected} src/main.rs")
             );
         }
+    }
+
+    #[test]
+    fn file_change_headings_shorten_paths_inside_home() {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let home = std::path::PathBuf::from(home);
+        let activity = AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::FileChange {
+                change: t2code_harness::FileChange {
+                    path: home.join("src/main.rs").display().to_string(),
+                    kind: FileChangeKind::Renamed {
+                        to: home.join("src/lib.rs").display().to_string(),
+                    },
+                    diff: String::new(),
+                },
+            },
+        };
+
+        assert_eq!(
+            render_activity(&activity, 80, false)[0].to_string(),
+            "  Renamed ~/src/main.rs to ~/src/lib.rs"
+        );
     }
 }

@@ -10,7 +10,7 @@ pub(super) fn draw<'a>(
     area: Rect,
     values: impl IntoIterator<Item = impl Into<Line<'a>>>,
 ) {
-    let mut spans = vec![Span::raw(" ")];
+    let mut spans = Vec::new();
     for (index, value) in values.into_iter().enumerate() {
         if index > 0 {
             spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
