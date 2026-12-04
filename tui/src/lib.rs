@@ -524,7 +524,7 @@ mod tests {
                 TranscriptEntry {
                     id: "image-placeholder".to_owned(),
                     content: TranscriptContent::Assistant {
-                        text: "[img]".to_owned(),
+                        text: "![generated image](generated.png)".to_owned(),
                     },
                 },
                 TranscriptEntry {

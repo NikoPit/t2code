@@ -57,6 +57,41 @@ pub(crate) fn render(text: &str, width: u16, marker_style: Style) -> Vec<Line<'s
     lines
 }
 
+pub(crate) fn remove_first_image_fallback(lines: &mut [Line<'static>]) -> Option<(usize, bool)> {
+    for (line_index, line) in lines.iter_mut().enumerate() {
+        let marker_index = line.spans.iter().position(|span| {
+            span.content.starts_with("[img]")
+                && span
+                    .style
+                    .add_modifier
+                    .contains(Modifier::DIM | Modifier::ITALIC)
+        });
+        let Some(marker_index) = marker_index else {
+            continue;
+        };
+
+        let mut spans = Vec::with_capacity(line.spans.len());
+        for (span_index, span) in line.spans.drain(..).enumerate() {
+            if span_index == marker_index {
+                continue;
+            }
+            if span_index > marker_index
+                && span
+                    .style
+                    .add_modifier
+                    .contains(Modifier::DIM | Modifier::ITALIC)
+            {
+                continue;
+            }
+            spans.push(span);
+        }
+        line.spans = spans;
+        let only_assistant_marker = line.to_string().trim() == ASSISTANT_MARKER.trim();
+        return Some((line_index, only_assistant_marker));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::{

@@ -273,28 +273,6 @@ fn render_transcript(
     while entry_index < conversation.transcript.len() {
         let entry = &conversation.transcript[entry_index];
         let paired_image = paired_image_protocol(conversation, entry_index, image_picker, width);
-        if paired_image.is_some()
-            && let TranscriptContent::Assistant { text } = &entry.content
-            && text.trim() == "[img]"
-        {
-            let start = lines.len();
-            let image = paired_image.expect("checked above");
-            let height = usize::from(image.size().height);
-            images.push((lines.len(), image));
-            lines.extend((0..height).map(|_| Line::default()));
-            content_starts.resize(lines.len(), 0);
-            lines.push(Line::default());
-            content_starts.push(0);
-            rendered_entries.push((
-                entry.clone(),
-                lines[start..].to_vec(),
-                content_starts[start..].to_vec(),
-            ));
-            let image_entry = &conversation.transcript[entry_index + 1];
-            rendered_entries.push((image_entry.clone(), Vec::new(), Vec::new()));
-            entry_index += 2;
-            continue;
-        }
         let is_image = matches!(
             &entry.content,
             TranscriptContent::Activity(activity)
@@ -324,11 +302,26 @@ fn render_transcript(
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             TranscriptContent::Assistant { text } => {
-                lines.extend(super::markdown::render(
-                    text,
-                    width,
-                    Style::default().fg(Color::White),
-                ));
+                let mut message_lines =
+                    super::markdown::render(text, width, Style::default().fg(Color::White));
+                let mut consumed_image = false;
+                if let Some(image) = paired_image
+                    && let Some((placeholder_line, line_is_placeholder)) =
+                        super::markdown::remove_first_image_fallback(&mut message_lines)
+                {
+                    let image_line = if line_is_placeholder {
+                        message_lines.remove(placeholder_line);
+                        placeholder_line
+                    } else {
+                        placeholder_line + 1
+                    };
+                    let height = usize::from(image.size().height);
+                    message_lines
+                        .splice(image_line..image_line, (0..height).map(|_| Line::default()));
+                    images.push((start + image_line, image));
+                    consumed_image = true;
+                }
+                lines.extend(message_lines);
                 content_starts.resize(lines.len(), 2);
                 lines.push(Line::default());
                 content_starts.push(0);
@@ -337,7 +330,13 @@ fn render_transcript(
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
                 ));
-                entry_index += 1;
+                if consumed_image {
+                    let image_entry = &conversation.transcript[entry_index + 1];
+                    rendered_entries.push((image_entry.clone(), Vec::new(), Vec::new()));
+                    entry_index += 2;
+                } else {
+                    entry_index += 1;
+                }
                 continue;
             }
             TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
@@ -406,13 +405,10 @@ fn paired_image_protocol(
     image_picker: &Picker,
     width: u16,
 ) -> Option<Protocol> {
-    let TranscriptContent::Assistant { text } = &conversation.transcript.get(entry_index)?.content
+    let TranscriptContent::Assistant { .. } = &conversation.transcript.get(entry_index)?.content
     else {
         return None;
     };
-    if text.trim() != "[img]" {
-        return None;
-    }
     let TranscriptContent::Activity(activity) =
         &conversation.transcript.get(entry_index + 1)?.content
     else {
