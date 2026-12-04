@@ -1,4 +1,8 @@
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    rc::Rc,
+};
 
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
@@ -33,6 +37,7 @@ pub(super) struct ConversationView {
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
     transcript_cache: RefCell<TranscriptRenderCache>,
+    transcript_viewport: Cell<Option<(Rect, u16)>>,
     pub(super) command_suggestion_selected: usize,
 }
 
@@ -58,6 +63,7 @@ impl Default for ConversationView {
             full_activity_details: false,
             selection: RefCell::default(),
             transcript_cache: RefCell::default(),
+            transcript_viewport: Cell::new(None),
             command_suggestion_selected: 0,
         }
     }
@@ -258,6 +264,7 @@ impl ConversationView {
             area,
             self.history_scroll,
         );
+        self.transcript_viewport.set(Some((area, scroll)));
         let visible_lines = cache
             .lines
             .iter()
@@ -269,6 +276,30 @@ impl ConversationView {
 
         frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
         selection.highlight(frame);
+    }
+
+    pub(super) fn link_at(&self, column: u16, row: u16) -> Option<String> {
+        let (area, scroll) = self.transcript_viewport.get()?;
+        if !area.contains((column, row).into()) {
+            return None;
+        }
+        let line_index = usize::from(scroll + row.saturating_sub(area.y));
+        let cache = self.transcript_cache.borrow();
+        let mut entry_start = 0;
+        for (entry, lines, _) in &cache.entries {
+            let entry_end = entry_start + lines.len();
+            if (entry_start..entry_end).contains(&line_index)
+                && let TranscriptContent::Assistant { text } = &entry.content
+            {
+                return super::markdown::link_at(
+                    text,
+                    &lines[line_index - entry_start],
+                    column.saturating_sub(area.x),
+                );
+            }
+            entry_start = entry_end;
+        }
+        None
     }
 }
 
