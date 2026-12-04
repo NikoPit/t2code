@@ -117,15 +117,19 @@ pub(super) async fn create(working_dir: &Path, settings: &ModelSettings) -> Resu
 pub(super) async fn delete(working_dir: &Path, thread_id: &str) -> Result<()> {
     let mut client = connect(working_dir).await?;
     let result = async {
-        timeout(
+        let response = timeout(
             STARTUP_TIMEOUT,
             client.thread_delete(&ThreadDeleteParams {
                 thread_id: thread_id.to_owned(),
             }),
         )
         .await
-        .context("Codex thread deletion timed out")??;
-        Ok(())
+        .context("Codex thread deletion timed out")?;
+        match response {
+            Ok(_) => Ok(()),
+            Err(error) if super::session::is_no_saved_rollout(&error) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
     .await;
     let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
