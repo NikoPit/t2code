@@ -8,7 +8,7 @@ use ratatui::{
 };
 use ratatui_textarea::TextArea;
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
-use t2code_harness::{AgentStatus, HarnessThread};
+use t2code_harness::{AgentStatus, HarnessThread, ModelSettings};
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
@@ -78,6 +78,7 @@ impl ConversationView {
         spinner_frame: usize,
         quit_pending: bool,
         harness_name: &str,
+        model_settings: &ModelSettings,
     ) {
         let approval = conversation
             .approvals
@@ -143,7 +144,7 @@ impl ConversationView {
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            format!("  Tab · {description}"),
+                            format!("  {description}"),
                             Style::default().fg(Color::DarkGray),
                         ),
                     ])),
@@ -184,6 +185,7 @@ impl ConversationView {
             conversation.current_thread.as_ref(),
             harness_name,
             location.in_worktree,
+            model_settings,
         );
     }
 
@@ -435,6 +437,7 @@ fn draw_footer(
     thread: Option<&HarnessThread>,
     harness_name: &str,
     in_worktree: bool,
+    model_settings: &ModelSettings,
 ) {
     let thread_name = thread
         .and_then(|thread| thread.name.as_deref())
@@ -447,7 +450,7 @@ fn draw_footer(
         .unwrap_or("New thread");
 
     let mut values = vec![
-        harness_footer(thread, harness_name),
+        harness_footer(thread, model_settings, harness_name),
         display_path(working_dir),
     ];
     if in_worktree {
@@ -457,9 +460,21 @@ fn draw_footer(
     crate::footer::draw(frame, area, values);
 }
 
-fn harness_footer(thread: Option<&HarnessThread>, harness_name: &str) -> String {
-    let model = thread.map_or("unknown", |thread| thread.model.as_str());
-    let reasoning_effort = thread.map_or("default", |thread| thread.reasoning_effort.as_str());
+fn harness_footer(
+    thread: Option<&HarnessThread>,
+    model_settings: &ModelSettings,
+    harness_name: &str,
+) -> String {
+    let model = model_settings
+        .model
+        .as_deref()
+        .or_else(|| thread.map(|thread| thread.model.as_str()))
+        .unwrap_or("unknown");
+    let reasoning_effort = model_settings
+        .reasoning_effort
+        .as_deref()
+        .or_else(|| thread.map(|thread| thread.reasoning_effort.as_str()))
+        .unwrap_or("default");
     format!("{harness_name} {model} {reasoning_effort}")
 }
 
@@ -499,7 +514,8 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(rendered.contains("/model"));
-        assert!(rendered.contains("Tab"));
+        assert!(rendered.contains("Select model and reasoning effort"));
+        assert!(!rendered.contains("Tab"));
 
         dispatch(&mut ui, key(KeyCode::Tab), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &["/model"]);
@@ -562,6 +578,7 @@ mod tests {
                     Some(&thread),
                     "Codex",
                     false,
+                    &ModelSettings::default(),
                 )
             })
             .unwrap();
@@ -603,7 +620,17 @@ mod tests {
         let working_dir = std::path::PathBuf::from(home).join("projects/t2code");
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, None, "Codex", false))
+            .draw(|frame| {
+                draw_footer(
+                    frame,
+                    frame.area(),
+                    &working_dir,
+                    None,
+                    "Codex",
+                    false,
+                    &ModelSettings::default(),
+                )
+            })
             .unwrap();
 
         let text = terminal

@@ -285,6 +285,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
                 ui.harness_name,
+                ui.app.focused_model_settings(),
             );
             ui.threads.models.draw(frame, ui.harness_name);
         }

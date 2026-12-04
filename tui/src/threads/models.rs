@@ -582,6 +582,7 @@ mod tests {
             ui.app.focused_model_settings().model.as_deref(),
             Some("test-model")
         );
+        assert!(render(&ui, 100, 14).contains("Test test-model low"));
     }
 
     fn render(ui: &Tui, width: u16, height: u16) -> String {
