@@ -5,6 +5,7 @@ use ratatui::backend::Backend;
 use t2code_harness::{Harness, HarnessThread};
 
 use super::super::{Screen, Tui};
+use super::models::ModelPickerTarget;
 use super::{ThreadAction, ThreadKey, displayed_threads, thread_title};
 
 impl Tui {
@@ -327,9 +328,11 @@ impl Tui {
         }
         match key.code {
             KeyCode::Char('m') if key.modifiers.is_empty() => {
-                self.threads
-                    .models
-                    .open(self.app.new_thread_settings(), self.harness_name);
+                self.threads.models.open(
+                    self.app.new_thread_settings(),
+                    self.harness_name,
+                    ModelPickerTarget::NewThread,
+                );
             }
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self

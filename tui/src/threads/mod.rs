@@ -22,7 +22,7 @@ pub(super) enum ThreadAction {
 }
 
 mod actions;
-mod models;
+pub(crate) mod models;
 
 #[cfg(test)]
 use crate::{Screen, Tui};
@@ -162,7 +162,11 @@ impl ThreadListView {
                         .width
                         .saturating_sub(prefix_width + title_width + label_width);
                     row.push(Span::raw(" ".repeat(spacer_width as usize)));
-                    let label_style = Style::default().fg(color);
+                    let label_style = if selected {
+                        Style::default().fg(color).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(color)
+                    };
                     row.push(Span::styled(label, label_style));
                 }
                 lines.push(Line::from(row));
@@ -871,6 +875,7 @@ mod tests {
             );
             for x in 60 - label.len() as u16..60 {
                 assert_eq!(buffer[(x, 2)].fg, color);
+                assert!(buffer[(x, 2)].modifier.contains(Modifier::BOLD));
             }
         }
     }
