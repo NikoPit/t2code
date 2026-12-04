@@ -1,5 +1,8 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
-use ratatui::style::Style;
+use ratatui::{
+    style::{Color, Style},
+    text::{Line, Span},
+};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
 use t2code_harness::{ApprovalDecision, Harness, PromptImage};
@@ -213,6 +216,7 @@ impl ConversationView {
         self.selection.get_mut().clear();
         self.input = prompt_editor();
         self.pending_images.clear();
+        self.pending_image_previews.clear();
         self.history_scroll = 0;
         self.prompt_history.clear();
         self.prompt_history_index = None;
@@ -237,10 +241,12 @@ impl ConversationView {
             return false;
         }
         drop(writer);
+        let preview = image_preview(image.width, image.height, &image.bytes);
         self.pending_images.push(PromptImage {
             mime_type: "image/png".to_owned(),
             data: encoded,
         });
+        self.pending_image_previews.push(preview);
         true
     }
 
@@ -264,6 +270,44 @@ impl ConversationView {
             self.history_scroll = self.history_scroll.saturating_sub(lines.unsigned_abs());
         }
     }
+}
+
+fn image_preview(width: usize, height: usize, pixels: &[u8]) -> Vec<Line<'static>> {
+    let Some(pixel_count) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if width == 0 || height == 0 || pixels.len() < pixel_count.saturating_mul(4) {
+        return Vec::new();
+    }
+
+    let scale = (18.0 / width as f64).min(24.0 / height as f64).min(1.0);
+    let preview_width = (width as f64 * scale).round().max(1.0) as usize;
+    let preview_height = (height as f64 * scale).round().max(1.0) as usize;
+    let color_at = |x: usize, y: usize| {
+        let source_x = x * width / preview_width;
+        let source_y = y * height / preview_height;
+        let offset = (source_y * width + source_x) * 4;
+        Color::Rgb(pixels[offset], pixels[offset + 1], pixels[offset + 2])
+    };
+
+    (0..preview_height.div_ceil(2))
+        .map(|row| {
+            let top_y = row * 2;
+            let bottom_y = top_y + 1;
+            let spans = (0..preview_width)
+                .map(|x| {
+                    let top = color_at(x, top_y);
+                    let bottom = if bottom_y < preview_height {
+                        color_at(x, bottom_y)
+                    } else {
+                        Color::Reset
+                    };
+                    Span::styled("▀", Style::default().fg(top).bg(bottom))
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
 }
 
 pub(super) fn prompt_editor() -> TextArea<'static> {
