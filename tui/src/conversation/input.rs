@@ -1,3 +1,4 @@
+use super::super::threads::models::ModelPickerTarget;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
@@ -15,6 +16,10 @@ impl Tui {
     }
 
     pub(crate) async fn handle_conversation_event(&mut self, event: Event, harness: &impl Harness) {
+        if self.threads.models.is_open() {
+            self.threads.models.handle_event(event, &mut self.app);
+            return;
+        }
         match event {
             Event::Key(key) => self.handle_conversation_key(key, harness).await,
             Event::Mouse(mouse) => match mouse.kind {
@@ -77,6 +82,44 @@ impl Tui {
         {
             self.handle_approval_key(key).await;
             return;
+        }
+
+        let input = self.conversation.input.lines().join("\n");
+        let suggestions = super::commands::suggestions(&input).collect::<Vec<_>>();
+        if !suggestions.is_empty() && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Up => {
+                    self.conversation.command_suggestion_selected = self
+                        .conversation
+                        .command_suggestion_selected
+                        .checked_sub(1)
+                        .unwrap_or(suggestions.len() - 1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.conversation.command_suggestion_selected =
+                        (self.conversation.command_suggestion_selected + 1) % suggestions.len();
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Enter => {
+                    let index = self
+                        .conversation
+                        .command_suggestion_selected
+                        .min(suggestions.len() - 1);
+                    self.conversation
+                        .set_input_text(suggestions[index].0.name());
+                    self.conversation.command_suggestion_selected = 0;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+            if let Some(completed) = super::commands::complete(&input) {
+                self.conversation.set_input_text(completed);
+                return;
+            }
         }
 
         if key.code == KeyCode::Enter {
@@ -194,6 +237,19 @@ impl Tui {
 
     async fn submit_prompt(&mut self, harness: &impl Harness) {
         let prompt = self.conversation.input.lines().join("\n");
+        if let Some(command) = super::commands::parse(&prompt) {
+            match command {
+                super::commands::Command::Model => {
+                    self.threads.models.open(
+                        self.app.focused_model_settings(),
+                        self.harness_name,
+                        ModelPickerTarget::CurrentThread,
+                    );
+                    self.conversation.clear_prompt();
+                }
+            }
+            return;
+        }
         if self.app.submit_prompt(prompt, harness).await {
             self.conversation.invalidate_transcript_cache();
             self.conversation.clear_prompt();
