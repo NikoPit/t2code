@@ -44,6 +44,13 @@ pub(crate) struct ModelPickerView {
 }
 
 impl ModelPickerView {
+    pub(crate) fn display_name(&self, id: &str) -> Option<&str> {
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .map(|model| model.display_name.as_str())
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         self.stage.is_some()
     }
@@ -582,7 +589,7 @@ mod tests {
             ui.app.focused_model_settings().model.as_deref(),
             Some("test-model")
         );
-        assert!(render(&ui, 100, 14).contains("Test test-model low"));
+        assert!(render(&ui, 100, 14).contains("Test Test model low"));
     }
 
     fn render(ui: &Tui, width: u16, height: u16) -> String {

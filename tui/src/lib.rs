@@ -286,6 +286,11 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.quit_deadline.is_some(),
                 ui.harness_name,
                 ui.app.focused_model_settings(),
+                ui.app
+                    .focused_model_settings()
+                    .model
+                    .as_deref()
+                    .and_then(|id| ui.threads.models.display_name(id)),
             );
             ui.threads.models.draw(frame, ui.harness_name);
         }

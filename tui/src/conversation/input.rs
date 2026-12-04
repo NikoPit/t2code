@@ -84,8 +84,38 @@ impl Tui {
             return;
         }
 
+        let input = self.conversation.input.lines().join("\n");
+        let suggestions = super::commands::suggestions(&input).collect::<Vec<_>>();
+        if !suggestions.is_empty() && key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Up => {
+                    self.conversation.command_suggestion_selected = self
+                        .conversation
+                        .command_suggestion_selected
+                        .checked_sub(1)
+                        .unwrap_or(suggestions.len() - 1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.conversation.command_suggestion_selected =
+                        (self.conversation.command_suggestion_selected + 1) % suggestions.len();
+                    return;
+                }
+                KeyCode::Tab | KeyCode::Enter => {
+                    let index = self
+                        .conversation
+                        .command_suggestion_selected
+                        .min(suggestions.len() - 1);
+                    self.conversation
+                        .set_input_text(suggestions[index].0.name());
+                    self.conversation.command_suggestion_selected = 0;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
-            let input = self.conversation.input.lines().join("\n");
             if let Some(completed) = super::commands::complete(&input) {
                 self.conversation.set_input_text(completed);
                 return;
