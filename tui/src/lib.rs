@@ -104,7 +104,7 @@ impl Tui {
     ) -> ControlFlow<()> {
         self.reset_quit_on_input(&event);
         if let Event::Key(key) = &event {
-            let picker_navigation = self.screen == Screen::Threads
+            let picker_navigation = self.threads.models.is_open()
                 && key.kind == KeyEventKind::Repeat
                 && self.threads.models.accepts_repeat(*key);
             if key.kind != KeyEventKind::Press
@@ -113,8 +113,7 @@ impl Tui {
             {
                 return ControlFlow::Continue(());
             }
-            if self.screen == Screen::Threads
-                && self.threads.models.is_open()
+            if self.threads.models.is_open()
                 && key.code == KeyCode::Char('c')
                 && key.modifiers == KeyModifiers::CONTROL
             {
@@ -286,7 +285,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
                 ui.harness_name,
-            )
+                ui.app.focused_model_settings(),
+                ui.app
+                    .focused_model_settings()
+                    .model
+                    .as_deref()
+                    .and_then(|id| ui.threads.models.display_name(id)),
+            );
+            ui.threads.models.draw(frame, ui.harness_name);
         }
     }
 }
