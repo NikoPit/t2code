@@ -49,7 +49,11 @@ impl TranscriptEntry {
                 AgentActivityKind::FileChange { change } => &change.path,
                 AgentActivityKind::ToolCall { name, .. } => name,
                 AgentActivityKind::McpCall { tool, .. } => tool,
-                AgentActivityKind::Image { path, .. } => path.as_deref().unwrap_or("image"),
+                AgentActivityKind::Image { source } => match source {
+                    t2code_harness::ImageSource::Path(path) => path,
+                    t2code_harness::ImageSource::Base64(_)
+                    | t2code_harness::ImageSource::Unavailable => "image",
+                },
             },
         }
     }

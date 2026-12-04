@@ -1,7 +1,8 @@
 use codex_codes::{GeneratedImageRef, ThreadItem, ThreadItemPayload, UserInput};
 
 use t2code_harness::{
-    ActivityStatus, AgentActivity, AgentActivityKind, ThreadMessage, ThreadMessageContent,
+    ActivityStatus, AgentActivity, AgentActivityKind, ImageSource, ThreadMessage,
+    ThreadMessageContent,
 };
 
 use super::activity::{
@@ -91,17 +92,20 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
             status,
             ..
         } => {
-            let data = match image {
-                GeneratedImageRef::File { .. } => None,
-                GeneratedImageRef::Inline { result } => {
-                    let data = result
-                        .strip_prefix("data:")
-                        .and_then(|data| data.split_once(',').map(|(_, data)| data))
-                        .unwrap_or(&result);
-                    Some(data.to_owned())
+            let source = if let Some(path) = saved_path {
+                ImageSource::Path(path.0)
+            } else {
+                match image {
+                    GeneratedImageRef::File { .. } => ImageSource::Unavailable,
+                    GeneratedImageRef::Inline { result } => {
+                        let data = result
+                            .strip_prefix("data:")
+                            .and_then(|data| data.split_once(',').map(|(_, data)| data))
+                            .unwrap_or(&result);
+                        ImageSource::Base64(data.to_owned())
+                    }
                 }
             };
-            let path = saved_path.map(|path| path.0);
             (
                 id,
                 ThreadMessageContent::Activity(AgentActivity {
@@ -110,7 +114,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
                     } else {
                         ActivityStatus::Running
                     }),
-                    kind: AgentActivityKind::Image { path, data },
+                    kind: AgentActivityKind::Image { source },
                 }),
             )
         }
@@ -119,8 +123,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
             ThreadMessageContent::Activity(AgentActivity {
                 status: None,
                 kind: AgentActivityKind::Image {
-                    path: Some(path.0),
-                    data: None,
+                    source: ImageSource::Path(path.0),
                 },
             }),
         ),

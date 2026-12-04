@@ -9,7 +9,9 @@ use syntect::{
     highlighting::{FontStyle, ThemeSet},
     parsing::SyntaxSet,
 };
-use t2code_harness::{ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind};
+use t2code_harness::{
+    ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind, ImageSource,
+};
 use unicode_width::UnicodeWidthStr;
 
 use super::super::wrapping::{
@@ -21,8 +23,8 @@ pub(super) fn render_activity(
     width: u16,
     show_full: bool,
 ) -> Vec<Line<'static>> {
-    if let AgentActivityKind::Image { path, data } = &activity.kind {
-        return render_image(path.as_deref(), data.as_deref(), width);
+    if let AgentActivityKind::Image { source } = &activity.kind {
+        return render_image(source, width);
     }
 
     let action = activity_action(activity);
@@ -182,18 +184,23 @@ pub(super) fn render_activity(
     lines
 }
 
-fn render_image(path: Option<&str>, data: Option<&str>, width: u16) -> Vec<Line<'static>> {
-    let decoded = data
-        .and_then(|data| {
+fn render_image(source: &ImageSource, width: u16) -> Vec<Line<'static>> {
+    let image = match source {
+        ImageSource::Path(path) => image::open(path).ok(),
+        ImageSource::Base64(data) => {
             use base64::{Engine, prelude::BASE64_STANDARD};
-            BASE64_STANDARD.decode(data).ok()
-        })
-        .and_then(|bytes| image::load_from_memory(&bytes).ok());
-    let image = decoded.or_else(|| path.and_then(|path| image::open(path).ok()));
+            BASE64_STANDARD
+                .decode(data)
+                .ok()
+                .and_then(|bytes| image::load_from_memory(&bytes).ok())
+        }
+        ImageSource::Unavailable => None,
+    };
     let Some(image) = image else {
-        let description = path
-            .map(|path| format!("Image: {path}"))
-            .unwrap_or_else(|| "Image unavailable".to_owned());
+        let description = match source {
+            ImageSource::Path(path) => format!("Image: {path}"),
+            ImageSource::Base64(_) | ImageSource::Unavailable => "Image unavailable".to_owned(),
+        };
         return wrap_with_indent(&description, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
             .into_iter()
             .map(|line| Line::raw(format!("{ACTIVITY_INDENT}{line}")))
@@ -441,7 +448,7 @@ mod tests {
             .unwrap();
         let data = BASE64_STANDARD.encode(encoded.into_inner());
 
-        let lines = render_image(None, Some(&data), 20);
+        let lines = render_image(&ImageSource::Base64(data), 20);
         let pixel = lines[0]
             .spans
             .iter()

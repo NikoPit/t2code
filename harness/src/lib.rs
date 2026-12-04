@@ -111,9 +111,15 @@ pub enum AgentActivityKind {
         output: Option<String>,
     },
     Image {
-        path: Option<String>,
-        data: Option<String>,
+        source: ImageSource,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    Path(String),
+    Base64(String),
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

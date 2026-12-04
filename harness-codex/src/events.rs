@@ -116,7 +116,7 @@ mod tests {
     };
     use serde_json::json;
     use t2code_harness::{
-        ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
+        ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind, ImageSource,
     };
 
     fn notification(method: &str, params: serde_json::Value) -> Notification {
@@ -167,12 +167,39 @@ mod tests {
             Some(RunEvent::Activity {
                 item_id,
                 activity: AgentActivity {
-                    kind: AgentActivityKind::Image { path, data },
+                    kind: AgentActivityKind::Image { source },
                     ..
                 }
             }) if item_id == "image-1"
-                && path.as_deref() == Some("/tmp/generated.png")
-                && data.as_deref() == Some("aGVsbG8=")
+                && source == ImageSource::Path("/tmp/generated.png".to_owned())
+        ));
+    }
+
+    #[test]
+    fn preserves_inline_generated_image_data_when_no_saved_path_exists() {
+        let event = normalize_notification(notification(
+            "item/completed",
+            json!({
+                "item": {
+                    "id": "image-2",
+                    "type": "imageGeneration",
+                    "status": "completed",
+                    "result": "data:image/png;base64,aGVsbG8="
+                }
+            }),
+        ))
+        .pop();
+
+        assert!(matches!(
+            event,
+            Some(RunEvent::Activity {
+                item_id,
+                activity: AgentActivity {
+                    kind: AgentActivityKind::Image { source },
+                    ..
+                }
+            }) if item_id == "image-2"
+                && source == ImageSource::Base64("aGVsbG8=".to_owned())
         ));
     }
 
