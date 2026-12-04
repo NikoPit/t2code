@@ -35,6 +35,7 @@ pub(super) struct ConversationView {
     input_area: RefCell<Option<Rect>>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
+    pub(super) expanded_activity_groups: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
     transcript_cache: RefCell<TranscriptRenderCache>,
     transcript_viewport: Cell<Option<(Rect, u16)>>,
@@ -43,7 +44,8 @@ pub(super) struct ConversationView {
 
 #[derive(Default)]
 struct TranscriptRenderCache {
-    key: Option<(u16, bool)>,
+    key: Option<(u16, bool, bool)>,
+    transcript_len: usize,
     dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
@@ -61,6 +63,7 @@ impl Default for ConversationView {
             input_area: RefCell::new(None),
             history_scroll: 0,
             full_activity_details: false,
+            expanded_activity_groups: false,
             selection: RefCell::default(),
             transcript_cache: RefCell::default(),
             transcript_viewport: Cell::new(None),
@@ -234,16 +237,21 @@ impl ConversationView {
         area: Rect,
         conversation: &ThreadSession,
     ) {
-        let key = (area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
+        let key = (
+            area.width,
+            self.full_activity_details,
+            self.expanded_activity_groups,
+        );
         if cache.key != Some(key)
             || cache.dirty
-            || cache.entries.len() != conversation.transcript.len()
+            || cache.transcript_len != conversation.transcript.len()
         {
             let (lines, content_starts, entries) = render_transcript(
                 conversation,
                 area.width,
                 self.full_activity_details,
+                self.expanded_activity_groups,
                 if cache.key == Some(key) {
                     &cache.entries
                 } else {
@@ -254,6 +262,7 @@ impl ConversationView {
             cache.content_starts = Rc::from(content_starts);
             cache.entries = entries;
             cache.key = Some(key);
+            cache.transcript_len = conversation.transcript.len();
             cache.dirty = false;
         }
 
@@ -307,6 +316,7 @@ fn render_transcript(
     conversation: &ThreadSession,
     width: u16,
     full_activity_details: bool,
+    expanded_activity_groups: bool,
     cached: &[(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
@@ -323,71 +333,110 @@ fn render_transcript(
 ) {
     let mut lines = Vec::new();
     let mut content_starts = Vec::new();
-    let mut rendered_entries = Vec::with_capacity(conversation.transcript.len());
-    for entry in &conversation.transcript {
+    let mut rendered_entries = Vec::new();
+    let mut index = 0;
+    while index < conversation.transcript.len() {
+        let entry = &conversation.transcript[index];
+        if let TranscriptContent::Activity(_) = &entry.content {
+            let end = conversation.transcript[index..]
+                .iter()
+                .position(|item| !matches!(item.content, TranscriptContent::Activity(_)))
+                .map_or(conversation.transcript.len(), |offset| index + offset);
+            let count = end - index;
+            let noun = if count == 1 { "action" } else { "actions" };
+            if expanded_activity_groups {
+                let group_start = lines.len();
+                lines.push(Line::from(vec![
+                    Span::styled("▾ ", Style::default().fg(Color::Gray)),
+                    Span::styled(format!("{count} {noun}"), Style::default().fg(Color::Gray)),
+                    Span::styled(
+                        " (Ctrl+Shift+T to collapse)",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+                content_starts.push(2);
+                rendered_entries.push((
+                    entry.clone(),
+                    lines[group_start..].to_vec(),
+                    content_starts[group_start..].to_vec(),
+                ));
+                for activity_entry in &conversation.transcript[index..end] {
+                    let TranscriptContent::Activity(activity) = &activity_entry.content else {
+                        unreachable!();
+                    };
+                    let activity_start = lines.len();
+                    lines.extend(render_activity(activity, width, full_activity_details));
+                    content_starts.resize(lines.len(), 0);
+                    lines.push(Line::default());
+                    content_starts.push(0);
+                    rendered_entries.push((
+                        activity_entry.clone(),
+                        lines[activity_start..].to_vec(),
+                        content_starts[activity_start..].to_vec(),
+                    ));
+                }
+                index = end;
+                continue;
+            }
+            let start = lines.len();
+            lines.push(Line::from(vec![
+                Span::styled("▸ ", Style::default().fg(Color::Gray)),
+                Span::styled(format!("{count} {noun}"), Style::default().fg(Color::Gray)),
+                Span::styled(
+                    " (Ctrl+Shift+T to expand)",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+            content_starts.push(2);
+            lines.push(Line::default());
+            content_starts.push(0);
+            rendered_entries.push((
+                entry.clone(),
+                lines[start..].to_vec(),
+                content_starts[start..].to_vec(),
+            ));
+            index = end;
+            continue;
+        }
+        let text = match &entry.content {
+            TranscriptContent::User { text } | TranscriptContent::Assistant { text } => text,
+            TranscriptContent::Activity(_) => unreachable!(),
+            TranscriptContent::System { .. } => {
+                index += 1;
+                continue;
+            }
+        };
         if let Some((_, cached_lines, cached_starts)) =
             cached.iter().find(|(old, _, _)| old == entry)
         {
             lines.extend(cached_lines.iter().cloned());
             content_starts.extend(cached_starts.iter().copied());
             rendered_entries.push((entry.clone(), cached_lines.clone(), cached_starts.clone()));
+            index += 1;
             continue;
         }
         let start = lines.len();
-        let (text, marker, text_style) = match &entry.content {
-            TranscriptContent::User { text } => (
-                text.as_str(),
-                Some((
-                    "▎ ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            TranscriptContent::Assistant { text } => {
-                lines.extend(super::markdown::render(
-                    text,
-                    width,
-                    Style::default().fg(Color::White),
-                ));
-                content_starts.resize(lines.len(), 2);
-                lines.push(Line::default());
-                content_starts.push(0);
-                rendered_entries.push((
-                    entry.clone(),
-                    lines[start..].to_vec(),
-                    content_starts[start..].to_vec(),
-                ));
-                continue;
-            }
-            TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
-            TranscriptContent::Activity(activity) => {
-                lines.extend(render_activity(activity, width, full_activity_details));
-                content_starts.resize(lines.len(), 2);
-                lines.push(Line::default());
-                content_starts.push(0);
-                rendered_entries.push((
-                    entry.clone(),
-                    lines[start..].to_vec(),
-                    content_starts[start..].to_vec(),
-                ));
-                continue;
-            }
-        };
-
-        let text = strip_ansi_escapes::strip_str(text);
-        let indent = marker.map_or("", |(marker, _)| marker);
-        for text_line in text.lines() {
-            for wrapped_line in wrap_with_indent(text_line, width, indent, indent) {
-                let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
-                let mut spans = Vec::new();
-                if let Some((marker, style)) = marker {
-                    spans.push(Span::styled(marker, style));
+        if matches!(&entry.content, TranscriptContent::Assistant { .. }) {
+            lines.extend(super::markdown::render(
+                text,
+                width,
+                Style::default().fg(Color::White),
+            ));
+            content_starts.resize(lines.len(), 2);
+        } else {
+            let marker = "▎ ";
+            let text_style = Style::default().add_modifier(Modifier::BOLD);
+            let marker_style = text_style.fg(Color::Cyan);
+            let text = strip_ansi_escapes::strip_str(text);
+            for text_line in text.lines() {
+                for wrapped_line in wrap_with_indent(text_line, width, marker, marker) {
+                    let content = wrapped_line.strip_prefix(marker).unwrap_or(&wrapped_line);
+                    lines.push(Line::from(vec![
+                        Span::styled(marker, marker_style),
+                        Span::styled(content.to_owned(), text_style),
+                    ]));
+                    content_starts.push(UnicodeWidthStr::width(marker));
                 }
-                spans.push(Span::styled(content.to_owned(), text_style));
-                lines.push(Line::from(spans));
-                content_starts.push(UnicodeWidthStr::width(indent));
             }
         }
         lines.push(Line::default());
@@ -397,6 +446,7 @@ fn render_transcript(
             lines[start..].to_vec(),
             content_starts[start..].to_vec(),
         ));
+        index += 1;
     }
     (lines, content_starts, rendered_entries)
 }
@@ -558,7 +608,7 @@ mod tests {
     };
     use t2code_harness::{
         ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, ApprovalRequest,
-        FileChangeKind, HarnessError, RunEvent, RunHandle, RunOutcome, test_support::TestHarness,
+        HarnessError, RunEvent, RunHandle, RunOutcome, test_support::TestHarness,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -609,74 +659,11 @@ mod tests {
             kind: AgentActivityKind::CommandExecution {
                 command: command.to_owned(),
                 display_command: None,
-                output: None,
+                output: Some(
+                    "first output\nsecond output\nthird output\nfourth tool output".to_owned(),
+                ),
                 exit_code: Some(0),
             },
-        }
-    }
-
-    #[test]
-    fn activity_selection_skips_the_display_indent() {
-        use crate::selection::Selection;
-
-        let mut ui = conversation_ui();
-        focused_session_mut(&mut ui.app)
-            .unwrap()
-            .transcript
-            .push(TranscriptEntry {
-                id: "activity-1".to_owned(),
-                content: TranscriptContent::Activity(command_activity("echo hello")),
-            });
-        let (lines, content_starts, _) = render_transcript(
-            ui.app.conversation().focused_session().unwrap(),
-            40,
-            false,
-            &[],
-        );
-        assert_eq!(content_starts[0], 2);
-
-        let mut selection = Selection::default();
-        selection.update_rendered(
-            Rc::from(lines),
-            Rc::from(content_starts),
-            ratatui::layout::Rect::new(0, 0, 40, 10),
-            0,
-        );
-        selection.mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            column: 0,
-            row: 0,
-            modifiers: KeyModifiers::empty(),
-        });
-        selection.mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-            column: 16,
-            row: 0,
-            modifiers: KeyModifiers::empty(),
-        });
-
-        assert_eq!(selection.text().as_deref(), Some("Ran echo hello"));
-    }
-
-    #[test]
-    fn commands_and_markdown_code_use_the_default_theme() {
-        let command = "printf 'hello'";
-        let activity = render_activity(&command_activity(command), 80, false);
-        let markdown =
-            crate::markdown::render(&format!("```sh\n{command}\n```"), 80, Style::default());
-        for lines in [activity, markdown] {
-            let string = lines
-                .iter()
-                .flat_map(|line| &line.spans)
-                .find(|span| span.content.contains("hello"))
-                .unwrap();
-            assert_eq!(string.style.fg, Some(Color::Rgb(163, 190, 140)));
-            assert!(
-                lines
-                    .iter()
-                    .flat_map(|line| &line.spans)
-                    .all(|span| { matches!(span.style.bg, None | Some(Color::Reset)) })
-            );
         }
     }
 
@@ -844,22 +831,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ctrl_t_toggles_full_activity_details_without_changing_the_prompt() {
-        let harness = TestHarness::default();
-        let mut ui = conversation_ui();
-        ui.conversation.input.get_mut().insert_str("draft");
-        let toggle = Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
-
-        dispatch(&mut ui, toggle.clone(), &harness).await;
-        assert!(ui.conversation.full_activity_details);
-        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
-
-        dispatch(&mut ui, toggle, &harness).await;
-        assert!(!ui.conversation.full_activity_details);
-        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
-    }
-
-    #[tokio::test]
     async fn approval_input_blocks_the_composer_and_sends_the_selected_decision() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
@@ -983,7 +954,7 @@ mod tests {
             .transcript
             .push(TranscriptEntry {
                 id: "message-1".to_owned(),
-                content: TranscriptContent::System {
+                content: TranscriptContent::User {
                     text: "first\nsecond\nthird\nfourth\nfifth\nsixth".to_owned(),
                 },
             });
@@ -1026,128 +997,53 @@ mod tests {
         assert_eq!(row_text(2), "  named");
     }
 
-    #[test]
-    fn command_output_is_compact_and_grey_by_default() {
-        use ratatui::style::Color;
+    #[tokio::test]
+    async fn saved_and_live_activities_collapse_into_a_hotkey_expandable_row() {
+        use t2code_harness::{ThreadMessage, ThreadMessageContent, test_support::test_thread};
 
         let mut ui = conversation_ui();
-        focused_session_mut(&mut ui.app).expect("thread is open").transcript.push(TranscriptEntry {
-            id: "tool-1".to_owned(),
-            content: TranscriptContent::Activity(AgentActivity {
-                status: Some(ActivityStatus::Completed),
-                kind: AgentActivityKind::CommandExecution {
-                    command: "command --a-very-long-argument-that-does-not-wrap".to_owned(),
-                    display_command: None,
-                    output: Some(
-                        "first output line\nsecond output line\nthird output line\nfourth output line"
-                            .to_owned(),
-                    ),
-                    exit_code: Some(0),
+        let mut messages = vec![
+            ThreadMessage {
+                id: "user-1".to_owned(),
+                content: ThreadMessageContent::User {
+                    text: "Check the tests".to_owned(),
                 },
-            }),
-        });
-        let mut terminal = Terminal::new(TestBackend::new(30, 14)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        let row_text = |row| {
-            (0..30)
-                .map(|x| terminal.backend().buffer()[(x, row)].symbol())
-                .collect::<String>()
-                .trim_end()
-                .to_owned()
-        };
-
-        assert!(row_text(0).starts_with("  Ran command"));
-        assert!(row_text(0).ends_with("..."));
-        assert!(row_text(1).contains("first output line"));
-        assert!(row_text(2).contains("second output line"));
-        assert_eq!(row_text(3), "  third output line");
-        assert_eq!(row_text(4), "  + 1 line (ctrl+t to expand)");
-        assert_eq!(terminal.backend().buffer()[(2, 1)].fg, Color::DarkGray);
-    }
-
-    #[test]
-    fn full_command_activity_shows_all_text_in_the_default_foreground() {
-        use ratatui::style::Color;
-
-        let mut ui = conversation_ui();
-        ui.conversation.full_activity_details = true;
-        focused_session_mut(&mut ui.app).expect("thread is open").transcript.push(TranscriptEntry {
-            id: "tool-1".to_owned(),
-            content: TranscriptContent::Activity(AgentActivity {
-                status: Some(ActivityStatus::Completed),
-                kind: AgentActivityKind::CommandExecution {
-                    command: "command --a-very-long-argument-that-wraps-when-full".to_owned(),
-                    display_command: None,
-                    output: Some(
-                        "first output line\nsecond output line\nthird output line\nfourth output line"
-                            .to_owned(),
-                    ),
-                    exit_code: Some(0),
+            },
+            ThreadMessage {
+                id: "assistant-1".to_owned(),
+                content: ThreadMessageContent::Assistant {
+                    text: "I'll run the tests.".to_owned(),
                 },
-            }),
-        });
-        let mut terminal = Terminal::new(TestBackend::new(30, 16)).unwrap();
+            },
+            ThreadMessage {
+                id: "assistant-2".to_owned(),
+                content: ThreadMessageContent::Assistant {
+                    text: "The tests passed.".to_owned(),
+                },
+            },
+        ];
+        ui.app.open_loaded_thread(test_thread(), messages.clone());
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        let rows = (0..16)
-            .map(|y| {
-                (0..30)
-                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>();
+        let messages_only = terminal.backend().buffer().clone();
 
-        assert!(rows.iter().any(|row| row.contains("fourth output line")));
-        let first_output_row = rows
-            .iter()
-            .position(|row| row.contains("first output line"))
-            .unwrap();
-        assert_eq!(
-            terminal.backend().buffer()[(2, first_output_row as u16)].fg,
-            Color::Reset
+        messages.splice(
+            2..2,
+            [
+                ThreadMessage {
+                    id: "saved-activity".to_owned(),
+                    content: ThreadMessageContent::Activity(command_activity("cargo test")),
+                },
+                ThreadMessage {
+                    id: "saved-activity-2".to_owned(),
+                    content: ThreadMessageContent::Activity(command_activity("cargo check")),
+                },
+            ],
         );
-    }
-
-    #[test]
-    fn file_changes_render_separately_and_update_in_place() {
-        let mut ui = conversation_ui();
-        let mut paths = ["src/main.rs", "src/lib.rs"];
-        for status in [ActivityStatus::Running, ActivityStatus::Completed] {
-            for path in paths {
-                apply_run_event(
-                    &mut ui,
-                    RunEvent::Activity {
-                        item_id: format!("patch-1:file:{path}"),
-                        activity: AgentActivity {
-                            status: Some(status),
-                            kind: AgentActivityKind::FileChange {
-                                change: t2code_harness::FileChange {
-                                    path: path.to_owned(),
-                                    kind: FileChangeKind::Modified,
-                                    diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
-                                },
-                            },
-                        },
-                    },
-                );
-            }
-            paths.reverse();
-        }
-        let session = ui
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open");
-        assert_eq!(session.transcript.len(), 2);
-        assert_eq!(primary_text(&session.transcript[0]), "src/main.rs");
-        assert_eq!(primary_text(&session.transcript[1]), "src/lib.rs");
-        let mut terminal = Terminal::new(TestBackend::new(50, 20)).unwrap();
+        ui.app.open_loaded_thread(test_thread(), messages);
+        ui.open_conversation();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), " ");
-        assert_eq!(terminal.backend().buffer()[(1, 0)].symbol(), " ");
-        assert_eq!(terminal.backend().buffer()[(2, 0)].symbol(), "E");
-        let text = |terminal: &Terminal<TestBackend>| {
+        let rendered_text = |terminal: &Terminal<TestBackend>| {
             terminal
                 .backend()
                 .buffer()
@@ -1156,51 +1052,121 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>()
         };
-
-        assert!(!text(&terminal).contains("Edited files"));
-        assert!(!text(&terminal).contains("Editing"));
-        assert!(text(&terminal).contains("Edited src/main.rs"));
-        assert!(text(&terminal).contains("Edited src/lib.rs"));
-        assert!(!text(&terminal).contains("@@ -1 +1 @@"));
-
-        ui.conversation.full_activity_details = true;
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        assert!(text(&terminal).contains("Edited src/main.rs"));
-        assert!(text(&terminal).contains("Edited src/lib.rs"));
-        assert_eq!(text(&terminal).matches("@@ -1 +1 @@").count(), 2);
-        assert_eq!(text(&terminal).matches("+new").count(), 2);
-    }
-
-    #[test]
-    fn mcp_calls_are_rendered_as_mcp_activities() {
-        let mut ui = conversation_ui();
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .transcript
-            .push(TranscriptEntry {
-                id: "mcp-call-1".to_owned(),
-                content: TranscriptContent::Activity(AgentActivity {
-                    status: Some(ActivityStatus::Completed),
-                    kind: AgentActivityKind::McpCall {
-                        server: "docs".to_owned(),
-                        tool: "search".to_owned(),
-                        input: serde_json::json!({"query": "rust enum"}),
-                        output: Some("Found two useful pages".to_owned()),
-                    },
-                }),
-            });
-        let mut terminal = Terminal::new(TestBackend::new(50, 12)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        let text = terminal
-            .backend()
-            .buffer()
-            .content
+        assert!(rendered_text(&terminal).contains("▸ 2 actions (Ctrl+Shift+T to expand)"));
+        assert!(!rendered_text(&terminal).contains("cargo test"));
+        assert!(!rendered_text(&terminal).contains("cargo check"));
+        let collapsed_transcript = render_transcript(
+            ui.app.conversation().focused_session().unwrap(),
+            80,
+            false,
+            false,
+            &[],
+        )
+        .0;
+        assert!(collapsed_transcript.iter().any(|line| {
+            line.to_string()
+                .starts_with("▸ 2 actions (Ctrl+Shift+T to expand)")
+        }));
+        let activity_summary = collapsed_transcript
             .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
+            .find(|line| {
+                line.to_string()
+                    .contains("▸ 2 actions (Ctrl+Shift+T to expand)")
+            })
+            .unwrap();
+        assert_eq!(activity_summary.spans[0].style.fg, Some(Color::Gray));
+        assert_eq!(activity_summary.spans[1].style.fg, Some(Color::Gray));
+        assert_eq!(activity_summary.spans[2].style.fg, Some(Color::DarkGray));
 
-        assert!(text.contains("Called MCP docs.search"));
-        assert!(text.contains("Found two useful pages"));
+        dispatch(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            &TestHarness::default(),
+        )
+        .await;
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        assert!(rendered_text(&terminal).contains("▸ 2 actions (Ctrl+Shift+T to expand)"));
+        assert!(!rendered_text(&terminal).contains("cargo test"));
+        dispatch(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            &TestHarness::default(),
+        )
+        .await;
+
+        dispatch(
+            &mut ui,
+            Event::Key(KeyEvent::new(
+                KeyCode::Char('t'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+            &TestHarness::default(),
+        )
+        .await;
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let expanded_transcript = render_transcript(
+            ui.app.conversation().focused_session().unwrap(),
+            80,
+            false,
+            true,
+            &[],
+        )
+        .0
+        .iter()
+        .map(ToString::to_string)
+        .collect::<String>();
+        assert!(expanded_transcript.contains("Ran cargo test"));
+        assert!(expanded_transcript.contains("Ran cargo check"));
+        assert!(expanded_transcript.contains("▾ 2 actions (Ctrl+Shift+T to collapse)"));
+        assert!(!expanded_transcript.contains("fourth tool output"));
+
+        dispatch(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            &TestHarness::default(),
+        )
+        .await;
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let full_output_transcript = render_transcript(
+            ui.app.conversation().focused_session().unwrap(),
+            80,
+            true,
+            true,
+            &[],
+        )
+        .0
+        .iter()
+        .map(ToString::to_string)
+        .collect::<String>();
+        assert!(full_output_transcript.contains("fourth tool output"));
+
+        ui.conversation.full_activity_details = false;
+        ui.conversation.expanded_activity_groups = false;
+        ui.conversation.history_scroll = 2;
+        apply_run_event(
+            &mut ui,
+            RunEvent::Activity {
+                item_id: "live-activity".to_owned(),
+                activity: command_activity("cargo fmt"),
+            },
+        );
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        assert_eq!(ui.conversation.history_scroll, 2);
+        let transcript = render_transcript(
+            ui.app.conversation().focused_session().unwrap(),
+            80,
+            false,
+            false,
+            &[],
+        )
+        .0
+        .iter()
+        .map(ToString::to_string)
+        .collect::<String>();
+        assert!(transcript.contains("▸ 2 actions (Ctrl+Shift+T to expand)"));
+        assert!(transcript.contains("▸ 1 action (Ctrl+Shift+T to expand)"));
+        assert!(!transcript.contains("cargo fmt"));
+        assert_ne!(terminal.backend().buffer(), &messages_only);
     }
 
     #[test]

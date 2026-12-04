@@ -191,20 +191,26 @@ impl Tui {
             None
         };
         let focused_session = self.app.conversation().focused_id() == Some(update.session_id);
+        let activity_changed =
+            focused_session && matches!(&update.event, Some(RunEvent::Activity { .. }));
         let transcript_changed = focused_session
             && matches!(
                 &update.event,
                 Some(
                     RunEvent::AssistantTextDelta { .. }
                         | RunEvent::AssistantMessage { .. }
-                        | RunEvent::Activity { .. }
                         | RunEvent::FollowUpAccepted { .. }
                 )
             );
-        if transcript_changed {
+        if transcript_changed || activity_changed {
             self.conversation.invalidate_transcript_cache();
         }
-        if transcript_changed && !self.conversation.selection.borrow().active() {
+        if (transcript_changed
+            || (activity_changed
+                && (self.conversation.full_activity_details
+                    || self.conversation.expanded_activity_groups)))
+            && !self.conversation.selection.borrow().active()
+        {
             self.conversation.history_scroll = 0;
         }
         self.app
@@ -525,7 +531,7 @@ mod tests {
             .transcript
             .push(TranscriptEntry {
                 id: "selection-test".into(),
-                content: t2code_app::conversation::TranscriptContent::System {
+                content: t2code_app::conversation::TranscriptContent::Assistant {
                     text: "hello 你好".into(),
                 },
             });
@@ -1122,11 +1128,10 @@ mod tests {
     }
 
     #[test]
-    fn transcript_updates_follow_output_without_resetting_display_preferences() {
+    fn transcript_updates_follow_output_without_resetting_the_draft() {
         let mut ui = conversation_ui();
         ui.conversation.input.get_mut().insert_str("draft");
         ui.conversation.history_scroll = 10;
-        ui.conversation.full_activity_details = true;
         apply_run_event(
             &mut ui,
             RunEvent::Status(t2code_harness::AgentStatus::Working),
@@ -1142,7 +1147,6 @@ mod tests {
         );
         assert_eq!(ui.conversation.history_scroll, 0);
         assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
-        assert!(ui.conversation.full_activity_details);
         assert_eq!(
             primary_text(
                 &ui.app

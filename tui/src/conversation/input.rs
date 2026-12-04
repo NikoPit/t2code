@@ -60,8 +60,22 @@ impl Tui {
             return;
         }
 
-        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.conversation.toggle_activity_details();
+        if key.code == KeyCode::Char('t')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            self.conversation.expanded_activity_groups =
+                !self.conversation.expanded_activity_groups;
+            self.conversation.invalidate_transcript_cache();
+            return;
+        }
+
+        if key.code == KeyCode::Char('t')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            self.conversation.full_activity_details = !self.conversation.full_activity_details;
+            self.conversation.invalidate_transcript_cache();
             return;
         }
 
@@ -231,10 +245,6 @@ impl ConversationView {
     pub(super) fn set_input_text(&mut self, text: &str) {
         *self.input.get_mut() = prompt_editor();
         self.input.get_mut().insert_str(text);
-    }
-
-    pub(super) fn toggle_activity_details(&mut self) {
-        self.full_activity_details = !self.full_activity_details;
     }
 
     pub(super) fn scroll_history_lines(&mut self, lines: i16) {
