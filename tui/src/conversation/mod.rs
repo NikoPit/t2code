@@ -4,15 +4,16 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Paragraph, Wrap},
+    widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
 use ratatui_textarea::{CursorMove, TextArea};
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
-use t2code_harness::{AgentStatus, HarnessThread};
+use t2code_harness::{AgentStatus, HarnessThread, ModelSettings};
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
 mod approval;
+mod commands;
 mod input;
 
 use self::activity::render_activity;
@@ -35,6 +36,7 @@ pub(super) struct ConversationView {
     pub(super) prompt_history: Vec<String>,
     pub(super) prompt_history_index: Option<usize>,
     pub(super) prompt_history_draft: Option<String>,
+    pub(super) command_suggestion_selected: usize,
 }
 
 #[derive(Default)]
@@ -62,6 +64,7 @@ impl Default for ConversationView {
             prompt_history: Vec::new(),
             prompt_history_index: None,
             prompt_history_draft: None,
+            command_suggestion_selected: 0,
         }
     }
 }
@@ -79,6 +82,8 @@ impl ConversationView {
         spinner_frame: usize,
         quit_pending: bool,
         harness_name: &str,
+        model_settings: &ModelSettings,
+        model_display_name: Option<&str>,
     ) {
         let approval = conversation
             .approvals
@@ -91,6 +96,9 @@ impl ConversationView {
         let status_height = u16::from(quit_pending || status.is_some());
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
+        let command_input = self.input.borrow().lines().join("\n");
+        let command_suggestions = commands::suggestions(&command_input).collect::<Vec<_>>();
+        let suggestion_height = command_suggestions.len().min(5) as u16;
         let footer_height = 1;
         let max_composer_height = frame
             .area()
@@ -103,7 +111,10 @@ impl ConversationView {
             let input = self.input.borrow();
             let input_height = wrapped_input_line_count(input.lines(), input_width)
                 .min(usize::from(u16::MAX - 2)) as u16;
-            input_height.saturating_add(2).min(max_composer_height)
+            input_height
+                .saturating_add(2)
+                .saturating_add(suggestion_height)
+                .min(max_composer_height)
         };
         let areas = Layout::default()
             .direction(Direction::Vertical)
@@ -131,7 +142,45 @@ impl ConversationView {
         if let Some(approval) = &approval {
             approval.draw(frame, areas[3]);
         } else {
-            let input_area = areas[3].inner(Margin {
+            let visible_suggestions = suggestion_height.min(areas[3].height.saturating_sub(2));
+            if visible_suggestions > 0 {
+                let items = command_suggestions
+                    .iter()
+                    .enumerate()
+                    .take(usize::from(visible_suggestions))
+                    .map(|(index, (command, description))| {
+                        let description_color = if index == self.command_suggestion_selected {
+                            Color::Gray
+                        } else {
+                            Color::DarkGray
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(command.name(), Style::default().fg(Color::Cyan)),
+                            Span::styled(
+                                format!("  {description}"),
+                                Style::default().fg(description_color),
+                            ),
+                        ]))
+                    })
+                    .collect::<Vec<_>>();
+                let selected = self
+                    .command_suggestion_selected
+                    .min(items.len().saturating_sub(1));
+                frame.render_stateful_widget(
+                    List::new(items)
+                        .highlight_symbol("› ")
+                        .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
+                    Rect::new(areas[3].x, areas[3].y, areas[3].width, visible_suggestions),
+                    &mut ListState::default().with_selected(Some(selected)),
+                );
+            }
+            let prompt_area = Rect::new(
+                areas[3].x,
+                areas[3].y.saturating_add(visible_suggestions),
+                areas[3].width,
+                areas[3].height.saturating_sub(visible_suggestions),
+            );
+            let input_area = prompt_area.inner(Margin {
                 horizontal: 0,
                 vertical: 1,
             });
@@ -174,6 +223,8 @@ impl ConversationView {
             conversation.current_thread.as_ref(),
             harness_name,
             location.in_worktree,
+            model_settings,
+            model_display_name,
         );
     }
 
@@ -425,6 +476,8 @@ fn draw_footer(
     thread: Option<&HarnessThread>,
     harness_name: &str,
     in_worktree: bool,
+    model_settings: &ModelSettings,
+    model_display_name: Option<&str>,
 ) {
     let thread_name = thread
         .and_then(|thread| thread.name.as_deref())
@@ -437,7 +490,7 @@ fn draw_footer(
         .unwrap_or("New thread");
 
     let mut values = vec![
-        harness_footer(thread, harness_name),
+        harness_footer(thread, model_settings, model_display_name, harness_name),
         display_path(working_dir),
     ];
     if in_worktree {
@@ -447,9 +500,21 @@ fn draw_footer(
     crate::footer::draw(frame, area, values);
 }
 
-fn harness_footer(thread: Option<&HarnessThread>, harness_name: &str) -> String {
-    let model = thread.map_or("unknown", |thread| thread.model.as_str());
-    let reasoning_effort = thread.map_or("default", |thread| thread.reasoning_effort.as_str());
+fn harness_footer(
+    thread: Option<&HarnessThread>,
+    model_settings: &ModelSettings,
+    model_display_name: Option<&str>,
+    harness_name: &str,
+) -> String {
+    let model = model_display_name
+        .or(model_settings.model.as_deref())
+        .or_else(|| thread.map(|thread| thread.model.as_str()))
+        .unwrap_or("unknown");
+    let reasoning_effort = model_settings
+        .reasoning_effort
+        .as_deref()
+        .or_else(|| thread.map(|thread| thread.reasoning_effort.as_str()))
+        .unwrap_or("default");
     format!("{harness_name} {model} {reasoning_effort}")
 }
 
@@ -472,6 +537,46 @@ mod tests {
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn command_selection_menu_completes_input() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        dispatch(&mut ui, Event::Paste("/mo".to_owned()), &harness).await;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("/model"));
+        assert!(rendered.contains("Select model and reasoning effort"));
+        assert!(rendered.contains("› /model"));
+        assert!(!rendered.contains("Tab"));
+        let cells = &terminal.backend().buffer().content;
+        assert!(cells.iter().any(|cell| {
+            cell.symbol() == "/"
+                && cell.fg == Color::Cyan
+                && cell.modifier.contains(Modifier::BOLD)
+                && cell.bg != Color::Rgb(38, 42, 50)
+        }));
+        assert!(cells.iter().any(|cell| {
+            cell.symbol() == "S" && cell.fg == Color::Gray && cell.modifier.contains(Modifier::BOLD)
+        }));
+        assert!(cells.iter().any(|cell| {
+            cell.symbol() == "›"
+                && cell.modifier.contains(Modifier::BOLD)
+                && cell.bg != Color::Rgb(38, 42, 50)
+        }));
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(ui.conversation.input.borrow().lines(), &["/model"]);
+    }
 
     fn command_activity(command: &str) -> AgentActivity {
         AgentActivity {
@@ -530,6 +635,8 @@ mod tests {
                     Some(&thread),
                     "Codex",
                     false,
+                    &ModelSettings::default(),
+                    None,
                 )
             })
             .unwrap();
@@ -571,7 +678,18 @@ mod tests {
         let working_dir = std::path::PathBuf::from(home).join("projects/t2code");
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
-            .draw(|frame| draw_footer(frame, frame.area(), &working_dir, None, "Codex", false))
+            .draw(|frame| {
+                draw_footer(
+                    frame,
+                    frame.area(),
+                    &working_dir,
+                    None,
+                    "Codex",
+                    false,
+                    &ModelSettings::default(),
+                    None,
+                )
+            })
             .unwrap();
 
         let text = terminal

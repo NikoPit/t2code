@@ -16,7 +16,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
+        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
 };
@@ -103,7 +104,7 @@ impl Tui {
     ) -> ControlFlow<()> {
         self.reset_quit_on_input(&event);
         if let Event::Key(key) = &event {
-            let picker_navigation = self.screen == Screen::Threads
+            let picker_navigation = self.threads.models.is_open()
                 && key.kind == KeyEventKind::Repeat
                 && self.threads.models.accepts_repeat(*key);
             if key.kind != KeyEventKind::Press
@@ -112,8 +113,7 @@ impl Tui {
             {
                 return ControlFlow::Continue(());
             }
-            if self.screen == Screen::Threads
-                && self.threads.models.is_open()
+            if self.threads.models.is_open()
                 && key.code == KeyCode::Char('c')
                 && key.modifiers == KeyModifiers::CONTROL
             {
@@ -286,7 +286,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
                 ui.harness_name,
-            )
+                ui.app.focused_model_settings(),
+                ui.app
+                    .focused_model_settings()
+                    .model
+                    .as_deref()
+                    .and_then(|id| ui.threads.models.display_name(id)),
+            );
+            ui.threads.models.draw(frame, ui.harness_name);
         }
     }
 }
@@ -302,11 +309,24 @@ enum RuntimeInput {
 
 pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
+    let keyboard_enhancement_enabled = matches!(
+        crossterm::terminal::supports_keyboard_enhancement(),
+        Ok(true)
+    );
     let result = async {
+        if keyboard_enhancement_enabled {
+            execute!(
+                std::io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
         execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
         run_terminal(&mut terminal, working_dir, harness).await
     }
     .await;
+    if keyboard_enhancement_enabled {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
