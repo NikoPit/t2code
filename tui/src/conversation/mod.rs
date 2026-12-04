@@ -364,7 +364,7 @@ fn render_transcript(
             TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
             TranscriptContent::Activity(activity) => {
                 lines.extend(render_activity(activity, width, full_activity_details));
-                content_starts.resize(lines.len(), 0);
+                content_starts.resize(lines.len(), 2);
                 lines.push(Line::default());
                 content_starts.push(0);
                 rendered_entries.push((
@@ -613,6 +613,49 @@ mod tests {
                 exit_code: Some(0),
             },
         }
+    }
+
+    #[test]
+    fn activity_selection_skips_the_display_indent() {
+        use crate::selection::Selection;
+
+        let mut ui = conversation_ui();
+        focused_session_mut(&mut ui.app)
+            .unwrap()
+            .transcript
+            .push(TranscriptEntry {
+                id: "activity-1".to_owned(),
+                content: TranscriptContent::Activity(command_activity("echo hello")),
+            });
+        let (lines, content_starts, _) = render_transcript(
+            ui.app.conversation().focused_session().unwrap(),
+            40,
+            false,
+            &[],
+        );
+        assert_eq!(content_starts[0], 2);
+
+        let mut selection = Selection::default();
+        selection.update_rendered(
+            Rc::from(lines),
+            Rc::from(content_starts),
+            ratatui::layout::Rect::new(0, 0, 40, 10),
+            0,
+        );
+        selection.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        });
+        selection.mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: 16,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        });
+
+        assert_eq!(selection.text().as_deref(), Some("Ran echo hello"));
     }
 
     #[test]
