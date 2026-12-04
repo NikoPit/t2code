@@ -152,12 +152,7 @@ impl ConversationView {
                             Color::DarkGray
                         };
                         ListItem::new(Line::from(vec![
-                            Span::styled(
-                                command.name(),
-                                Style::default()
-                                    .fg(Color::Cyan)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
+                            Span::styled(command.name(), Style::default().fg(Color::Cyan)),
                             Span::styled(
                                 format!("  {description}"),
                                 Style::default().fg(description_color),
@@ -171,7 +166,7 @@ impl ConversationView {
                 frame.render_stateful_widget(
                     List::new(items)
                         .highlight_symbol("› ")
-                        .highlight_style(Style::default().bg(Color::Rgb(38, 42, 50))),
+                        .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
                     Rect::new(areas[3].x, areas[3].y, areas[3].width, visible_suggestions),
                     &mut ListState::default().with_selected(Some(selected)),
                 );
@@ -552,13 +547,19 @@ mod tests {
         assert!(!rendered.contains("Tab"));
         let cells = &terminal.backend().buffer().content;
         assert!(cells.iter().any(|cell| {
-            cell.symbol() == "/" && cell.fg == Color::Cyan && cell.bg == Color::Rgb(38, 42, 50)
+            cell.symbol() == "/"
+                && cell.fg == Color::Cyan
+                && cell.modifier.contains(Modifier::BOLD)
+                && cell.bg != Color::Rgb(38, 42, 50)
         }));
-        assert!(
-            cells
-                .iter()
-                .any(|cell| cell.symbol() == "S" && cell.fg == Color::Gray)
-        );
+        assert!(cells.iter().any(|cell| {
+            cell.symbol() == "S" && cell.fg == Color::Gray && cell.modifier.contains(Modifier::BOLD)
+        }));
+        assert!(cells.iter().any(|cell| {
+            cell.symbol() == "›"
+                && cell.modifier.contains(Modifier::BOLD)
+                && cell.bg != Color::Rgb(38, 42, 50)
+        }));
 
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
