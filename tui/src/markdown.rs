@@ -1,9 +1,11 @@
 use super::wrapping::{ASSISTANT_MARKER, wrap_styled_line};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::Line,
 };
 use tui_markdown::{Options, StyleSheet};
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy)]
 struct CodexStyle;
@@ -55,6 +57,49 @@ pub(crate) fn render(text: &str, width: u16, marker_style: Style) -> Vec<Line<'s
     }
 
     lines
+}
+
+pub(crate) fn link_at(text: &str, line: &Line<'_>, column: u16) -> Option<String> {
+    let text = strip_ansi_escapes::strip_str(text);
+    let mut links = Vec::new();
+    let mut active_link: Option<(String, String)> = None;
+    for event in Parser::new(&text) {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                active_link = Some((dest_url.into_string(), String::new()));
+            }
+            Event::Text(label) | Event::Code(label) => {
+                if let Some((_, text)) = &mut active_link {
+                    text.push_str(&label);
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((url, label)) = active_link.take() {
+                    links.push((label, url));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut span_start = 0;
+    for span in &line.spans {
+        let span_width = span
+            .content
+            .chars()
+            .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum::<usize>();
+        if span.style.add_modifier.contains(Modifier::UNDERLINED)
+            && usize::from(column) >= span_start
+            && usize::from(column) < span_start + span_width
+        {
+            return links.into_iter().find_map(|(label, url)| {
+                (span.content.contains(&label) || span.content.contains(&url)).then_some(url)
+            });
+        }
+        span_start += span_width;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -148,6 +193,28 @@ mod tests {
             .unwrap();
         assert_eq!(link.style.fg, Some(Color::Cyan));
         assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn link_at_returns_the_url_for_link_label_and_destination() {
+        let source = "[docs](https://example.com)";
+        let lines = render(source, 80, Style::default());
+        let line = &lines[0];
+        let mut start = 0;
+        let mut positions = Vec::new();
+        for span in &line.spans {
+            if span.content.contains("docs") || span.content.contains("https://example.com") {
+                positions.push(start as u16);
+            }
+            start += unicode_width::UnicodeWidthStr::width(span.content.as_ref());
+        }
+
+        for position in positions {
+            assert_eq!(
+                super::link_at(source, line, position),
+                Some("https://example.com".to_owned())
+            );
+        }
     }
 
     #[test]

@@ -16,7 +16,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
+        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
 };
@@ -103,7 +104,7 @@ impl Tui {
     ) -> ControlFlow<()> {
         self.reset_quit_on_input(&event);
         if let Event::Key(key) = &event {
-            let picker_navigation = self.screen == Screen::Threads
+            let picker_navigation = self.threads.models.is_open()
                 && key.kind == KeyEventKind::Repeat
                 && self.threads.models.accepts_repeat(*key);
             if key.kind != KeyEventKind::Press
@@ -112,8 +113,7 @@ impl Tui {
             {
                 return ControlFlow::Continue(());
             }
-            if self.screen == Screen::Threads
-                && self.threads.models.is_open()
+            if self.threads.models.is_open()
                 && key.code == KeyCode::Char('c')
                 && key.modifiers == KeyModifiers::CONTROL
             {
@@ -225,6 +225,7 @@ impl Tui {
         if !self
             .conversation
             .input
+            .borrow()
             .lines()
             .iter()
             .all(|line| line.is_empty())
@@ -234,7 +235,7 @@ impl Tui {
         let Some(pending) = self.app.take_failed_follow_up() else {
             return;
         };
-        self.conversation.input.insert_str(&pending.text);
+        self.conversation.input.get_mut().insert_str(&pending.text);
         self.conversation.history_scroll = 0;
     }
 }
@@ -282,7 +283,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
                 ui.harness_name,
-            )
+                ui.app.focused_model_settings(),
+                ui.app
+                    .focused_model_settings()
+                    .model
+                    .as_deref()
+                    .and_then(|id| ui.threads.models.display_name(id)),
+            );
+            ui.threads.models.draw(frame, ui.harness_name);
         }
     }
 }
@@ -298,11 +306,24 @@ enum RuntimeInput {
 
 pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
+    let keyboard_enhancement_enabled = matches!(
+        crossterm::terminal::supports_keyboard_enhancement(),
+        Ok(true)
+    );
     let result = async {
+        if keyboard_enhancement_enabled {
+            execute!(
+                std::io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
         execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
         run_terminal(&mut terminal, working_dir, harness).await
     }
     .await;
+    if keyboard_enhancement_enabled {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
@@ -692,12 +713,12 @@ mod tests {
     async fn left_stays_in_the_conversation_when_the_composer_has_text() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("draft");
+        ui.conversation.input.get_mut().insert_str("draft");
 
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
 
         assert_eq!(ui.screen, Screen::Conversation);
-        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
     }
 
     #[tokio::test]
@@ -789,7 +810,7 @@ mod tests {
         );
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["n"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["n"]);
     }
 
     #[tokio::test]
@@ -871,7 +892,7 @@ mod tests {
             .await
             .unwrap();
         let session_id = ui.app.conversation().focused_id().unwrap();
-        ui.conversation.input.insert_str("first message");
+        ui.conversation.input.get_mut().insert_str("first message");
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         // Returning must complete before the backend is allowed to answer.
@@ -960,7 +981,7 @@ mod tests {
                 .is_continue()
         );
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
 
         ui.app.open_loaded_thread(test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
@@ -1013,7 +1034,7 @@ mod tests {
         dispatch(&mut ui, quit.clone(), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('x')), &harness).await;
         assert!(ui.quit_deadline.is_none());
-        assert_eq!(ui.conversation.input.lines(), &["x"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["x"]);
         dispatch(&mut ui, quit.clone(), &harness).await;
         ui.quit_deadline = Some(Instant::now() - Duration::from_millis(1));
         dispatch(&mut ui, quit.clone(), &harness).await;
@@ -1100,7 +1121,7 @@ mod tests {
     #[test]
     fn transcript_updates_preserve_manual_scroll_and_display_preferences() {
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("draft");
+        ui.conversation.input.get_mut().insert_str("draft");
         ui.conversation.history_scroll = 10;
         ui.conversation.full_activity_details = true;
         apply_run_event(
@@ -1117,7 +1138,7 @@ mod tests {
             },
         );
         assert_eq!(ui.conversation.history_scroll, 10);
-        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
         assert!(ui.conversation.full_activity_details);
         assert_eq!(
             primary_text(
