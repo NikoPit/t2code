@@ -6,6 +6,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Paragraph, Wrap},
 };
+use ratatui_image::{Image, protocol::Protocol};
 use ratatui_textarea::TextArea;
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
 use t2code_harness::PromptImage;
@@ -29,7 +30,7 @@ pub(super) struct ConversationLocation<'a> {
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
     pub(super) pending_images: Vec<PromptImage>,
-    pub(super) pending_image_previews: Vec<Vec<Line<'static>>>,
+    pub(super) pending_image_previews: Vec<Protocol>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
@@ -77,28 +78,9 @@ impl ConversationView {
     fn image_preview_height(&self) -> u16 {
         self.pending_image_previews
             .iter()
-            .map(Vec::len)
+            .map(|preview| preview.size().height)
             .max()
             .unwrap_or_default()
-            .min(6) as u16
-    }
-
-    fn image_preview_lines(&self) -> Vec<Line<'static>> {
-        let height = usize::from(self.image_preview_height());
-        (0..height)
-            .map(|row| {
-                let mut spans = Vec::new();
-                for (index, preview) in self.pending_image_previews.iter().enumerate() {
-                    if index > 0 {
-                        spans.push(Span::raw("  "));
-                    }
-                    if let Some(line) = preview.get(row) {
-                        spans.extend(line.spans.iter().cloned());
-                    }
-                }
-                Line::from(spans)
-            })
-            .collect()
     }
 
     pub(super) fn draw(
@@ -171,15 +153,24 @@ impl ConversationView {
                 .image_preview_height()
                 .min(input_area.height.saturating_sub(1));
             if preview_height > 0 {
-                frame.render_widget(
-                    Paragraph::new(self.image_preview_lines()).wrap(Wrap { trim: false }),
-                    Rect::new(
-                        input_area.x.saturating_add(2),
-                        input_area.y,
-                        input_area.width.saturating_sub(2),
-                        preview_height,
-                    ),
-                );
+                let mut preview_x = input_area.x.saturating_add(2);
+                for preview in &self.pending_image_previews {
+                    let size = preview.size();
+                    let width = size.width.min(input_area.right().saturating_sub(preview_x));
+                    if width == 0 {
+                        break;
+                    }
+                    frame.render_widget(
+                        Image::new(preview),
+                        Rect::new(
+                            preview_x,
+                            input_area.y,
+                            width,
+                            preview_height.min(size.height),
+                        ),
+                    );
+                    preview_x = preview_x.saturating_add(width.saturating_add(1));
+                }
             }
             let text_area = Rect::new(
                 input_area.x,
@@ -1334,29 +1325,38 @@ mod tests {
     #[test]
     fn pasted_image_preview_renders_above_the_prompt() {
         let mut ui = conversation_ui();
-        ui.conversation.pending_images.push(PromptImage {
-            mime_type: "image/png".to_owned(),
-            data: Vec::new(),
-        });
-        ui.conversation
-            .pending_image_previews
-            .push(vec![Line::from(Span::styled(
-                "▀▀▀",
-                Style::default().fg(Color::White).bg(Color::Blue),
-            ))]);
+        use ratatui_image::picker::{Picker, ProtocolType};
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Iterm2);
+        assert!(ui.conversation.attach_image(
+            arboard::ImageData {
+                width: 10,
+                height: 20,
+                bytes: [255, 0, 0, 255].repeat(200).into(),
+            },
+            Some(&picker),
+        ));
 
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         let buffer = terminal.backend().buffer();
         let preview_y = (0..10)
-            .find(|&y| (0..40).any(|x| buffer[(x, y)].symbol() == "▀"))
+            .find(|&y| buffer[(2, y)].symbol().contains("]1337;File=inline=1;"))
             .expect("image preview is rendered");
         let prompt_y = (preview_y + 1..10)
             .find(|&y| buffer[(0, y)].symbol() == "›")
             .expect("prompt is below the preview");
         assert_eq!(prompt_y, preview_y + 1);
-        assert_eq!(buffer[(2, preview_y)].fg, Color::White);
-        assert_eq!(buffer[(2, preview_y)].bg, Color::Blue);
+        ui.conversation.clear_prompt();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .all(|cell| { !cell.symbol().contains("]1337;File=inline=1;") })
+        );
     }
 
     #[test]

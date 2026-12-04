@@ -1,8 +1,8 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
-use ratatui::{
-    style::{Color, Style},
-    text::{Line, Span},
-};
+use image::ImageEncoder;
+use ratatui::layout::Size;
+use ratatui::style::Style;
+use ratatui_image::{Resize, picker::Picker};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
 use t2code_harness::{ApprovalDecision, Harness, PromptImage};
@@ -88,6 +88,13 @@ impl Tui {
             } else {
                 self.submit_prompt(harness).await;
             }
+            return;
+        }
+
+        if key.code == KeyCode::Char('v')
+            && key.modifiers == KeyModifiers::CONTROL
+            && self.conversation.paste_image(self.image_picker.as_ref())
+        {
             return;
         }
 
@@ -223,30 +230,48 @@ impl ConversationView {
         self.prompt_history_draft = None;
     }
 
-    pub(crate) fn paste_image(&mut self) -> bool {
+    fn paste_image(&mut self, picker: Option<&Picker>) -> bool {
         let Ok(mut clipboard) = arboard::Clipboard::new() else {
             return false;
         };
         let Ok(image) = clipboard.get_image() else {
             return false;
         };
-        let mut encoded = Vec::new();
-        let mut encoder = png::Encoder::new(&mut encoded, image.width as u32, image.height as u32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let Ok(mut writer) = encoder.write_header() else {
+        self.attach_image(image, picker)
+    }
+
+    pub(super) fn attach_image(
+        &mut self,
+        image: arboard::ImageData<'_>,
+        picker: Option<&Picker>,
+    ) -> bool {
+        let (Ok(width), Ok(height)) = (u32::try_from(image.width), u32::try_from(image.height))
+        else {
             return false;
         };
-        if writer.write_image_data(&image.bytes).is_err() {
+        let Some(rgba) = image::RgbaImage::from_raw(width, height, image.bytes.into_owned()) else {
+            return false;
+        };
+        let mut encoded = Vec::new();
+        if image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+            .is_err()
+        {
             return false;
         }
-        drop(writer);
-        let preview = image_preview(image.width, image.height, &image.bytes);
+        if let Some(picker) = picker
+            && let Ok(preview) = picker.new_protocol(
+                image::DynamicImage::ImageRgba8(rgba),
+                Size::new(18, 6),
+                Resize::Fit(None),
+            )
+        {
+            self.pending_image_previews.push(preview);
+        }
         self.pending_images.push(PromptImage {
             mime_type: "image/png".to_owned(),
             data: encoded,
         });
-        self.pending_image_previews.push(preview);
         true
     }
 
@@ -270,44 +295,6 @@ impl ConversationView {
             self.history_scroll = self.history_scroll.saturating_sub(lines.unsigned_abs());
         }
     }
-}
-
-fn image_preview(width: usize, height: usize, pixels: &[u8]) -> Vec<Line<'static>> {
-    let Some(pixel_count) = width.checked_mul(height) else {
-        return Vec::new();
-    };
-    if width == 0 || height == 0 || pixels.len() < pixel_count.saturating_mul(4) {
-        return Vec::new();
-    }
-
-    let scale = (18.0 / width as f64).min(24.0 / height as f64).min(1.0);
-    let preview_width = (width as f64 * scale).round().max(1.0) as usize;
-    let preview_height = (height as f64 * scale).round().max(1.0) as usize;
-    let color_at = |x: usize, y: usize| {
-        let source_x = x * width / preview_width;
-        let source_y = y * height / preview_height;
-        let offset = (source_y * width + source_x) * 4;
-        Color::Rgb(pixels[offset], pixels[offset + 1], pixels[offset + 2])
-    };
-
-    (0..preview_height.div_ceil(2))
-        .map(|row| {
-            let top_y = row * 2;
-            let bottom_y = top_y + 1;
-            let spans = (0..preview_width)
-                .map(|x| {
-                    let top = color_at(x, top_y);
-                    let bottom = if bottom_y < preview_height {
-                        color_at(x, bottom_y)
-                    } else {
-                        Color::Reset
-                    };
-                    Span::styled("▀", Style::default().fg(top).bg(bottom))
-                })
-                .collect::<Vec<_>>();
-            Line::from(spans)
-        })
-        .collect()
 }
 
 pub(super) fn prompt_editor() -> TextArea<'static> {

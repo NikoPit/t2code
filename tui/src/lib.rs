@@ -22,6 +22,7 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
+use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
@@ -45,6 +46,7 @@ struct Tui {
     harness_name: &'static str,
     threads: ThreadListView,
     conversation: ConversationView,
+    image_picker: Option<Picker>,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -57,6 +59,7 @@ impl Tui {
             harness_name,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
+            image_picker: None,
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -144,13 +147,6 @@ impl Tui {
                     }
                     self.quit_deadline = Some(now + QUIT_CONFIRMATION_TIMEOUT);
                 }
-                return ControlFlow::Continue(());
-            }
-            if self.screen == Screen::Conversation
-                && key.code == KeyCode::Char('v')
-                && key.modifiers == KeyModifiers::CONTROL
-                && self.conversation.paste_image()
-            {
                 return ControlFlow::Continue(());
             }
             if self.screen == Screen::Threads
@@ -328,6 +324,9 @@ async fn run_terminal(
     harness: impl Harness,
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
+    ui.image_picker = Picker::from_query_stdio()
+        .ok()
+        .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
     ui.app.load_state(&harness)?;
     ui.threads.models.request_refresh();
     terminal.draw(|frame| draw(frame, &ui))?;
