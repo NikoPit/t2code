@@ -1,4 +1,4 @@
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
@@ -20,6 +20,13 @@ impl Tui {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.conversation.scroll_history_lines(3),
                 MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(url) = self.conversation.link_at(mouse.column, mouse.row) {
+                        let _ = open::that(url);
+                    } else {
+                        self.conversation.selection.get_mut().mouse(mouse);
+                    }
+                }
                 _ => self.conversation.selection.get_mut().mouse(mouse),
             },
             Event::Paste(text)
