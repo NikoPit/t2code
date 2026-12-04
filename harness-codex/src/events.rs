@@ -147,6 +147,36 @@ mod tests {
     }
 
     #[test]
+    fn preserves_generated_image_data_and_saved_path() {
+        let event = normalize_notification(notification(
+            "item/completed",
+            json!({
+                "item": {
+                    "id": "image-1",
+                    "type": "imageGeneration",
+                    "status": "completed",
+                    "result": "aGVsbG8=",
+                    "savedPath": "/tmp/generated.png"
+                }
+            }),
+        ))
+        .pop();
+
+        assert!(matches!(
+            event,
+            Some(RunEvent::Activity {
+                item_id,
+                activity: AgentActivity {
+                    kind: AgentActivityKind::Image { path, data },
+                    ..
+                }
+            }) if item_id == "image-1"
+                && path.as_deref() == Some("/tmp/generated.png")
+                && data.as_deref() == Some("aGVsbG8=")
+        ));
+    }
+
+    #[test]
     fn retryable_codex_errors_are_in_progress_statuses() {
         let event = normalize_notification(notification(
             "error",

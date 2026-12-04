@@ -1,6 +1,8 @@
-use codex_codes::{ThreadItem, ThreadItemPayload, UserInput};
+use codex_codes::{GeneratedImageRef, ThreadItem, ThreadItemPayload, UserInput};
 
-use t2code_harness::{AgentActivity, AgentActivityKind, ThreadMessage, ThreadMessageContent};
+use t2code_harness::{
+    ActivityStatus, AgentActivity, AgentActivityKind, ThreadMessage, ThreadMessageContent,
+};
 
 use super::activity::{
     command_status, display_command, file_change_activities, mcp_output, mcp_status,
@@ -82,6 +84,46 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
                 }),
             )
         }
+        ThreadItemPayload::ImageGeneration {
+            id,
+            image,
+            saved_path,
+            status,
+            ..
+        } => {
+            let data = match image {
+                GeneratedImageRef::File { .. } => None,
+                GeneratedImageRef::Inline { result } => {
+                    let data = result
+                        .strip_prefix("data:")
+                        .and_then(|data| data.split_once(',').map(|(_, data)| data))
+                        .unwrap_or(&result);
+                    Some(data.to_owned())
+                }
+            };
+            let path = saved_path.map(|path| path.0);
+            (
+                id,
+                ThreadMessageContent::Activity(AgentActivity {
+                    status: Some(if status == "completed" {
+                        ActivityStatus::Completed
+                    } else {
+                        ActivityStatus::Running
+                    }),
+                    kind: AgentActivityKind::Image { path, data },
+                }),
+            )
+        }
+        ThreadItemPayload::ImageView { id, path } => (
+            id,
+            ThreadMessageContent::Activity(AgentActivity {
+                status: None,
+                kind: AgentActivityKind::Image {
+                    path: Some(path.0),
+                    data: None,
+                },
+            }),
+        ),
         _ => return Vec::new(),
     };
 
@@ -109,6 +151,7 @@ fn message_is_empty(message: &ThreadMessage) -> bool {
             | AgentActivityKind::McpCall { input, output, .. } => {
                 input.is_null() && output.as_deref().unwrap_or_default().is_empty()
             }
+            AgentActivityKind::Image { .. } => false,
         },
     }
 }

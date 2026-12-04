@@ -110,6 +110,10 @@ pub enum AgentActivityKind {
         input: serde_json::Value,
         output: Option<String>,
     },
+    Image {
+        path: Option<String>,
+        data: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

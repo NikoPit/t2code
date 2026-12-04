@@ -49,6 +49,7 @@ impl TranscriptEntry {
                 AgentActivityKind::FileChange { change } => &change.path,
                 AgentActivityKind::ToolCall { name, .. } => name,
                 AgentActivityKind::McpCall { tool, .. } => tool,
+                AgentActivityKind::Image { path, .. } => path.as_deref().unwrap_or("image"),
             },
         }
     }

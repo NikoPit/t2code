@@ -10,6 +10,7 @@ use syntect::{
     parsing::SyntaxSet,
 };
 use t2code_harness::{ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind};
+use unicode_width::UnicodeWidthStr;
 
 use super::super::wrapping::{
     ACTIVITY_INDENT, ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent,
@@ -20,6 +21,10 @@ pub(super) fn render_activity(
     width: u16,
     show_full: bool,
 ) -> Vec<Line<'static>> {
+    if let AgentActivityKind::Image { path, data } = &activity.kind {
+        return render_image(path.as_deref(), data.as_deref(), width);
+    }
+
     let action = activity_action(activity);
     let (label, input, output) = match &activity.kind {
         AgentActivityKind::CommandExecution {
@@ -110,6 +115,7 @@ pub(super) fn render_activity(
             format_activity_input(input, show_full),
             output.clone().unwrap_or_default(),
         ),
+        AgentActivityKind::Image { .. } => unreachable!(),
     };
     let heading = if input.is_empty() {
         label.clone()
@@ -176,6 +182,50 @@ pub(super) fn render_activity(
     lines
 }
 
+fn render_image(path: Option<&str>, data: Option<&str>, width: u16) -> Vec<Line<'static>> {
+    let decoded = data
+        .and_then(|data| {
+            use base64::{Engine, prelude::BASE64_STANDARD};
+            BASE64_STANDARD.decode(data).ok()
+        })
+        .and_then(|bytes| image::load_from_memory(&bytes).ok());
+    let image = decoded.or_else(|| path.and_then(|path| image::open(path).ok()));
+    let Some(image) = image else {
+        let description = path
+            .map(|path| format!("Image: {path}"))
+            .unwrap_or_else(|| "Image unavailable".to_owned());
+        return wrap_with_indent(&description, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+            .into_iter()
+            .map(|line| Line::raw(format!("{ACTIVITY_INDENT}{line}")))
+            .collect();
+    };
+
+    let pixel_width = width.saturating_sub(ACTIVITY_INDENT.width() as u16);
+    if pixel_width == 0 {
+        return Vec::new();
+    }
+    let max_width = u32::from(pixel_width).min(image.width());
+    let max_height = 64.min(image.height());
+    let image = image.thumbnail(max_width, max_height).to_rgb8();
+    let mut lines = Vec::with_capacity(image.height().div_ceil(2) as usize + 1);
+    for y in (0..image.height()).step_by(2) {
+        let mut spans = vec![Span::raw(ACTIVITY_INDENT)];
+        for x in 0..image.width() {
+            let top = image.get_pixel(x, y).0;
+            let bottom = image.get_pixel(x, (y + 1).min(image.height() - 1)).0;
+            spans.push(Span::styled(
+                "▀",
+                Style::default()
+                    .fg(Color::Rgb(top[0], top[1], top[2]))
+                    .bg(Color::Rgb(bottom[0], bottom[1], bottom[2])),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::default());
+    lines
+}
+
 fn diff_line_style(line: &str) -> Style {
     if line.starts_with('+') && !line.starts_with("+++") {
         Style::default().fg(Color::Rgb(163, 190, 140))
@@ -209,15 +259,15 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Failed) => "Failed to edit",
             Some(ActivityStatus::Denied) => "Denied request to edit",
         },
-        AgentActivityKind::ToolCall { .. } | AgentActivityKind::McpCall { .. } => {
-            match activity.status {
-                None => "Call",
-                Some(ActivityStatus::Running) => "Calling",
-                Some(ActivityStatus::Completed) => "Called",
-                Some(ActivityStatus::Failed) => "Failed to call",
-                Some(ActivityStatus::Denied) => "Denied request to call",
-            }
-        }
+        AgentActivityKind::ToolCall { .. }
+        | AgentActivityKind::McpCall { .. }
+        | AgentActivityKind::Image { .. } => match activity.status {
+            None => "Call",
+            Some(ActivityStatus::Running) => "Calling",
+            Some(ActivityStatus::Completed) => "Called",
+            Some(ActivityStatus::Failed) => "Failed to call",
+            Some(ActivityStatus::Denied) => "Denied request to call",
+        },
     }
 }
 
@@ -373,6 +423,33 @@ fn render_full_input(input: &str, prefix: &str, width: u16) -> Vec<Line<'static>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_image_pixels_as_terminal_colors() {
+        use std::io::Cursor;
+
+        use base64::{Engine, prelude::BASE64_STANDARD};
+
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            2,
+            2,
+            image::Rgb([200, 40, 20]),
+        ));
+        let mut encoded = Cursor::new(Vec::new());
+        image
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let data = BASE64_STANDARD.encode(encoded.into_inner());
+
+        let lines = render_image(None, Some(&data), 20);
+        let pixel = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content == "▀")
+            .unwrap();
+        assert_eq!(pixel.style.fg, Some(Color::Rgb(200, 40, 20)));
+        assert_eq!(lines.len(), 2);
+    }
 
     fn command_activity(command: &str) -> AgentActivity {
         AgentActivity {
