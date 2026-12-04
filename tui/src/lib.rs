@@ -204,9 +204,6 @@ impl Tui {
         if transcript_changed {
             self.conversation.invalidate_transcript_cache();
         }
-        if transcript_changed && !self.conversation.selection.borrow().active() {
-            self.conversation.history_scroll = 0;
-        }
         self.app
             .apply_session_run_update(update.session_id, update.event);
         if self.screen == Screen::Conversation
@@ -447,7 +444,7 @@ mod tests {
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        HarnessThread, RunHandle, RunOutcome,
+        ActivityStatus, AgentActivity, AgentActivityKind, HarnessThread, RunHandle, RunOutcome,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -1101,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_updates_follow_output_without_resetting_display_preferences() {
+    fn transcript_updates_preserve_manual_scroll_and_display_preferences() {
         let mut ui = conversation_ui();
         ui.conversation.input.insert_str("draft");
         ui.conversation.history_scroll = 10;
@@ -1119,7 +1116,7 @@ mod tests {
                 delta: "Hello".to_owned(),
             },
         );
-        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(ui.conversation.history_scroll, 10);
         assert_eq!(ui.conversation.input.lines(), &["draft"]);
         assert!(ui.conversation.full_activity_details);
         assert_eq!(
@@ -1132,5 +1129,22 @@ mod tests {
             ),
             "Hello"
         );
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::Activity {
+                item_id: "tool-1".to_owned(),
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Running),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: None,
+                        exit_code: None,
+                    },
+                },
+            },
+        );
+        assert_eq!(ui.conversation.history_scroll, 10);
     }
 }
