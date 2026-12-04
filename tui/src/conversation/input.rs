@@ -2,7 +2,6 @@ use super::super::threads::models::ModelPickerTarget;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
-use t2code_app::conversation::TranscriptContent;
 use t2code_harness::{ApprovalDecision, Harness};
 
 use super::super::{Screen, Tui};
@@ -132,9 +131,31 @@ impl Tui {
             return;
         }
 
-        if !self.handle_history_scroll_key(key.code) && !self.handle_prompt_history_key(key) {
+        if !self.handle_history_scroll_key(key.code)
+            && !self.handle_vertical_history_scroll_key(key.code)
+        {
             self.conversation.input.get_mut().input(key);
         }
+    }
+
+    fn handle_vertical_history_scroll_key(&mut self, key: KeyCode) -> bool {
+        if self
+            .conversation
+            .input
+            .get_mut()
+            .lines()
+            .iter()
+            .any(|line| !line.is_empty())
+        {
+            return false;
+        }
+        let lines = match key {
+            KeyCode::Up => 1,
+            KeyCode::Down => -1,
+            _ => return false,
+        };
+        self.conversation.scroll_history_lines(lines);
+        true
     }
 
     fn handle_history_scroll_key(&mut self, key: KeyCode) -> bool {
@@ -145,72 +166,6 @@ impl Tui {
         };
         self.conversation.scroll_history_lines(lines);
         true
-    }
-
-    fn handle_prompt_history_key(&mut self, key: KeyEvent) -> bool {
-        if !key.modifiers.is_empty() {
-            return false;
-        }
-        match key.code {
-            KeyCode::Up if self.conversation.input.get_mut().cursor().0 == 0 => {
-                if self.conversation.prompt_history_index.is_none() {
-                    let history = self
-                        .app
-                        .conversation()
-                        .focused_session()
-                        .expect("thread is open")
-                        .transcript
-                        .iter()
-                        .filter_map(|entry| match &entry.content {
-                            TranscriptContent::User { text } => Some(text.clone()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    if history.is_empty() {
-                        return false;
-                    }
-                    self.conversation.prompt_history = history;
-                    self.conversation.prompt_history_draft =
-                        Some(self.conversation.input.get_mut().lines().join("\n"));
-                    self.conversation.prompt_history_index =
-                        Some(self.conversation.prompt_history.len() - 1);
-                } else if let Some(index) = self.conversation.prompt_history_index.as_mut() {
-                    *index = index.saturating_sub(1);
-                }
-
-                if let Some(index) = self.conversation.prompt_history_index {
-                    let prompt = self.conversation.prompt_history[index].clone();
-                    self.conversation.set_input_text(&prompt);
-                }
-                true
-            }
-            KeyCode::Down
-                if self.conversation.prompt_history_index.is_some()
-                    && self.conversation.input.get_mut().cursor().0 + 1
-                        >= self.conversation.input.get_mut().lines().len() =>
-            {
-                let index = self
-                    .conversation
-                    .prompt_history_index
-                    .expect("history navigation is active");
-                if index + 1 < self.conversation.prompt_history.len() {
-                    self.conversation.prompt_history_index = Some(index + 1);
-                    let prompt = self.conversation.prompt_history[index + 1].clone();
-                    self.conversation.set_input_text(&prompt);
-                } else {
-                    let draft = self
-                        .conversation
-                        .prompt_history_draft
-                        .take()
-                        .unwrap_or_default();
-                    self.conversation.prompt_history.clear();
-                    self.conversation.prompt_history_index = None;
-                    self.conversation.set_input_text(&draft);
-                }
-                true
-            }
-            _ => false,
-        }
     }
 
     async fn handle_approval_key(&mut self, key: KeyEvent) {
@@ -264,9 +219,6 @@ impl ConversationView {
         *self.input.get_mut() = prompt_editor();
         *self.input_area.get_mut() = None;
         self.history_scroll = 0;
-        self.prompt_history.clear();
-        self.prompt_history_index = None;
-        self.prompt_history_draft = None;
     }
 
     pub(super) fn set_input_text(&mut self, text: &str) {

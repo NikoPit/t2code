@@ -33,9 +33,6 @@ pub(super) struct ConversationView {
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
     transcript_cache: RefCell<TranscriptRenderCache>,
-    pub(super) prompt_history: Vec<String>,
-    pub(super) prompt_history_index: Option<usize>,
-    pub(super) prompt_history_draft: Option<String>,
     pub(super) command_suggestion_selected: usize,
 }
 
@@ -61,9 +58,6 @@ impl Default for ConversationView {
             full_activity_details: false,
             selection: RefCell::default(),
             transcript_cache: RefCell::default(),
-            prompt_history: Vec::new(),
-            prompt_history_index: None,
-            prompt_history_draft: None,
             command_suggestion_selected: 0,
         }
     }
@@ -715,47 +709,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn up_and_down_navigate_prompt_history_and_restore_the_draft() {
+    async fn up_and_down_scroll_history_only_when_the_prompt_is_empty() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        let session = focused_session_mut(&mut ui.app).expect("thread is open");
-        session.transcript.extend([
-            TranscriptEntry {
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
                 id: "user-1".to_owned(),
                 content: TranscriptContent::User {
-                    text: "first prompt".to_owned(),
+                    text: "previous prompt".to_owned(),
                 },
-            },
-            TranscriptEntry {
-                id: "user-2".to_owned(),
-                content: TranscriptContent::User {
-                    text: "second prompt".to_owned(),
-                },
-            },
-        ]);
+            });
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.history_scroll, 1);
+        assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.history_scroll, 0);
+
         ui.conversation
             .input
             .get_mut()
             .insert_str("unfinished draft");
-
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.conversation.input.borrow().lines(), &["second prompt"]);
-
-        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.conversation.input.borrow().lines(), &["first prompt"]);
-
-        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
-        assert_eq!(ui.conversation.input.borrow().lines(), &["second prompt"]);
-
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         assert_eq!(
             ui.conversation.input.borrow().lines(),
             &["unfinished draft"]
         );
+        assert_eq!(ui.conversation.history_scroll, 0);
     }
 
     #[tokio::test]
-    async fn up_moves_within_a_multiline_draft_before_recalling_history() {
+    async fn up_moves_within_a_multiline_draft_without_scrolling_history() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app)
@@ -778,6 +766,7 @@ mod tests {
             &["draft line one", "draft line two"]
         );
         assert_eq!(ui.conversation.input.borrow().cursor().0, 0);
+        assert_eq!(ui.conversation.history_scroll, 0);
     }
 
     #[tokio::test]
