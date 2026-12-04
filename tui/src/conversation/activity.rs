@@ -1,9 +1,11 @@
 use std::sync::LazyLock;
 
 use ratatui::{
+    layout::Size,
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use syntect::{
     easy::HighlightLines,
     highlighting::{FontStyle, ThemeSet},
@@ -12,7 +14,6 @@ use syntect::{
 use t2code_harness::{
     ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind, ImageSource,
 };
-use unicode_width::UnicodeWidthStr;
 
 use super::super::wrapping::{
     ACTIVITY_INDENT, ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent,
@@ -24,7 +25,7 @@ pub(super) fn render_activity(
     show_full: bool,
 ) -> Vec<Line<'static>> {
     if let AgentActivityKind::Image { source } = &activity.kind {
-        return render_image(source, width);
+        return image_fallback(source, width);
     }
 
     let action = activity_action(activity);
@@ -184,53 +185,39 @@ pub(super) fn render_activity(
     lines
 }
 
-fn render_image(source: &ImageSource, width: u16) -> Vec<Line<'static>> {
+pub(super) fn image_protocol(
+    source: &ImageSource,
+    picker: &Picker,
+    width: u16,
+) -> Option<Protocol> {
+    use base64::{Engine, prelude::BASE64_STANDARD};
+
     let image = match source {
         ImageSource::Path(path) => image::open(path).ok(),
-        ImageSource::Base64(data) => {
-            use base64::{Engine, prelude::BASE64_STANDARD};
-            BASE64_STANDARD
-                .decode(data)
-                .ok()
-                .and_then(|bytes| image::load_from_memory(&bytes).ok())
-        }
+        ImageSource::Base64(data) => BASE64_STANDARD
+            .decode(data)
+            .ok()
+            .and_then(|bytes| image::load_from_memory(&bytes).ok()),
         ImageSource::Unavailable => None,
-    };
-    let Some(image) = image else {
-        let description = match source {
-            ImageSource::Path(path) => format!("Image: {path}"),
-            ImageSource::Base64(_) | ImageSource::Unavailable => "Image unavailable".to_owned(),
-        };
-        return wrap_with_indent(&description, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
-            .into_iter()
-            .map(|line| Line::raw(format!("{ACTIVITY_INDENT}{line}")))
-            .collect();
-    };
+    }?;
+    let width = width.saturating_sub(2).min(64);
+    if width == 0 {
+        return None;
+    }
+    picker
+        .new_protocol(image, Size::new(width, 16), Resize::Fit(None))
+        .ok()
+}
 
-    let pixel_width = width.saturating_sub(ACTIVITY_INDENT.width() as u16);
-    if pixel_width == 0 {
-        return Vec::new();
-    }
-    let max_width = u32::from(pixel_width).min(image.width());
-    let max_height = 64.min(image.height());
-    let image = image.thumbnail(max_width, max_height).to_rgb8();
-    let mut lines = Vec::with_capacity(image.height().div_ceil(2) as usize + 1);
-    for y in (0..image.height()).step_by(2) {
-        let mut spans = vec![Span::raw(ACTIVITY_INDENT)];
-        for x in 0..image.width() {
-            let top = image.get_pixel(x, y).0;
-            let bottom = image.get_pixel(x, (y + 1).min(image.height() - 1)).0;
-            spans.push(Span::styled(
-                "▀",
-                Style::default()
-                    .fg(Color::Rgb(top[0], top[1], top[2]))
-                    .bg(Color::Rgb(bottom[0], bottom[1], bottom[2])),
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-    lines.push(Line::default());
-    lines
+fn image_fallback(source: &ImageSource, width: u16) -> Vec<Line<'static>> {
+    let description = match source {
+        ImageSource::Path(path) => format!("Image: {path}"),
+        ImageSource::Base64(_) | ImageSource::Unavailable => "Image unavailable".to_owned(),
+    };
+    wrap_with_indent(&description, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+        .into_iter()
+        .map(|line| Line::raw(format!("{ACTIVITY_INDENT}{line}")))
+        .collect()
 }
 
 fn diff_line_style(line: &str) -> Style {
@@ -432,30 +419,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_image_pixels_as_terminal_colors() {
+    fn image_sources_create_ratatui_image_protocols() {
         use std::io::Cursor;
 
         use base64::{Engine, prelude::BASE64_STANDARD};
 
         let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            2,
-            2,
+            4,
+            4,
             image::Rgb([200, 40, 20]),
         ));
         let mut encoded = Cursor::new(Vec::new());
         image
             .write_to(&mut encoded, image::ImageFormat::Png)
             .unwrap();
-        let data = BASE64_STANDARD.encode(encoded.into_inner());
+        let source = ImageSource::Base64(BASE64_STANDARD.encode(encoded.into_inner()));
+        let protocol = image_protocol(&source, &Picker::halfblocks(), 80).unwrap();
 
-        let lines = render_image(&ImageSource::Base64(data), 20);
-        let pixel = lines[0]
-            .spans
-            .iter()
-            .find(|span| span.content == "▀")
-            .unwrap();
-        assert_eq!(pixel.style.fg, Some(Color::Rgb(200, 40, 20)));
-        assert_eq!(lines.len(), 2);
+        assert!(protocol.size().width > 0);
+        assert!(protocol.size().height > 0);
     }
 
     fn command_activity(command: &str) -> AgentActivity {

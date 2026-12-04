@@ -22,6 +22,7 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
+use ratatui_image::picker::Picker;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
@@ -45,6 +46,7 @@ struct Tui {
     harness_name: &'static str,
     threads: ThreadListView,
     conversation: ConversationView,
+    image_picker: Picker,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -57,6 +59,7 @@ impl Tui {
             harness_name,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
+            image_picker: Picker::halfblocks(),
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -285,6 +288,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
                 ui.harness_name,
+                &ui.image_picker,
             )
         }
     }
@@ -301,9 +305,10 @@ enum RuntimeInput {
 
 pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
+    let image_picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let result = async {
         execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-        run_terminal(&mut terminal, working_dir, harness).await
+        run_terminal(&mut terminal, working_dir, harness, image_picker).await
     }
     .await;
     let _ = execute!(
@@ -319,8 +324,10 @@ async fn run_terminal(
     terminal: &mut DefaultTerminal,
     working_dir: PathBuf,
     harness: impl Harness,
+    image_picker: Picker,
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
+    ui.image_picker = image_picker;
     ui.app.load_state(&harness)?;
     ui.threads.models.request_refresh();
     terminal.draw(|frame| draw(frame, &ui))?;

@@ -6,6 +6,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Paragraph, Wrap},
 };
+use ratatui_image::{Image, picker::Picker, protocol::Protocol};
 use ratatui_textarea::TextArea;
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
 use t2code_harness::{AgentStatus, HarnessThread};
@@ -42,6 +43,7 @@ struct TranscriptRenderCache {
     dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
+    images: Vec<(usize, Protocol)>,
     entries: Vec<(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
@@ -77,6 +79,7 @@ impl ConversationView {
         spinner_frame: usize,
         quit_pending: bool,
         harness_name: &str,
+        image_picker: &Picker,
     ) {
         let approval = conversation
             .approvals
@@ -113,7 +116,7 @@ impl ConversationView {
             ])
             .split(frame.area());
 
-        self.draw_transcript(frame, areas[0], conversation);
+        self.draw_transcript(frame, areas[0], conversation, image_picker);
         if quit_pending {
             super::status::draw_quit_confirmation(frame, areas[1]);
         } else if let Some(status) = status {
@@ -170,6 +173,7 @@ impl ConversationView {
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
         conversation: &ThreadSession,
+        image_picker: &Picker,
     ) {
         let key = (area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
@@ -177,10 +181,11 @@ impl ConversationView {
             || cache.dirty
             || cache.entries.len() != conversation.transcript.len()
         {
-            let (lines, content_starts, entries) = render_transcript(
+            let (lines, content_starts, entries, images) = render_transcript(
                 conversation,
                 area.width,
                 self.full_activity_details,
+                image_picker,
                 if cache.key == Some(key) {
                     &cache.entries
                 } else {
@@ -190,6 +195,7 @@ impl ConversationView {
             cache.lines = Rc::from(lines);
             cache.content_starts = Rc::from(content_starts);
             cache.entries = entries;
+            cache.images = images;
             cache.key = Some(key);
             cache.dirty = false;
         }
@@ -208,9 +214,33 @@ impl ConversationView {
             .take(usize::from(area.height))
             .cloned()
             .collect::<Vec<_>>();
+        let images = cache
+            .images
+            .iter()
+            .map(|(line, image)| (*line, image.clone()))
+            .collect::<Vec<_>>();
         drop(cache);
 
         frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
+        for (line, image) in images {
+            let Some(visible_line) = line
+                .checked_sub(usize::from(scroll))
+                .and_then(|line| u16::try_from(line).ok())
+            else {
+                continue;
+            };
+            if visible_line >= area.height {
+                continue;
+            }
+            let y = area.y.saturating_add(visible_line);
+            let image_area = Rect::new(
+                area.x,
+                y,
+                image.size().width.min(area.width),
+                image.size().height.min(area.bottom().saturating_sub(y)),
+            );
+            frame.render_widget(Image::new(&image), image_area);
+        }
         selection.highlight(frame);
     }
 }
@@ -219,6 +249,7 @@ fn render_transcript(
     conversation: &ThreadSession,
     width: u16,
     full_activity_details: bool,
+    image_picker: &Picker,
     cached: &[(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
@@ -232,13 +263,21 @@ fn render_transcript(
         Vec<Line<'static>>,
         Vec<usize>,
     )>,
+    Vec<(usize, Protocol)>,
 ) {
     let mut lines = Vec::new();
     let mut content_starts = Vec::new();
     let mut rendered_entries = Vec::with_capacity(conversation.transcript.len());
+    let mut images = Vec::new();
     for entry in &conversation.transcript {
-        if let Some((_, cached_lines, cached_starts)) =
-            cached.iter().find(|(old, _, _)| old == entry)
+        let is_image = matches!(
+            &entry.content,
+            TranscriptContent::Activity(activity)
+                if matches!(activity.kind, t2code_harness::AgentActivityKind::Image { .. })
+        );
+        if !is_image
+            && let Some((_, cached_lines, cached_starts)) =
+                cached.iter().find(|(old, _, _)| old == entry)
         {
             lines.extend(cached_lines.iter().cloned());
             content_starts.extend(cached_starts.iter().copied());
@@ -275,6 +314,23 @@ fn render_transcript(
             }
             TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
             TranscriptContent::Activity(activity) => {
+                if let t2code_harness::AgentActivityKind::Image { source } = &activity.kind {
+                    if let Some(image) = activity::image_protocol(source, image_picker, width) {
+                        let line = lines.len();
+                        let height = usize::from(image.size().height);
+                        lines.extend((0..height).map(|_| Line::default()));
+                        content_starts.resize(lines.len(), 0);
+                        lines.push(Line::default());
+                        content_starts.push(0);
+                        images.push((line, image));
+                        rendered_entries.push((
+                            entry.clone(),
+                            lines[start..].to_vec(),
+                            content_starts[start..].to_vec(),
+                        ));
+                        continue;
+                    }
+                }
                 lines.extend(render_activity(activity, width, full_activity_details));
                 content_starts.resize(lines.len(), 0);
                 lines.push(Line::default());
@@ -310,7 +366,7 @@ fn render_transcript(
             content_starts[start..].to_vec(),
         ));
     }
-    (lines, content_starts, rendered_entries)
+    (lines, content_starts, rendered_entries, images)
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {

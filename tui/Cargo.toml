@@ -10,6 +10,7 @@ crossterm.workspace = true
 futures-util.workspace = true
 image.workspace = true
 ratatui.workspace = true
+ratatui-image.workspace = true
 ratatui-textarea.workspace = true
 serde_json.workspace = true
 strip-ansi-escapes.workspace = true
