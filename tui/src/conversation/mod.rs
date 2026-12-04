@@ -143,8 +143,14 @@ impl ConversationView {
             if visible_suggestions > 0 {
                 let items = command_suggestions
                     .iter()
+                    .enumerate()
                     .take(usize::from(visible_suggestions))
-                    .map(|(command, description)| {
+                    .map(|(index, (command, description))| {
+                        let description_color = if index == self.command_suggestion_selected {
+                            Color::Gray
+                        } else {
+                            Color::DarkGray
+                        };
                         ListItem::new(Line::from(vec![
                             Span::styled(
                                 command.name(),
@@ -154,7 +160,7 @@ impl ConversationView {
                             ),
                             Span::styled(
                                 format!("  {description}"),
-                                Style::default().fg(Color::DarkGray),
+                                Style::default().fg(description_color),
                             ),
                         ]))
                     })
@@ -163,11 +169,9 @@ impl ConversationView {
                     .command_suggestion_selected
                     .min(items.len().saturating_sub(1));
                 frame.render_stateful_widget(
-                    List::new(items).highlight_symbol("› ").highlight_style(
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    List::new(items)
+                        .highlight_symbol("› ")
+                        .highlight_style(Style::default().bg(Color::Rgb(38, 42, 50))),
                     Rect::new(areas[3].x, areas[3].y, areas[3].width, visible_suggestions),
                     &mut ListState::default().with_selected(Some(selected)),
                 );
@@ -546,6 +550,15 @@ mod tests {
         assert!(rendered.contains("Select model and reasoning effort"));
         assert!(rendered.contains("› /model"));
         assert!(!rendered.contains("Tab"));
+        let cells = &terminal.backend().buffer().content;
+        assert!(cells.iter().any(|cell| {
+            cell.symbol() == "/" && cell.fg == Color::Cyan && cell.bg == Color::Rgb(38, 42, 50)
+        }));
+        assert!(
+            cells
+                .iter()
+                .any(|cell| cell.symbol() == "S" && cell.fg == Color::Gray)
+        );
 
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
