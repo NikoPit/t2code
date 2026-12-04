@@ -1,8 +1,10 @@
+use std::process::Command;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::style::Style;
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
-use t2code_harness::{ApprovalDecision, Harness};
+use t2code_harness::{ApprovalDecision, Harness, PromptImage};
 
 use super::super::{Screen, Tui};
 use super::ConversationView;
@@ -194,9 +196,16 @@ impl Tui {
 
     async fn submit_prompt(&mut self, harness: &impl Harness) {
         let prompt = self.conversation.input.lines().join("\n");
-        if self.app.submit_prompt(prompt, harness).await {
+        let images = std::mem::take(&mut self.conversation.pending_images);
+        if self
+            .app
+            .submit_prompt_with_images(prompt, images.clone(), harness)
+            .await
+        {
             self.conversation.invalidate_transcript_cache();
             self.conversation.clear_prompt();
+        } else {
+            self.conversation.pending_images = images;
         }
     }
 }
@@ -205,10 +214,22 @@ impl ConversationView {
     pub(super) fn clear_prompt(&mut self) {
         self.selection.get_mut().clear();
         self.input = prompt_editor();
+        self.pending_images.clear();
         self.history_scroll = 0;
         self.prompt_history.clear();
         self.prompt_history_index = None;
         self.prompt_history_draft = None;
+    }
+
+    pub(crate) fn paste_image(&mut self) -> bool {
+        let Some(encoded) = clipboard_png() else {
+            return false;
+        };
+        self.pending_images.push(PromptImage {
+            mime_type: "image/png".to_owned(),
+            data: encoded,
+        });
+        true
     }
 
     pub(super) fn set_input_text(&mut self, text: &str) {
@@ -231,6 +252,25 @@ impl ConversationView {
             self.history_scroll = self.history_scroll.saturating_sub(lines.unsigned_abs());
         }
     }
+}
+
+fn clipboard_png() -> Option<Vec<u8>> {
+    let commands = if cfg!(target_os = "macos") {
+        vec![("pbpaste", vec!["-Prefer", "png"])]
+    } else {
+        vec![
+            ("wl-paste", vec!["--type", "image/png", "--no-newline"]),
+            (
+                "xclip",
+                vec!["-selection", "clipboard", "-target", "image/png", "-o"],
+            ),
+        ]
+    };
+    commands.into_iter().find_map(|(program, args)| {
+        let output = Command::new(program).args(args).output().ok()?;
+        (output.status.success() && output.stdout.starts_with(b"\x89PNG\r\n\x1a\n"))
+            .then_some(output.stdout)
+    })
 }
 
 pub(super) fn prompt_editor() -> TextArea<'static> {

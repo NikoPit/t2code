@@ -18,7 +18,14 @@ pub struct RunRequest {
     pub working_dir: PathBuf,
     pub thread_id: String,
     pub prompt: String,
+    pub images: Vec<PromptImage>,
     pub model_settings: ModelSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptImage {
+    pub mime_type: String,
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -150,6 +157,7 @@ pub struct FollowUpRequest {
     /// Identifies the submission for its acceptance or rejection event.
     pub id: String,
     pub text: String,
+    pub images: Vec<PromptImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,8 +273,17 @@ impl RunHandle {
 
     /// Queues a tracked follow-up without waiting for the backend response.
     pub fn queue_follow_up(&self, id: String, text: String) -> Result<()> {
+        self.queue_follow_up_with_images(id, text, Vec::new())
+    }
+
+    pub fn queue_follow_up_with_images(
+        &self,
+        id: String,
+        text: String,
+        images: Vec<PromptImage>,
+    ) -> Result<()> {
         self.follow_ups
-            .try_send(FollowUpRequest { id, text })
+            .try_send(FollowUpRequest { id, text, images })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Closed(_) => {
                     anyhow::anyhow!("the run has already ended")

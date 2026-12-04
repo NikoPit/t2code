@@ -5,7 +5,7 @@ use std::{
 
 use t2code_harness::{
     AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, ModelSettings,
-    RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
+    PromptImage, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
 use super::{PendingFollowUp, TranscriptContent, TranscriptEntry};
@@ -214,10 +214,11 @@ impl ThreadSession {
         }
     }
 
-    pub(super) async fn submit_prompt(
+    pub(super) async fn submit_prompt_with_images(
         &mut self,
         working_dir: PathBuf,
         prompt: String,
+        images: Vec<PromptImage>,
         harness: &impl Harness,
     ) -> bool {
         if self.current_thread.is_none() {
@@ -225,7 +226,7 @@ impl ThreadSession {
         }
 
         let prompt = prompt.trim().to_owned();
-        if prompt.is_empty() {
+        if prompt.is_empty() && images.is_empty() {
             return false;
         }
 
@@ -243,7 +244,7 @@ impl ThreadSession {
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
             let id = format!("local-follow-up-{}", self.next_follow_up_id);
-            match run.queue_follow_up(id.clone(), prompt.clone()) {
+            match run.queue_follow_up_with_images(id.clone(), prompt.clone(), images.clone()) {
                 Ok(()) => {
                     self.pending_follow_ups.push(PendingFollowUp {
                         id,
@@ -286,6 +287,7 @@ impl ThreadSession {
                 working_dir,
                 thread_id,
                 prompt,
+                images,
                 model_settings: self.model_settings.clone(),
             })
             .await

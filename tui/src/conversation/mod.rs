@@ -8,6 +8,7 @@ use ratatui::{
 };
 use ratatui_textarea::TextArea;
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
+use t2code_harness::PromptImage;
 use t2code_harness::{AgentStatus, HarnessThread};
 use unicode_width::UnicodeWidthStr;
 
@@ -27,6 +28,7 @@ pub(super) struct ConversationLocation<'a> {
 
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
+    pub(super) pending_images: Vec<PromptImage>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
@@ -53,6 +55,7 @@ impl Default for ConversationView {
     fn default() -> Self {
         Self {
             input: prompt_editor(),
+            pending_images: Vec::new(),
             history_scroll: 0,
             full_activity_details: false,
             selection: RefCell::default(),

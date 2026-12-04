@@ -1,5 +1,5 @@
 use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
-use t2code_harness::{AgentStatus, ApprovalDecision, Harness, RunEvent};
+use t2code_harness::{AgentStatus, ApprovalDecision, Harness, PromptImage, RunEvent};
 
 use super::{RunUpdate, SessionId};
 use crate::App;
@@ -82,6 +82,16 @@ impl App {
     ///
     /// Follow-ups stay pending until the run reports that the backend accepted them.
     pub async fn submit_prompt(&mut self, prompt: String, harness: &impl Harness) -> bool {
+        self.submit_prompt_with_images(prompt, Vec::new(), harness)
+            .await
+    }
+
+    pub async fn submit_prompt_with_images(
+        &mut self,
+        prompt: String,
+        images: Vec<PromptImage>,
+        harness: &impl Harness,
+    ) -> bool {
         let Some(session) = self.conversation.focused_session() else {
             return false;
         };
@@ -94,7 +104,9 @@ impl App {
             .conversation
             .focused_session_mut()
             .expect("focused session remains available");
-        let accepted = session.submit_prompt(working_dir, prompt, harness).await;
+        let accepted = session
+            .submit_prompt_with_images(working_dir, prompt, images, harness)
+            .await;
         if accepted {
             self.threads.upsert_session_thread(session);
             self.conversation.mark_focused_completion_seen();

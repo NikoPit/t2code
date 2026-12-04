@@ -146,6 +146,13 @@ impl Tui {
                 }
                 return ControlFlow::Continue(());
             }
+            if self.screen == Screen::Conversation
+                && key.code == KeyCode::Char('v')
+                && key.modifiers == KeyModifiers::CONTROL
+                && self.conversation.paste_image()
+            {
+                return ControlFlow::Continue(());
+            }
             if self.screen == Screen::Threads
                 && !self.threads.models.is_open()
                 && key.code == KeyCode::Char('q')
