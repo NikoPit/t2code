@@ -6,7 +6,7 @@ use t2code_harness::{Harness, HarnessThread};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
-use super::{ThreadAction, displayed_threads, thread_title};
+use super::{ThreadAction, ThreadKey, displayed_threads, thread_title};
 
 impl Tui {
     pub(crate) fn is_thread_action_event(&self, event: &Event) -> bool {
@@ -224,7 +224,7 @@ impl Tui {
     }
 
     pub(crate) fn selected_thread(&self) -> Option<&HarnessThread> {
-        displayed_threads(&self.app).nth(self.threads.selected)
+        displayed_threads(&self.app, self.threads.order.as_deref()).nth(self.threads.selected)
     }
 
     #[cfg(test)]
@@ -238,14 +238,34 @@ impl Tui {
     ) {
         let selected = self.selected_thread().cloned();
         if self.app.apply_thread_refresh_result(result) {
+            self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
+        }
+    }
+
+    fn update_thread_order(&mut self) {
+        let current = self
+            .app
+            .threads()
+            .items()
+            .iter()
+            .map(ThreadKey::from)
+            .collect::<Vec<_>>();
+        let Some(order) = &mut self.threads.order else {
+            self.threads.order = Some(current);
+            return;
+        };
+        for key in current {
+            if !order.contains(&key) {
+                order.push(key);
+            }
         }
     }
 
     pub(crate) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
         self.threads.selected = selected
             .and_then(|selected| {
-                displayed_threads(&self.app).position(|thread| {
+                displayed_threads(&self.app, self.threads.order.as_deref()).position(|thread| {
                     thread.id == selected.id && thread.working_dir == selected.working_dir
                 })
             })
@@ -258,14 +278,16 @@ impl Tui {
 
     pub(crate) fn show_threads(&mut self) {
         self.screen = Screen::Threads;
+        self.threads.order = None;
         if let Some(current) = self
             .app
             .conversation()
             .focused_session()
             .and_then(|session| session.current_thread.as_ref())
-            && let Some(index) = displayed_threads(&self.app).position(|thread| {
-                thread.id == current.id && thread.working_dir == current.working_dir
-            })
+            && let Some(index) = displayed_threads(&self.app, self.threads.order.as_deref())
+                .position(|thread| {
+                    thread.id == current.id && thread.working_dir == current.working_dir
+                })
         {
             self.threads.selected = index;
         }
