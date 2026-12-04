@@ -269,19 +269,46 @@ fn render_transcript(
     let mut content_starts = Vec::new();
     let mut rendered_entries = Vec::with_capacity(conversation.transcript.len());
     let mut images = Vec::new();
-    for entry in &conversation.transcript {
+    let mut entry_index = 0;
+    while entry_index < conversation.transcript.len() {
+        let entry = &conversation.transcript[entry_index];
+        let paired_image = paired_image_protocol(conversation, entry_index, image_picker, width);
+        if paired_image.is_some()
+            && let TranscriptContent::Assistant { text } = &entry.content
+            && text.trim() == "[img]"
+        {
+            let start = lines.len();
+            let image = paired_image.expect("checked above");
+            let height = usize::from(image.size().height);
+            images.push((lines.len(), image));
+            lines.extend((0..height).map(|_| Line::default()));
+            content_starts.resize(lines.len(), 0);
+            lines.push(Line::default());
+            content_starts.push(0);
+            rendered_entries.push((
+                entry.clone(),
+                lines[start..].to_vec(),
+                content_starts[start..].to_vec(),
+            ));
+            let image_entry = &conversation.transcript[entry_index + 1];
+            rendered_entries.push((image_entry.clone(), Vec::new(), Vec::new()));
+            entry_index += 2;
+            continue;
+        }
         let is_image = matches!(
             &entry.content,
             TranscriptContent::Activity(activity)
                 if matches!(activity.kind, t2code_harness::AgentActivityKind::Image { .. })
         );
         if !is_image
+            && paired_image.is_none()
             && let Some((_, cached_lines, cached_starts)) =
                 cached.iter().find(|(old, _, _)| old == entry)
         {
             lines.extend(cached_lines.iter().cloned());
             content_starts.extend(cached_starts.iter().copied());
             rendered_entries.push((entry.clone(), cached_lines.clone(), cached_starts.clone()));
+            entry_index += 1;
             continue;
         }
         let start = lines.len();
@@ -310,6 +337,7 @@ fn render_transcript(
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
                 ));
+                entry_index += 1;
                 continue;
             }
             TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
@@ -328,6 +356,7 @@ fn render_transcript(
                             lines[start..].to_vec(),
                             content_starts[start..].to_vec(),
                         ));
+                        entry_index += 1;
                         continue;
                     }
                 }
@@ -340,6 +369,7 @@ fn render_transcript(
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
                 ));
+                entry_index += 1;
                 continue;
             }
         };
@@ -365,8 +395,33 @@ fn render_transcript(
             lines[start..].to_vec(),
             content_starts[start..].to_vec(),
         ));
+        entry_index += 1;
     }
     (lines, content_starts, rendered_entries, images)
+}
+
+fn paired_image_protocol(
+    conversation: &ThreadSession,
+    entry_index: usize,
+    image_picker: &Picker,
+    width: u16,
+) -> Option<Protocol> {
+    let TranscriptContent::Assistant { text } = &conversation.transcript.get(entry_index)?.content
+    else {
+        return None;
+    };
+    if text.trim() != "[img]" {
+        return None;
+    }
+    let TranscriptContent::Activity(activity) =
+        &conversation.transcript.get(entry_index + 1)?.content
+    else {
+        return None;
+    };
+    let t2code_harness::AgentActivityKind::Image { source } = &activity.kind else {
+        return None;
+    };
+    activity::image_protocol(source, image_picker, width)
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {

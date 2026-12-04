@@ -498,6 +498,68 @@ mod tests {
         assert!(text.contains("New answer"));
     }
 
+    #[test]
+    fn image_replaces_an_adjacent_assistant_image_placeholder() {
+        use std::io::Cursor;
+
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        use ratatui::{Terminal, backend::TestBackend};
+        use t2code_app::conversation::{TranscriptContent, TranscriptEntry};
+        use t2code_harness::{AgentActivity, AgentActivityKind, ImageSource};
+
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            4,
+            4,
+            image::Rgb([200, 40, 20]),
+        ));
+        let mut encoded = Cursor::new(Vec::new());
+        image
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let mut ui = conversation_ui();
+        focused_session_mut(&mut ui.app)
+            .unwrap()
+            .transcript
+            .extend([
+                TranscriptEntry {
+                    id: "image-placeholder".to_owned(),
+                    content: TranscriptContent::Assistant {
+                        text: "[img]".to_owned(),
+                    },
+                },
+                TranscriptEntry {
+                    id: "image".to_owned(),
+                    content: TranscriptContent::Activity(AgentActivity {
+                        status: None,
+                        kind: AgentActivityKind::Image {
+                            source: ImageSource::Base64(
+                                BASE64_STANDARD.encode(encoded.into_inner()),
+                            ),
+                        },
+                    }),
+                },
+            ]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+
+        let rendered_text = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(!rendered_text.contains("[img]"));
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|cell| cell.symbol() == "▀")
+        );
+    }
+
     #[tokio::test]
     async fn escape_clears_a_mouse_selection_without_leaving_the_conversation() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
