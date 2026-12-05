@@ -624,7 +624,7 @@ mod tests {
             .unwrap()
             .transcript
             .push(TranscriptEntry {
-                id: "activity-1".to_owned(),
+                id: "activity-1".into(),
                 content: TranscriptContent::Activity(command_activity("echo hello")),
             });
         let (lines, content_starts, _) = render_transcript(
@@ -790,7 +790,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "user-1".to_owned(),
+                id: "user-1".into(),
                 content: TranscriptContent::User {
                     text: "previous prompt".to_owned(),
                 },
@@ -824,7 +824,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "user-1".to_owned(),
+                id: "user-1".into(),
                 content: TranscriptContent::User {
                     text: "previous prompt".to_owned(),
                 },
@@ -982,7 +982,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "message-1".to_owned(),
+                id: "message-1".into(),
                 content: TranscriptContent::System {
                     text: "first\nsecond\nthird\nfourth\nfifth\nsixth".to_owned(),
                 },
@@ -1006,7 +1006,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "message-1".to_owned(),
+                id: "message-1".into(),
                 content: TranscriptContent::Assistant {
                     text: "I traced Ghostty. named".to_owned(),
                 },
@@ -1032,7 +1032,7 @@ mod tests {
 
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app).expect("thread is open").transcript.push(TranscriptEntry {
-            id: "tool-1".to_owned(),
+            id: "tool-1".into(),
             content: TranscriptContent::Activity(AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::CommandExecution {
@@ -1072,7 +1072,7 @@ mod tests {
         let mut ui = conversation_ui();
         ui.conversation.full_activity_details = true;
         focused_session_mut(&mut ui.app).expect("thread is open").transcript.push(TranscriptEntry {
-            id: "tool-1".to_owned(),
+            id: "tool-1".into(),
             content: TranscriptContent::Activity(AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::CommandExecution {
@@ -1178,7 +1178,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "mcp-call-1".to_owned(),
+                id: "mcp-call-1".into(),
                 content: TranscriptContent::Activity(AgentActivity {
                     status: Some(ActivityStatus::Completed),
                     kind: AgentActivityKind::McpCall {
@@ -1547,13 +1547,13 @@ mod tests {
             .expect("thread is open")
             .transcript = vec![
             TranscriptEntry {
-                id: "user".to_owned(),
+                id: "user".into(),
                 content: TranscriptContent::User {
                     text: "inspect the project carefully\n\nkeep errors".to_owned(),
                 },
             },
             TranscriptEntry {
-                id: "assistant".to_owned(),
+                id: "assistant".into(),
                 content: TranscriptContent::Assistant {
                     text: "I will inspect it.".to_owned(),
                 },

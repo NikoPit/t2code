@@ -17,8 +17,29 @@ pub struct RunUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEntryId(String);
+
+impl TranscriptEntryId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for TranscriptEntryId {
+    fn from(id: String) -> Self {
+        Self(id)
+    }
+}
+
+impl From<&str> for TranscriptEntryId {
+    fn from(id: &str) -> Self {
+        Self(id.to_owned())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
-    pub id: String,
+    pub id: TranscriptEntryId,
     pub content: TranscriptContent,
 }
 
@@ -307,7 +328,9 @@ mod tests {
             "thread-1"
         );
         assert_eq!(
-            screen.focused_session().expect("thread is open").transcript[0].id,
+            screen.focused_session().expect("thread is open").transcript[0]
+                .id
+                .as_str(),
             "message-1"
         );
         assert_eq!(
