@@ -20,10 +20,10 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
                 })
                 .collect::<Vec<_>>()
                 .join("");
-            (id, ThreadMessageContent::User { text })
+            (id.into(), ThreadMessageContent::User { text })
         }
         ThreadItemPayload::AgentMessage { id, text, .. } => {
-            (id, ThreadMessageContent::Assistant { text })
+            (id.into(), ThreadMessageContent::Assistant { text })
         }
         ThreadItemPayload::CommandExecution {
             id,
@@ -33,7 +33,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
             status,
             ..
         } => (
-            id,
+            id.into(),
             ThreadMessageContent::Activity(AgentActivity {
                 status: Some(command_status(status)),
                 kind: AgentActivityKind::CommandExecution {
@@ -73,7 +73,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
                 .filter(|output| !output.is_empty())
                 .or_else(|| error.map(|error| error.message));
             (
-                id,
+                id.into(),
                 ThreadMessageContent::Activity(AgentActivity {
                     status: Some(mcp_status(status)),
                     kind: AgentActivityKind::McpCall {
@@ -88,10 +88,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
         _ => return Vec::new(),
     };
 
-    vec![ThreadMessage {
-        id: id.into(),
-        content,
-    }]
+    vec![ThreadMessage { id, content }]
 }
 
 pub(super) fn normalize_history_item(item: ThreadItem) -> Vec<ThreadMessage> {
