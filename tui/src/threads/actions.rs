@@ -114,6 +114,8 @@ impl Tui {
         }
     }
 
+    /// Returns `true` to continue the event loop, or `false` when the user confirms
+    /// quitting during a pending operation. Backend failures are displayed in the UI.
     pub(crate) async fn execute_thread_action<B, H, S>(
         &mut self,
         action: ThreadAction,
