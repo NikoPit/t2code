@@ -51,6 +51,7 @@ struct Tui {
     image_paste_task: Option<
         tokio::task::JoinHandle<std::result::Result<(PromptImage, Option<Protocol>), String>>,
     >,
+    image_paste_report_error: bool,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -65,6 +66,7 @@ impl Tui {
             conversation: ConversationView::default(),
             image_picker: None,
             image_paste_task: None,
+            image_paste_report_error: true,
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -407,15 +409,20 @@ async fn run_terminal(
                 }
                 RuntimeInput::ImagePasted(result) => {
                     ui.image_paste_task = None;
+                    let report_error = ui.image_paste_report_error;
+                    ui.image_paste_report_error = true;
                     match result {
                         Ok(Ok((image, preview))) => {
                             ui.conversation.image_paste_error = None;
                             ui.conversation.add_pasted_image(image, preview);
                         }
-                        Ok(Err(error)) => ui.conversation.image_paste_error = Some(error),
-                        Err(error) => {
+                        Ok(Err(error)) if report_error => {
+                            ui.conversation.image_paste_error = Some(error)
+                        }
+                        Err(error) if report_error => {
                             ui.conversation.image_paste_error = Some(error.to_string());
                         }
+                        Ok(Err(_)) | Err(_) => {}
                     }
                 }
                 RuntimeInput::Terminal(Some(Ok(event))) => {

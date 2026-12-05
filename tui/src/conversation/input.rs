@@ -97,9 +97,10 @@ impl Tui {
                     .is_empty() =>
             {
                 if text.is_empty() {
-                    self.start_image_paste();
+                    self.start_image_paste(true);
                 } else {
                     self.conversation.input.insert_str(text);
+                    self.start_image_paste(false);
                 }
             }
             _ => {}
@@ -158,7 +159,7 @@ impl Tui {
         }
 
         if is_image_paste_key(key.code, key.modifiers) {
-            self.start_image_paste();
+            self.start_image_paste(true);
             return;
         }
 
@@ -167,11 +168,12 @@ impl Tui {
         }
     }
 
-    fn start_image_paste(&mut self) {
+    fn start_image_paste(&mut self, report_error: bool) {
         if self.image_paste_task.is_some() {
             return;
         }
         self.conversation.image_paste_error = None;
+        self.image_paste_report_error = report_error;
         self.image_paste_task = Some(tokio::task::spawn_blocking({
             let picker = self.image_picker.clone();
             move || load_clipboard_image(picker)
