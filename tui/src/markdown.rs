@@ -40,23 +40,35 @@ impl StyleSheet for CodexStyle {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render(text: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
+    render_with_continuations(text, width, marker_style).0
+}
+
+pub(crate) fn render_with_continuations(
+    text: &str,
+    width: u16,
+    marker_style: Style,
+) -> (Vec<Line<'static>>, Vec<bool>) {
     let text = strip_ansi_escapes::strip_str(text);
     let options = Options::new(CodexStyle).table_width(width.saturating_sub(2));
     let markdown = tui_markdown::from_str_with_options(&text, &options);
     let mut lines = Vec::new();
+    let mut continuations = Vec::new();
 
     for source_line in markdown.lines {
         let first_message_line = lines.is_empty();
-        lines.extend(wrap_styled_line(
+        let wrapped = wrap_styled_line(
             &source_line,
             width,
             first_message_line,
             (ASSISTANT_MARKER, marker_style),
-        ));
+        );
+        continuations.extend((0..wrapped.len()).map(|index| index > 0));
+        lines.extend(wrapped);
     }
 
-    lines
+    (lines, continuations)
 }
 
 pub(crate) fn link_at(text: &str, line: &Line<'_>, column: u16) -> Option<String> {

@@ -15,6 +15,7 @@ struct Position {
 pub(super) struct Selection {
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
+    continuations: Rc<[bool]>,
     area: Rect,
     scroll: usize,
     anchor: Option<Position>,
@@ -40,22 +41,35 @@ impl Selection {
         self.content_starts = Rc::from(content_starts);
     }
 
+    #[cfg(test)]
+    pub(super) fn set_continuations(&mut self, continuations: Vec<bool>) {
+        self.continuations = Rc::from(continuations);
+    }
+
     /// Keep document coordinates stable while output arrives or the viewport scrolls.
     #[cfg(test)]
     pub(super) fn update(&mut self, lines: &[Line<'_>], area: Rect, history_scroll: u16) -> u16 {
-        let lines = Rc::from(
+        let lines: Rc<[Line<'static>]> = Rc::from(
             lines
                 .iter()
                 .map(|line| Line::from(line.to_string()))
                 .collect::<Vec<_>>(),
         );
-        self.update_rendered(lines, Rc::clone(&self.content_starts), area, history_scroll)
+        let continuations = Rc::from(vec![false; lines.len()]);
+        self.update_rendered(
+            lines,
+            Rc::clone(&self.content_starts),
+            continuations,
+            area,
+            history_scroll,
+        )
     }
 
     pub(super) fn update_rendered(
         &mut self,
         lines: Rc<[Line<'static>]>,
         content_starts: Rc<[usize]>,
+        continuations: Rc<[bool]>,
         area: Rect,
         history_scroll: u16,
     ) -> u16 {
@@ -76,6 +90,7 @@ impl Selection {
         self.scroll = scroll.min(max_scroll).min(usize::from(u16::MAX));
         self.lines = lines;
         self.content_starts = content_starts;
+        self.continuations = continuations;
         self.area = area;
         if self.dragging
             && let Some((x, y)) = self.pointer
@@ -166,7 +181,7 @@ impl Selection {
         if start == end {
             return None;
         }
-        let mut selected = Vec::new();
+        let mut selected: Vec<String> = Vec::new();
         for row in start.row..=end.row {
             let (left, right) = self.columns(row)?;
             let line = self.lines.get(row)?.to_string();
@@ -185,7 +200,15 @@ impl Selection {
                     break;
                 }
             }
-            selected.push(text.trim_end().to_owned());
+            let text = text.trim_end().to_owned();
+            if self.continuations.get(row).copied().unwrap_or(false)
+                && let Some(previous) = selected.last_mut()
+            {
+                previous.push(' ');
+                previous.push_str(&text);
+            } else {
+                selected.push(text);
+            }
         }
         let text = selected.join("\n");
         (!text.trim().is_empty()).then_some(text)
@@ -264,6 +287,18 @@ mod tests {
         selection.update(&lines, area, 0);
         drag(&mut selection, (0, 0), (12, 1));
         assert_eq!(selection.text().as_deref(), Some("I know\nHere is th"));
+    }
+
+    #[test]
+    fn copied_wrapped_assistant_text_joins_visual_continuations() {
+        let mut selection = Selection::default();
+        let lines = vec![Line::from("• a long"), Line::from("  agent response")];
+        let area = Rect::new(0, 0, 20, 2);
+        selection.update(&lines, area, 0);
+        selection.set_content_starts(vec![2, 2]);
+        selection.set_continuations(vec![false, true]);
+        drag(&mut selection, (0, 0), (16, 1));
+        assert_eq!(selection.text().as_deref(), Some("a long agent response"));
     }
 
     #[test]

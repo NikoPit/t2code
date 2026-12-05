@@ -47,10 +47,12 @@ struct TranscriptRenderCache {
     dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
+    continuations: Rc<[bool]>,
     entries: Vec<(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
+        Vec<bool>,
     )>,
 }
 
@@ -240,7 +242,7 @@ impl ConversationView {
             || cache.dirty
             || cache.entries.len() != conversation.transcript.len()
         {
-            let (lines, content_starts, entries) = render_transcript(
+            let (lines, content_starts, continuations, entries) = render_transcript(
                 conversation,
                 area.width,
                 self.full_activity_details,
@@ -252,6 +254,7 @@ impl ConversationView {
             );
             cache.lines = Rc::from(lines);
             cache.content_starts = Rc::from(content_starts);
+            cache.continuations = Rc::from(continuations);
             cache.entries = entries;
             cache.key = Some(key);
             cache.dirty = false;
@@ -261,6 +264,7 @@ impl ConversationView {
         let scroll = selection.update_rendered(
             Rc::clone(&cache.lines),
             Rc::clone(&cache.content_starts),
+            Rc::clone(&cache.continuations),
             area,
             self.history_scroll,
         );
@@ -286,7 +290,7 @@ impl ConversationView {
         let line_index = usize::from(scroll + row.saturating_sub(area.y));
         let cache = self.transcript_cache.borrow();
         let mut entry_start = 0;
-        for (entry, lines, _) in &cache.entries {
+        for (entry, lines, _, _) in &cache.entries {
             let entry_end = entry_start + lines.len();
             if (entry_start..entry_end).contains(&line_index)
                 && let TranscriptContent::Assistant { text } = &entry.content
@@ -311,26 +315,36 @@ fn render_transcript(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
+        Vec<bool>,
     )],
 ) -> (
     Vec<Line<'static>>,
     Vec<usize>,
+    Vec<bool>,
     Vec<(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
+        Vec<bool>,
     )>,
 ) {
     let mut lines = Vec::new();
     let mut content_starts = Vec::new();
+    let mut continuations = Vec::new();
     let mut rendered_entries = Vec::with_capacity(conversation.transcript.len());
     for entry in &conversation.transcript {
-        if let Some((_, cached_lines, cached_starts)) =
-            cached.iter().find(|(old, _, _)| old == entry)
+        if let Some((_, cached_lines, cached_starts, cached_continuations)) =
+            cached.iter().find(|(old, _, _, _)| old == entry)
         {
             lines.extend(cached_lines.iter().cloned());
             content_starts.extend(cached_starts.iter().copied());
-            rendered_entries.push((entry.clone(), cached_lines.clone(), cached_starts.clone()));
+            continuations.extend(cached_continuations.iter().copied());
+            rendered_entries.push((
+                entry.clone(),
+                cached_lines.clone(),
+                cached_starts.clone(),
+                cached_continuations.clone(),
+            ));
             continue;
         }
         let start = lines.len();
@@ -346,18 +360,22 @@ fn render_transcript(
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             TranscriptContent::Assistant { text } => {
-                lines.extend(super::markdown::render(
+                let (rendered, wrapped) = super::markdown::render_with_continuations(
                     text,
                     width,
                     Style::default().fg(Color::White),
-                ));
+                );
+                lines.extend(rendered);
                 content_starts.resize(lines.len(), 2);
+                continuations.extend(wrapped);
                 lines.push(Line::default());
                 content_starts.push(0);
+                continuations.push(false);
                 rendered_entries.push((
                     entry.clone(),
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
+                    continuations[start..].to_vec(),
                 ));
                 continue;
             }
@@ -365,12 +383,15 @@ fn render_transcript(
             TranscriptContent::Activity(activity) => {
                 lines.extend(render_activity(activity, width, full_activity_details));
                 content_starts.resize(lines.len(), 2);
+                continuations.resize(lines.len(), false);
                 lines.push(Line::default());
                 content_starts.push(0);
+                continuations.push(false);
                 rendered_entries.push((
                     entry.clone(),
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
+                    continuations[start..].to_vec(),
                 ));
                 continue;
             }
@@ -388,17 +409,20 @@ fn render_transcript(
                 spans.push(Span::styled(content.to_owned(), text_style));
                 lines.push(Line::from(spans));
                 content_starts.push(UnicodeWidthStr::width(indent));
+                continuations.push(false);
             }
         }
         lines.push(Line::default());
         content_starts.push(0);
+        continuations.push(false);
         rendered_entries.push((
             entry.clone(),
             lines[start..].to_vec(),
             content_starts[start..].to_vec(),
+            continuations[start..].to_vec(),
         ));
     }
-    (lines, content_starts, rendered_entries)
+    (lines, content_starts, continuations, rendered_entries)
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
@@ -627,7 +651,7 @@ mod tests {
                 id: "activity-1".to_owned(),
                 content: TranscriptContent::Activity(command_activity("echo hello")),
             });
-        let (lines, content_starts, _) = render_transcript(
+        let (lines, content_starts, continuations, _) = render_transcript(
             ui.app.conversation().focused_session().unwrap(),
             40,
             false,
@@ -639,6 +663,7 @@ mod tests {
         selection.update_rendered(
             Rc::from(lines),
             Rc::from(content_starts),
+            Rc::from(continuations),
             ratatui::layout::Rect::new(0, 0, 40, 10),
             0,
         );
