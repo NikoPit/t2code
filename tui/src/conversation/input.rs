@@ -142,10 +142,10 @@ impl Tui {
                     .is_empty() =>
             {
                 if text.is_empty() {
-                    self.start_image_paste(true);
+                    self.paste_image(true);
                 } else {
                     self.conversation.input.insert_str(text);
-                    self.start_image_paste(false);
+                    self.paste_image(false);
                 }
             }
             _ => {}
@@ -204,7 +204,7 @@ impl Tui {
         }
 
         if is_image_paste_key(key.code, key.modifiers) {
-            self.start_image_paste(true);
+            self.paste_image(true);
             return;
         }
 
@@ -213,16 +213,13 @@ impl Tui {
         }
     }
 
-    fn start_image_paste(&mut self, report_error: bool) {
-        if self.image_paste_task.is_some() {
-            return;
-        }
+    fn paste_image(&mut self, report_error: bool) {
         self.conversation.image_paste_error = None;
-        self.image_paste_report_error = report_error;
-        self.image_paste_task = Some(tokio::task::spawn_blocking({
-            let picker = self.image_picker.clone();
-            move || load_clipboard_image(picker)
-        }));
+        match load_clipboard_image(self.image_picker.clone()) {
+            Ok((image, preview)) => self.conversation.add_pasted_image(image, preview),
+            Err(error) if report_error => self.conversation.image_paste_error = Some(error),
+            Err(_) => {}
+        }
     }
 
     fn handle_history_scroll_key(&mut self, key: KeyCode) -> bool {

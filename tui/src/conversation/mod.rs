@@ -144,10 +144,10 @@ impl ConversationView {
         );
         if quit_pending {
             super::status::draw_quit_confirmation(frame, areas[1]);
-        } else if let Some(status) = status {
-            super::status::draw_run(frame, areas[1], status, spinner_frame);
         } else if let Some(error) = &self.image_paste_error {
             super::status::draw_error(frame, areas[1], &format!("Image paste failed: {error}"));
+        } else if let Some(status) = status {
+            super::status::draw_run(frame, areas[1], status, spinner_frame);
         }
         if pending_height > 0 {
             frame.render_widget(
