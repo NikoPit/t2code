@@ -6,17 +6,6 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-pub(super) fn draw<'a>(
-    frame: &mut ratatui::Frame<'_>,
-    area: Rect,
-    values: impl IntoIterator<Item = impl Into<Line<'a>>>,
-) {
-    frame.render_widget(
-        Paragraph::new(join_values(values)).style(Style::default().fg(Color::White)),
-        area,
-    );
-}
-
 pub(super) fn draw_split<'a>(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,

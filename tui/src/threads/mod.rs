@@ -216,11 +216,11 @@ impl ThreadListView {
                 Span::styled("]", shortcut),
             ]);
         }
-        super::footer::draw(
+        super::footer::draw_split(
             frame,
             areas[3],
+            [self.models.footer(app.new_thread_settings(), harness_name)],
             [
-                self.models.footer(app.new_thread_settings(), harness_name),
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
             ],
