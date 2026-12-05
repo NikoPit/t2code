@@ -30,3 +30,8 @@ tempfile.workspace = true
 t2code-app = { workspace = true, features = ["test-support"] }
 t2code-harness = { workspace = true, features = ["test-support"] }
 tokio-util.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.3"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSString"] }
