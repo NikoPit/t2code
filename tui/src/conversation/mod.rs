@@ -737,8 +737,11 @@ mod tests {
     fn commands_and_markdown_code_use_the_default_theme() {
         let command = "printf 'hello'";
         let activity = render_activity(&command_activity(command), 80, false);
-        let markdown =
-            crate::markdown::render(&format!("```sh\n{command}\n```"), 80, Style::default());
+        let (markdown, _, _) = crate::markdown::render_with_source_ranges(
+            &format!("```sh\n{command}\n```"),
+            80,
+            Style::default(),
+        );
         for lines in [activity, markdown] {
             let string = lines
                 .iter()
