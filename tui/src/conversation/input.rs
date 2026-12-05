@@ -96,7 +96,11 @@ impl Tui {
                     .approvals
                     .is_empty() =>
             {
-                self.conversation.input.insert_str(text);
+                if text.is_empty() {
+                    self.start_image_paste();
+                } else {
+                    self.conversation.input.insert_str(text);
+                }
             }
             _ => {}
         }
@@ -154,19 +158,24 @@ impl Tui {
         }
 
         if is_image_paste_key(key.code, key.modifiers) {
-            if self.image_paste_task.is_none() {
-                self.conversation.image_paste_error = None;
-                self.image_paste_task = Some(tokio::task::spawn_blocking({
-                    let picker = self.image_picker.clone();
-                    move || load_clipboard_image(picker)
-                }));
-            }
+            self.start_image_paste();
             return;
         }
 
         if !self.handle_history_scroll_key(key.code) && !self.handle_prompt_history_key(key) {
             self.conversation.input.input(key);
         }
+    }
+
+    fn start_image_paste(&mut self) {
+        if self.image_paste_task.is_some() {
+            return;
+        }
+        self.conversation.image_paste_error = None;
+        self.image_paste_task = Some(tokio::task::spawn_blocking({
+            let picker = self.image_picker.clone();
+            move || load_clipboard_image(picker)
+        }));
     }
 
     fn handle_history_scroll_key(&mut self, key: KeyCode) -> bool {
