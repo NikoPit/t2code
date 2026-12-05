@@ -1,3 +1,4 @@
+use clipboard_rs::{Clipboard, ClipboardContext, common::RustImage};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use image::ImageEncoder;
 use ratatui::layout::Size;
@@ -13,18 +14,8 @@ use super::ConversationView;
 pub(super) fn load_clipboard_image(
     picker: Option<Picker>,
 ) -> Option<(PromptImage, Option<Protocol>)> {
-    #[cfg(target_os = "macos")]
-    if let Some(image) = macos_clipboard_image() {
-        return prepare_image(image.to_rgba8(), picker.as_ref());
-    }
-
-    let mut clipboard = arboard::Clipboard::new().ok()?;
-    let image = clipboard.get_image().ok()?;
-    let (width, height) = (
-        u32::try_from(image.width).ok()?,
-        u32::try_from(image.height).ok()?,
-    );
-    let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())?;
+    let clipboard = ClipboardContext::new().ok()?;
+    let rgba = clipboard.get_image().ok()?.to_rgba8().ok()?;
     prepare_image(rgba, picker.as_ref())
 }
 
@@ -53,54 +44,6 @@ fn prepare_image(
         },
         preview,
     ))
-}
-
-#[cfg(target_os = "macos")]
-fn macos_clipboard_image() -> Option<image::DynamicImage> {
-    use image::ImageFormat;
-    use objc2::rc::autoreleasepool;
-    use objc2_app_kit::NSPasteboard;
-    use objc2_foundation::ns_string;
-
-    autoreleasepool(|_| {
-        let items = NSPasteboard::generalPasteboard().pasteboardItems()?;
-        let png = ns_string!("public.png");
-        for item in items {
-            let types = item.types();
-            if types.containsObject(png)
-                && let Some(image) = decode_pasteboard_image(&item, png, ImageFormat::Png)
-            {
-                return Some(image);
-            }
-
-            for ty in types {
-                if *ty == *ns_string!("public.tiff") {
-                    break;
-                }
-                if *ty == *ns_string!("public.jpeg")
-                    && let Some(image) = decode_pasteboard_image(&item, &ty, ImageFormat::Jpeg)
-                {
-                    return Some(image);
-                }
-            }
-        }
-        None
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn decode_pasteboard_image(
-    item: &objc2_app_kit::NSPasteboardItem,
-    ty: &objc2_foundation::NSString,
-    format: image::ImageFormat,
-) -> Option<image::DynamicImage> {
-    use image::{ImageReader, Limits};
-    use std::io::Cursor;
-
-    let bytes = item.dataForType(ty)?.to_vec();
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(Limits::default());
-    reader.decode().ok()
 }
 
 impl Tui {
