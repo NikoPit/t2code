@@ -1,11 +1,10 @@
 use std::{collections::VecDeque, future::Future, time::Duration};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
-#[cfg(test)]
-use futures_util::stream;
 use futures_util::{Stream, StreamExt};
 use ratatui::backend::Backend;
 use t2code_harness::{Harness, HarnessThread};
+use tokio::time::{Instant, MissedTickBehavior};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
@@ -115,30 +114,7 @@ impl Tui {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn execute_thread_action<B, H>(
-        &mut self,
-        action: ThreadAction,
-        harness: &H,
-        terminal: &mut ratatui::Terminal<B>,
-    ) -> anyhow::Result<bool>
-    where
-        B: Backend,
-        H: Harness,
-    {
-        let mut input_events = stream::pending();
-        let mut pending_events = VecDeque::new();
-        self.execute_thread_action_with_input(
-            action,
-            harness,
-            terminal,
-            &mut input_events,
-            &mut pending_events,
-        )
-        .await
-    }
-
-    pub(crate) async fn execute_thread_action_with_input<B, H, S>(
+    pub(crate) async fn execute_thread_action<B, H, S>(
         &mut self,
         action: ThreadAction,
         harness: &H,
@@ -158,12 +134,7 @@ impl Tui {
                 }
                 let future = self.app.prepare_thread_creation(harness);
                 let Some(result) = self
-                    .wait_for_future_with_redraw_and_input(
-                        terminal,
-                        future,
-                        input_events,
-                        pending_events,
-                    )
+                    .wait_for_future_with_redraw(terminal, future, input_events, pending_events)
                     .await?
                 else {
                     return Ok(false);
@@ -186,7 +157,7 @@ impl Tui {
                     .clone()
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
                 let result = self
-                    .wait_for_future_with_redraw_and_input(
+                    .wait_for_future_with_redraw(
                         terminal,
                         async { harness.load_thread(&working_dir, &thread.id).await },
                         input_events,
@@ -216,7 +187,7 @@ impl Tui {
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
                 let thread_id = thread.id.clone();
                 let result = self
-                    .wait_for_future_with_redraw_and_input(
+                    .wait_for_future_with_redraw(
                         terminal,
                         async { harness.delete_thread(&working_dir, &thread_id).await },
                         input_events,
@@ -246,28 +217,7 @@ impl Tui {
         Ok(true)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_for_future_with_redraw<B, F, O>(
-        &mut self,
-        terminal: &mut ratatui::Terminal<B>,
-        future: F,
-    ) -> anyhow::Result<Option<O>>
-    where
-        B: Backend,
-        F: Future<Output = O>,
-    {
-        let mut input_events = stream::pending();
-        let mut pending_events = VecDeque::new();
-        self.wait_for_future_with_redraw_and_input(
-            terminal,
-            future,
-            &mut input_events,
-            &mut pending_events,
-        )
-        .await
-    }
-
-    pub(crate) async fn wait_for_future_with_redraw_and_input<B, F, O, S>(
+    pub(crate) async fn wait_for_future_with_redraw<B, F, O, S>(
         &mut self,
         terminal: &mut ratatui::Terminal<B>,
         future: F,
@@ -280,36 +230,38 @@ impl Tui {
         S: Stream<Item = std::io::Result<Event>> + Unpin,
     {
         let mut future = Box::pin(future);
+        let mut redraw_ticks = tokio::time::interval_at(
+            Instant::now() + Duration::from_millis(150),
+            Duration::from_millis(100),
+        );
+        redraw_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 result = &mut future => return Ok(Some(result)),
-                event = input_events.next() => match event {
-                    Some(Ok(event)) if super::super::is_quit_key(&event) => return Ok(None),
-                    Some(Ok(event)) => pending_events.push_back(event),
-                    Some(Err(error)) => return Err(error.into()),
-                    None => return Err(anyhow::anyhow!("terminal input stream closed")),
+                event = input_events.next() => {
+                    let event = event
+                        .ok_or_else(|| anyhow::anyhow!("terminal input stream closed"))??;
+                    self.reset_quit_on_input(&event);
+                    if super::super::is_quit_key(&event) {
+                        if self.confirm_quit().is_break() {
+                            return Ok(None);
+                        }
+                    } else {
+                        pending_events.push_back(event);
+                    }
                 },
-                _ = tokio::time::sleep(Duration::from_millis(150)) => {
-                    break;
-                }
-            }
-        }
-        loop {
-            terminal
-                .draw(|frame| super::super::draw(frame, self))
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            tokio::select! {
-                result = &mut future => return Ok(Some(result)),
-                event = input_events.next() => match event {
-                    Some(Ok(event)) if super::super::is_quit_key(&event) => return Ok(None),
-                    Some(Ok(event)) => pending_events.push_back(event),
-                    Some(Err(error)) => return Err(error.into()),
-                    None => return Err(anyhow::anyhow!("terminal input stream closed")),
+                _ = async {
+                    tokio::time::sleep_until(self.quit_deadline.expect("quit confirmation is pending")).await;
+                }, if self.quit_deadline.is_some() => {
+                    self.quit_deadline = None;
                 },
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                _ = redraw_ticks.tick() => {
                     self.spinner_frame = self.spinner_frame.wrapping_add(1);
                 }
             }
+            terminal
+                .draw(|frame| super::super::draw(frame, self))
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
     }
 

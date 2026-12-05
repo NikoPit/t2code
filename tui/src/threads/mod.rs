@@ -70,6 +70,7 @@ impl ThreadListView {
         frame: &mut ratatui::Frame<'_>,
         app: &App,
         spinner_frame: usize,
+        quit_pending: bool,
         harness_name: &str,
     ) {
         let threads = app.threads();
@@ -79,7 +80,7 @@ impl ThreadListView {
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
-                Constraint::Length(u16::from(threads.status.is_some())),
+                Constraint::Length(u16::from(quit_pending || threads.status.is_some())),
                 Constraint::Length(1),
             ])
             .split(frame.area());
@@ -189,8 +190,11 @@ impl ThreadListView {
             Paragraph::new(Text::from(lines)).scroll((offset.min(u16::MAX as usize) as u16, 0)),
             areas[1],
         );
-        if let Some(status) = &threads.status {
+        if !quit_pending && let Some(status) = &threads.status {
             super::status::draw_thread(frame, areas[2], status, spinner_frame);
+        }
+        if quit_pending {
+            super::status::draw_quit_confirmation(frame, areas[2]);
         }
         let muted = Style::default().fg(Color::DarkGray);
         let label = Style::default().fg(Color::Gray);
@@ -410,9 +414,15 @@ mod tests {
             dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
             if redraw {
                 let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-                ui.execute_thread_action(ThreadAction::Create, &harness, &mut terminal)
-                    .await
-                    .unwrap();
+                ui.execute_thread_action(
+                    ThreadAction::Create,
+                    &harness,
+                    &mut terminal,
+                    &mut stream::pending(),
+                    &mut VecDeque::new(),
+                )
+                .await
+                .unwrap();
             } else {
                 dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
             }
@@ -451,9 +461,15 @@ mod tests {
         std::fs::write(repository.path().join(".git/t2code"), "blocked").unwrap();
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        ui.execute_thread_action(ThreadAction::Create, &harness, &mut terminal)
-            .await
-            .unwrap();
+        ui.execute_thread_action(
+            ThreadAction::Create,
+            &harness,
+            &mut terminal,
+            &mut stream::pending(),
+            &mut VecDeque::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(ui.screen, Screen::Threads);
         assert_eq!(
             ui.app.threads().status().unwrap().kind,
@@ -483,6 +499,8 @@ mod tests {
                     ui.thread_action_for_event(&event).unwrap(),
                     &harness,
                     &mut terminal,
+                    &mut stream::pending(),
+                    &mut VecDeque::new(),
                 )
                 .await
                 .unwrap();
@@ -640,6 +658,8 @@ mod tests {
             ui.thread_action_for_event(&request).unwrap(),
             &harness,
             &mut terminal,
+            &mut stream::pending(),
+            &mut VecDeque::new(),
         )
         .await
         .unwrap();
@@ -691,6 +711,7 @@ mod tests {
             KeyModifiers::CONTROL,
         ));
         assert!(!ui.is_thread_action_event(&quit));
+        dispatch(&mut ui, quit.clone(), &harness).await;
         assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
 
         let cancel = key(KeyCode::Esc);
@@ -699,6 +720,8 @@ mod tests {
             ui.thread_action_for_event(&cancel).unwrap(),
             &harness,
             &mut terminal,
+            &mut stream::pending(),
+            &mut VecDeque::new(),
         )
         .await
         .unwrap();
@@ -719,6 +742,8 @@ mod tests {
             ui.thread_action_for_event(&request).unwrap(),
             &harness,
             &mut terminal,
+            &mut stream::pending(),
+            &mut VecDeque::new(),
         )
         .await
         .unwrap();
@@ -728,6 +753,8 @@ mod tests {
             ui.thread_action_for_event(&confirm).unwrap(),
             &harness,
             &mut terminal,
+            &mut stream::pending(),
+            &mut VecDeque::new(),
         )
         .await
         .unwrap();
@@ -895,6 +922,15 @@ mod tests {
         )));
         assert!(ui.app.take_unread_thread_store_error().is_none());
         assert!(path.exists());
+        dispatch(
+            &mut ui,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )),
+            &harness,
+        )
+        .await;
         assert!(
             ui.handle_terminal_event(
                 Event::Key(crossterm::event::KeyEvent::new(
@@ -1178,9 +1214,14 @@ mod tests {
         threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
 
-        ui.wait_for_future_with_redraw(&mut terminal, async {
-            tokio::time::sleep(std::time::Duration::from_millis(260)).await;
-        })
+        ui.wait_for_future_with_redraw(
+            &mut terminal,
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+            },
+            &mut stream::pending(),
+            &mut VecDeque::new(),
+        )
         .await
         .unwrap();
 
@@ -1197,38 +1238,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ctrl_c_interrupts_a_slow_thread_operation() {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
-        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
-        let mut input_events = stream::iter([
-            Ok(Event::Key(KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::NONE,
-            ))),
-            Ok(Event::Key(KeyEvent::new(
-                KeyCode::Char('c'),
-                KeyModifiers::CONTROL,
-            ))),
-        ]);
-        let mut pending_events = VecDeque::new();
+    async fn ctrl_c_confirmation_works_during_slow_thread_operations() {
+        use futures_util::FutureExt;
 
-        let result = ui
-            .wait_for_future_with_redraw_and_input(
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let other_key = key(KeyCode::Char('x'));
+        let repeat = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        ));
+        for (inputs, expected_pending) in [
+            (
+                vec![other_key.clone(), quit.clone()],
+                vec![other_key.clone()],
+            ),
+            (
+                vec![quit.clone(), other_key.clone(), quit.clone()],
+                vec![other_key],
+            ),
+            (vec![quit.clone(), repeat.clone()], vec![repeat]),
+        ] {
+            let mut ui = Tui::new(std::env::temp_dir(), "Test");
+            let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            for event in inputs {
+                input_tx.send(Ok(event)).await.unwrap();
+            }
+            let mut input_events = stream::poll_fn(|cx| input_rx.poll_recv(cx));
+            let mut pending_events = VecDeque::new();
+            let mut operation = Box::pin(ui.wait_for_future_with_redraw(
                 &mut terminal,
                 std::future::pending::<()>(),
                 &mut input_events,
                 &mut pending_events,
-            )
-            .await
-            .unwrap();
+            ));
 
-        assert!(result.is_none());
-        assert_eq!(
-            pending_events,
-            VecDeque::from([Event::Key(KeyEvent::new(
-                KeyCode::Char('x'),
-                KeyModifiers::NONE,
-            ))])
-        );
+            assert!(operation.as_mut().now_or_never().is_none());
+            input_tx.send(Ok(quit.clone())).await.unwrap();
+            let result = operation
+                .now_or_never()
+                .expect("the second Ctrl+C must interrupt the operation")
+                .unwrap();
+            assert!(result.is_none());
+            assert_eq!(pending_events, VecDeque::from(expected_pending));
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(text.contains("Press Ctrl+C again to quit"));
+        }
     }
 }
