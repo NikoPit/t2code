@@ -681,7 +681,7 @@ mod tests {
         app.conversation.open(
             test_thread(),
             vec![ThreadMessage {
-                id: "saved-message".to_owned(),
+                id: "saved-message".into(),
                 content: t2code_harness::ThreadMessageContent::User {
                     text: "keep this".to_owned(),
                     images: Vec::new(),

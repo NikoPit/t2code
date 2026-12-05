@@ -8,7 +8,7 @@ use t2code_harness::{
     PromptImage, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
-use super::{PendingFollowUp, TranscriptContent, TranscriptEntry};
+use super::{PendingFollowUp, TranscriptContent, TranscriptEntry, TranscriptMessageId};
 
 pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
@@ -85,7 +85,7 @@ impl ThreadSession {
         }
     }
 
-    fn append_assistant_delta(&mut self, item_id: String, delta: String) {
+    fn append_assistant_delta(&mut self, item_id: TranscriptMessageId, delta: String) {
         if let Some(entry) = self.transcript.iter_mut().find(|entry| entry.id == item_id) {
             match &mut entry.content {
                 TranscriptContent::Assistant { text } => text.push_str(&delta),
@@ -136,7 +136,7 @@ impl ThreadSession {
                 {
                     let pending = self.pending_follow_ups.remove(index);
                     self.push_entry(TranscriptEntry {
-                        id: format!("accepted-{id}"),
+                        id: format!("accepted-{id}").into(),
                         content: TranscriptContent::User {
                             text,
                             images: pending.images,
@@ -276,7 +276,7 @@ impl ThreadSession {
             thread.preview = prompt.lines().next().unwrap_or_default().to_owned();
         }
         self.transcript.push(TranscriptEntry {
-            id: format!("local-user-{}", self.transcript.len()),
+            id: format!("local-user-{}", self.transcript.len()).into(),
             content: TranscriptContent::User {
                 text: prompt.clone(),
                 images: images.clone(),

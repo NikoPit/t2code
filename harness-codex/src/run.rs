@@ -505,7 +505,7 @@ mod tests {
         ));
         assert!(events.iter().any(|event| matches!(event,
             RunEvent::AssistantTextDelta { item_id, delta }
-                if item_id == "item-1" && delta == "Applying change.")));
+                if item_id.as_str() == "item-1" && delta == "Applying change.")));
         assert!(events.iter().any(|event| matches!(event,
             RunEvent::ApprovalRequired(request)
                 if request.description.contains("cargo test"))));

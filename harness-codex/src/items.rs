@@ -1,8 +1,8 @@
-use codex_codes::{ThreadItem, ThreadItemPayload, UserInput, UserInputImageReference};
-
 use base64::{Engine, prelude::BASE64_STANDARD};
+use codex_codes::{ThreadItem, ThreadItemPayload, UserInput, UserInputImageReference};
 use t2code_harness::{
     AgentActivity, AgentActivityKind, PromptImage, ThreadMessage, ThreadMessageContent,
+    TranscriptMessageId,
 };
 
 use super::activity::{
@@ -22,10 +22,10 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
                 .collect::<Vec<_>>()
                 .join("");
             let images = content.iter().filter_map(user_input_image).collect();
-            (id, ThreadMessageContent::User { text, images })
+            (id.into(), ThreadMessageContent::User { text, images })
         }
         ThreadItemPayload::AgentMessage { id, text, .. } => {
-            (id, ThreadMessageContent::Assistant { text })
+            (id.into(), ThreadMessageContent::Assistant { text })
         }
         ThreadItemPayload::CommandExecution {
             id,
@@ -35,7 +35,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
             status,
             ..
         } => (
-            id,
+            id.into(),
             ThreadMessageContent::Activity(AgentActivity {
                 status: Some(command_status(status)),
                 kind: AgentActivityKind::CommandExecution {
@@ -51,6 +51,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
             changes,
             status,
         } => {
+            let id = TranscriptMessageId::from(id);
             return file_change_activities(&id, changes, status)
                 .into_iter()
                 .map(|(id, activity)| ThreadMessage {
@@ -74,7 +75,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
                 .filter(|output| !output.is_empty())
                 .or_else(|| error.map(|error| error.message));
             (
-                id,
+                id.into(),
                 ThreadMessageContent::Activity(AgentActivity {
                     status: Some(mcp_status(status)),
                     kind: AgentActivityKind::McpCall {

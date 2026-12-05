@@ -512,7 +512,7 @@ mod tests {
         apply_run_event(
             &mut ui,
             RunEvent::AssistantTextDelta {
-                item_id: "answer".to_owned(),
+                item_id: "answer".into(),
                 delta: "New answer".to_owned(),
             },
         );
@@ -664,7 +664,7 @@ mod tests {
 
         events
             .send(RunEvent::AssistantMessage {
-                item_id: "message-1".to_owned(),
+                item_id: "message-1".into(),
                 text: "still running".to_owned(),
             })
             .await
@@ -1149,7 +1149,7 @@ mod tests {
             apply_run_event(
                 &mut ui,
                 RunEvent::AssistantTextDelta {
-                    item_id: format!("assistant-{index}"),
+                    item_id: format!("assistant-{index}").into(),
                     delta: format!("History line {index}"),
                 },
             );
@@ -1170,7 +1170,7 @@ mod tests {
         apply_run_event(
             &mut ui,
             RunEvent::Activity {
-                item_id: "tool-1".to_owned(),
+                item_id: "tool-1".into(),
                 activity: AgentActivity {
                     status: Some(ActivityStatus::Running),
                     kind: AgentActivityKind::CommandExecution {
@@ -1187,7 +1187,7 @@ mod tests {
         apply_run_event(
             &mut ui,
             RunEvent::AssistantTextDelta {
-                item_id: "after-activity".to_owned(),
+                item_id: "after-activity".into(),
                 delta: "Latest reply".to_owned(),
             },
         );
@@ -1208,7 +1208,7 @@ mod tests {
         apply_run_event(
             &mut ui,
             RunEvent::AssistantTextDelta {
-                item_id: "following-output".to_owned(),
+                item_id: "following-output".into(),
                 delta: "Next reply".to_owned(),
             },
         );

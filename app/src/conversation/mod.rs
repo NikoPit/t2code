@@ -2,6 +2,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 #[cfg(test)]
 use t2code_harness::AgentActivityKind;
+pub use t2code_harness::TranscriptMessageId;
 use t2code_harness::{AgentActivity, HarnessThread, RunEvent, ThreadMessage};
 
 mod run;
@@ -18,7 +19,7 @@ pub struct RunUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
-    pub id: String,
+    pub id: TranscriptMessageId,
     pub content: TranscriptContent,
 }
 
@@ -298,7 +299,7 @@ mod tests {
                 reasoning_effort: "default".to_owned(),
             },
             vec![ThreadMessage {
-                id: "message-1".to_owned(),
+                id: "message-1".into(),
                 content: ThreadMessageContent::Assistant {
                     text: "Saved answer".to_owned(),
                 },
@@ -316,7 +317,9 @@ mod tests {
             "thread-1"
         );
         assert_eq!(
-            screen.focused_session().expect("thread is open").transcript[0].id,
+            screen.focused_session().expect("thread is open").transcript[0]
+                .id
+                .as_str(),
             "message-1"
         );
         assert_eq!(
@@ -338,7 +341,7 @@ mod tests {
                 .await
         );
         app.apply_run_event(RunEvent::AssistantMessage {
-            item_id: "item-0".to_owned(),
+            item_id: "item-0".into(),
             text: "first answer".to_owned(),
         });
         app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
@@ -355,7 +358,7 @@ mod tests {
             Some(&AgentStatus::Starting)
         );
         app.apply_run_event(RunEvent::AssistantMessage {
-            item_id: "item-1".to_owned(),
+            item_id: "item-1".into(),
             text: "second answer".to_owned(),
         });
         assert_eq!(
@@ -698,7 +701,7 @@ mod tests {
 
         events_a
             .send(RunEvent::AssistantMessage {
-                item_id: "message-a".to_owned(),
+                item_id: "message-a".into(),
                 text: "background answer".to_owned(),
             })
             .await
@@ -734,7 +737,7 @@ mod tests {
 
         events_b
             .send(RunEvent::AssistantMessage {
-                item_id: "message-b".to_owned(),
+                item_id: "message-b".into(),
                 text: "second answer".to_owned(),
             })
             .await
@@ -844,11 +847,11 @@ mod tests {
     fn assistant_deltas_append_and_final_message_replaces_the_streamed_text() {
         let mut app = conversation_app();
         app.apply_run_event(RunEvent::AssistantTextDelta {
-            item_id: "item-1".to_owned(),
+            item_id: "item-1".into(),
             delta: "partial".to_owned(),
         });
         app.apply_run_event(RunEvent::AssistantTextDelta {
-            item_id: "item-1".to_owned(),
+            item_id: "item-1".into(),
             delta: " response".to_owned(),
         });
         assert_eq!(
@@ -861,7 +864,7 @@ mod tests {
         );
 
         app.apply_run_event(RunEvent::AssistantMessage {
-            item_id: "item-1".to_owned(),
+            item_id: "item-1".into(),
             text: "complete response".to_owned(),
         });
         assert_eq!(

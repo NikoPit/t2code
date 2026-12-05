@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
-use t2code_harness::{ApprovalDecision, Harness, PromptImage};
+use t2code_harness::{ApprovalDecision, Harness, PromptImage, TranscriptMessageId};
 
 use super::super::{Screen, Tui};
 use super::ConversationView;
@@ -366,9 +366,13 @@ impl Tui {
                     .conversation()
                     .focused_session()
                     .and_then(|session| session.pending_follow_ups.last())
-                    .map(|follow_up| format!("accepted-{}", follow_up.id))
+                    .map(|follow_up| {
+                        TranscriptMessageId::from(format!("accepted-{}", follow_up.id))
+                    })
             } else {
-                Some(format!("local-user-{transcript_len}"))
+                Some(TranscriptMessageId::from(format!(
+                    "local-user-{transcript_len}"
+                )))
             };
             if let Some(image_entry_id) = image_entry_id
                 && !self.conversation.pending_image_previews.is_empty()

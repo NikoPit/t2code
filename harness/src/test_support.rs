@@ -117,7 +117,7 @@ impl Harness for TestHarness {
             .unwrap()
             .push((working_dir.to_owned(), thread_id.to_owned()));
         Ok(vec![ThreadMessage {
-            id: "saved-user-1".to_owned(),
+            id: "saved-user-1".into(),
             content: ThreadMessageContent::User {
                 text: "Saved prompt".to_owned(),
                 images: Vec::new(),

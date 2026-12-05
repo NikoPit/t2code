@@ -14,7 +14,7 @@ pub(super) fn normalize_notification(notification: Notification) -> Vec<RunEvent
     match notification {
         Notification::TurnStarted(_) => vec![RunEvent::Status(AgentStatus::Working)],
         Notification::AgentMessageDelta(delta) => vec![RunEvent::AssistantTextDelta {
-            item_id: delta.item_id,
+            item_id: delta.item_id.into(),
             delta: delta.delta,
         }],
         Notification::ItemStarted(event) => normalize_item(event.item, false),
@@ -132,7 +132,7 @@ mod tests {
         .pop();
         assert!(
             matches!(delta, Some(RunEvent::AssistantTextDelta { item_id, delta })
-            if item_id == "1" && delta == "hello")
+            if item_id.as_str() == "1" && delta == "hello")
         );
 
         let message = normalize_notification(notification(
@@ -142,7 +142,7 @@ mod tests {
         .pop();
         assert!(
             matches!(message, Some(RunEvent::AssistantMessage { item_id, text })
-            if item_id == "1" && text == "hello!")
+            if item_id.as_str() == "1" && text == "hello!")
         );
     }
 
@@ -419,7 +419,7 @@ echo done"#,
                 activities,
                 vec![
                     (
-                        "patch-1:file:src/main.rs".to_owned(),
+                        "patch-1:file:src/main.rs".into(),
                         AgentActivity {
                             status: Some(expected_status),
                             kind: AgentActivityKind::FileChange {
@@ -432,7 +432,7 @@ echo done"#,
                         },
                     ),
                     (
-                        "patch-1:file:src/lib.rs".to_owned(),
+                        "patch-1:file:src/lib.rs".into(),
                         AgentActivity {
                             status: Some(expected_status),
                             kind: AgentActivityKind::FileChange {

@@ -14,7 +14,7 @@ use ratatui::{
 use ratatui_image::{Image, protocol::Protocol};
 use ratatui_textarea::{CursorMove, TextArea};
 use t2code_app::conversation::{SessionId, ThreadSession, TranscriptContent};
-use t2code_harness::{AgentStatus, HarnessThread, ModelSettings, PromptImage};
+use t2code_harness::{AgentStatus, HarnessThread, ModelSettings, PromptImage, TranscriptMessageId};
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
@@ -37,7 +37,7 @@ pub(super) struct ConversationView {
     input_area: RefCell<Option<Rect>>,
     pub(super) pending_images: Vec<PromptImage>,
     pub(super) pending_image_previews: Vec<Protocol>,
-    pub(super) sent_image_previews: HashMap<SessionId, HashMap<String, Vec<Protocol>>>,
+    pub(super) sent_image_previews: HashMap<SessionId, HashMap<TranscriptMessageId, Vec<Protocol>>>,
     pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: Cell<usize>,
     pub(super) full_activity_details: bool,
@@ -287,7 +287,7 @@ impl ConversationView {
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
         conversation: &ThreadSession,
-        image_previews: Option<&HashMap<String, Vec<Protocol>>>,
+        image_previews: Option<&HashMap<TranscriptMessageId, Vec<Protocol>>>,
     ) {
         let empty_previews = HashMap::new();
         let image_previews = image_previews.unwrap_or(&empty_previews);
@@ -427,7 +427,7 @@ fn render_transcript(
     conversation: &ThreadSession,
     width: u16,
     full_activity_details: bool,
-    image_previews: &HashMap<String, Vec<Protocol>>,
+    image_previews: &HashMap<TranscriptMessageId, Vec<Protocol>>,
     cached: &[(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
@@ -541,8 +541,8 @@ fn transcript_image_rows(
         Vec<Line<'static>>,
         Vec<usize>,
     )],
-    image_previews: &HashMap<String, Vec<Protocol>>,
-) -> Vec<(usize, String)> {
+    image_previews: &HashMap<TranscriptMessageId, Vec<Protocol>>,
+) -> Vec<(usize, TranscriptMessageId)> {
     let mut row = 0;
     let mut image_rows = Vec::new();
     for (entry, lines, _) in entries {
@@ -737,7 +737,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "user-image".to_owned(),
+                id: "user-image".into(),
                 content: TranscriptContent::User {
                     text: "inspect this".to_owned(),
                     images: vec![PromptImage {
@@ -826,7 +826,7 @@ mod tests {
             .unwrap()
             .transcript
             .push(TranscriptEntry {
-                id: "activity-1".to_owned(),
+                id: "activity-1".into(),
                 content: TranscriptContent::Activity(command_activity("echo hello")),
             });
         let (lines, content_starts, _) = render_transcript(
@@ -993,7 +993,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "user-1".to_owned(),
+                id: "user-1".into(),
                 content: TranscriptContent::User {
                     text: "previous prompt".to_owned(),
                     images: Vec::new(),
@@ -1028,7 +1028,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "user-1".to_owned(),
+                id: "user-1".into(),
                 content: TranscriptContent::User {
                     text: "previous prompt".to_owned(),
                     images: Vec::new(),
@@ -1187,7 +1187,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "message-1".to_owned(),
+                id: "message-1".into(),
                 content: TranscriptContent::System {
                     text: "first\nsecond\nthird\nfourth\nfifth\nsixth".to_owned(),
                 },
@@ -1211,7 +1211,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "message-1".to_owned(),
+                id: "message-1".into(),
                 content: TranscriptContent::Assistant {
                     text: "I traced Ghostty. named".to_owned(),
                 },
@@ -1237,7 +1237,7 @@ mod tests {
 
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app).expect("thread is open").transcript.push(TranscriptEntry {
-            id: "tool-1".to_owned(),
+            id: "tool-1".into(),
             content: TranscriptContent::Activity(AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::CommandExecution {
@@ -1277,7 +1277,7 @@ mod tests {
         let mut ui = conversation_ui();
         ui.conversation.full_activity_details = true;
         focused_session_mut(&mut ui.app).expect("thread is open").transcript.push(TranscriptEntry {
-            id: "tool-1".to_owned(),
+            id: "tool-1".into(),
             content: TranscriptContent::Activity(AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::CommandExecution {
@@ -1323,7 +1323,7 @@ mod tests {
                 apply_run_event(
                     &mut ui,
                     RunEvent::Activity {
-                        item_id: format!("patch-1:file:{path}"),
+                        item_id: format!("patch-1:file:{path}").into(),
                         activity: AgentActivity {
                             status: Some(status),
                             kind: AgentActivityKind::FileChange {
@@ -1383,7 +1383,7 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "mcp-call-1".to_owned(),
+                id: "mcp-call-1".into(),
                 content: TranscriptContent::Activity(AgentActivity {
                     status: Some(ActivityStatus::Completed),
                     kind: AgentActivityKind::McpCall {
@@ -1752,14 +1752,14 @@ mod tests {
             .expect("thread is open")
             .transcript = vec![
             TranscriptEntry {
-                id: "user".to_owned(),
+                id: "user".into(),
                 content: TranscriptContent::User {
                     text: "inspect the project carefully\n\nkeep errors".to_owned(),
                     images: Vec::new(),
                 },
             },
             TranscriptEntry {
-                id: "assistant".to_owned(),
+                id: "assistant".into(),
                 content: TranscriptContent::Assistant {
                     text: "I will inspect it.".to_owned(),
                 },
