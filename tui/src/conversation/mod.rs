@@ -285,8 +285,26 @@ impl ConversationView {
             let Some(previews) = self.sent_image_previews.get(&entry_id) else {
                 continue;
             };
-            let mut x = transcript_area.x.saturating_add(2);
             let y = transcript_area.y + (row - scroll) as u16;
+            let image_height = previews
+                .iter()
+                .map(|preview| preview.size().height.saturating_add(2))
+                .max()
+                .unwrap_or_default()
+                .min(transcript_area.bottom().saturating_sub(y));
+            let message_marker = Span::styled(
+                "▎",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+            for marker_offset in 0..image_height {
+                frame.render_widget(
+                    Paragraph::new(message_marker.clone()),
+                    Rect::new(transcript_area.x, y + marker_offset, 1, 1),
+                );
+            }
+            let mut x = transcript_area.x.saturating_add(2);
             for preview in previews {
                 let size = preview.size();
                 let width = size
@@ -1483,6 +1501,7 @@ mod tests {
             sent_preview_y > sent_message_y,
             "sent image should appear beneath its user message"
         );
+        assert_eq!(transcript_buffer[(0, sent_preview_y)].symbol(), "▎");
     }
 
     #[test]
