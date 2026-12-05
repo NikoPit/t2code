@@ -23,6 +23,7 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
+use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
@@ -46,6 +47,7 @@ struct Tui {
     harness_name: &'static str,
     threads: ThreadListView,
     conversation: ConversationView,
+    image_picker: Option<Picker>,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -58,6 +60,7 @@ impl Tui {
             harness_name,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
+            image_picker: None,
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -279,6 +282,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             ui.conversation.draw(
                 frame,
                 conversation,
+                ui.app.conversation().focused_id().expect("thread is open"),
                 location,
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
@@ -318,6 +322,13 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
             )?;
         }
         execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+        #[cfg(target_os = "macos")]
+        execute!(
+            std::io::stdout(),
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+            )
+        )?;
         run_terminal(&mut terminal, working_dir, harness).await
     }
     .await;
@@ -329,6 +340,11 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
         DisableBracketedPaste,
         DisableMouseCapture
     );
+    #[cfg(target_os = "macos")]
+    let _ = execute!(
+        std::io::stdout(),
+        crossterm::event::PopKeyboardEnhancementFlags
+    );
     ratatui::restore();
     result
 }
@@ -339,6 +355,9 @@ async fn run_terminal(
     harness: impl Harness,
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
+    ui.image_picker = Picker::from_query_stdio()
+        .ok()
+        .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
     ui.app.load_state(&harness)?;
     ui.threads.models.request_refresh();
     terminal.draw(|frame| draw(frame, &ui))?;

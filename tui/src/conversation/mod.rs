@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     path::Path,
     rc::Rc,
 };
@@ -10,9 +11,10 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
+use ratatui_image::{Image, protocol::Protocol};
 use ratatui_textarea::{CursorMove, TextArea};
-use t2code_app::conversation::{ThreadSession, TranscriptContent};
-use t2code_harness::{AgentStatus, HarnessThread, ModelSettings};
+use t2code_app::conversation::{SessionId, ThreadSession, TranscriptContent};
+use t2code_harness::{AgentStatus, HarnessThread, ModelSettings, PromptImage};
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
@@ -33,6 +35,10 @@ pub(super) struct ConversationLocation<'a> {
 pub(super) struct ConversationView {
     pub(super) input: RefCell<TextArea<'static>>,
     input_area: RefCell<Option<Rect>>,
+    pub(super) pending_images: Vec<PromptImage>,
+    pub(super) pending_image_previews: Vec<Protocol>,
+    pub(super) sent_image_previews: HashMap<SessionId, HashMap<String, Vec<Protocol>>>,
+    pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: Cell<usize>,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
@@ -59,6 +65,10 @@ impl Default for ConversationView {
         Self {
             input: RefCell::new(prompt_editor()),
             input_area: RefCell::new(None),
+            pending_images: Vec::new(),
+            pending_image_previews: Vec::new(),
+            sent_image_previews: HashMap::new(),
+            image_paste_error: None,
             history_scroll: Cell::new(0),
             full_activity_details: false,
             selection: RefCell::default(),
@@ -70,6 +80,14 @@ impl Default for ConversationView {
 }
 
 impl ConversationView {
+    fn image_preview_height(&self) -> u16 {
+        self.pending_image_previews
+            .iter()
+            .map(|preview| preview.size().height.saturating_add(2))
+            .max()
+            .unwrap_or_default()
+    }
+
     pub(super) fn invalidate_transcript_cache(&self) {
         self.transcript_cache.borrow_mut().dirty = true;
     }
@@ -78,6 +96,7 @@ impl ConversationView {
         &self,
         frame: &mut ratatui::Frame<'_>,
         conversation: &ThreadSession,
+        session_id: SessionId,
         location: ConversationLocation<'_>,
         spinner_frame: usize,
         quit_pending: bool,
@@ -93,7 +112,8 @@ impl ConversationView {
             .status
             .as_ref()
             .filter(|status| !matches!(status, AgentStatus::WaitingForApproval));
-        let status_height = u16::from(quit_pending || status.is_some());
+        let status_height =
+            u16::from(quit_pending || status.is_some() || self.image_paste_error.is_some());
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let command_input = self.input.borrow().lines().join("\n");
@@ -112,6 +132,7 @@ impl ConversationView {
             let input_height = wrapped_input_line_count(input.lines(), input_width)
                 .min(usize::from(u16::MAX - 2)) as u16;
             input_height
+                .saturating_add(self.image_preview_height())
                 .saturating_add(2)
                 .saturating_add(suggestion_height)
                 .min(max_composer_height)
@@ -127,9 +148,16 @@ impl ConversationView {
             ])
             .split(frame.area());
 
-        self.draw_transcript(frame, areas[0], conversation);
+        self.draw_transcript(
+            frame,
+            areas[0],
+            conversation,
+            self.sent_image_previews.get(&session_id),
+        );
         if quit_pending {
             super::status::draw_quit_confirmation(frame, areas[1]);
+        } else if let Some(error) = &self.image_paste_error {
+            super::status::draw_error(frame, areas[1], &format!("Image paste failed: {error}"));
         } else if let Some(status) = status {
             super::status::draw_run(frame, areas[1], status, spinner_frame);
         }
@@ -184,11 +212,37 @@ impl ConversationView {
                 horizontal: 0,
                 vertical: 1,
             });
+            let preview_height = self
+                .image_preview_height()
+                .min(input_area.height.saturating_sub(1));
+            if preview_height > 0 {
+                let mut preview_x = input_area.x.saturating_add(2);
+                for preview in &self.pending_image_previews {
+                    let size = preview.size();
+                    let width = size
+                        .width
+                        .saturating_add(2)
+                        .min(input_area.right().saturating_sub(preview_x));
+                    let height = size.height.saturating_add(2).min(preview_height);
+                    if width < 3 || height < 3 {
+                        break;
+                    }
+                    frame.render_widget(
+                        ratatui::widgets::Block::default().borders(ratatui::widgets::Borders::ALL),
+                        Rect::new(preview_x, input_area.y, width, height),
+                    );
+                    frame.render_widget(
+                        Image::new(preview),
+                        Rect::new(preview_x + 1, input_area.y + 1, width - 2, height - 2),
+                    );
+                    preview_x = preview_x.saturating_add(width.saturating_add(1));
+                }
+            }
             let editor_area = Rect::new(
                 input_area.x.saturating_add(2),
-                input_area.y,
+                input_area.y.saturating_add(preview_height),
                 input_area.width.saturating_sub(2),
-                input_area.height,
+                input_area.height.saturating_sub(preview_height),
             );
             let mut input = self.input.borrow_mut();
             let mut previous_area = self.input_area.borrow_mut();
@@ -233,7 +287,10 @@ impl ConversationView {
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
         conversation: &ThreadSession,
+        image_previews: Option<&HashMap<String, Vec<Protocol>>>,
     ) {
+        let empty_previews = HashMap::new();
+        let image_previews = image_previews.unwrap_or(&empty_previews);
         let key = (area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
         let previous_max_scroll = self
@@ -248,6 +305,7 @@ impl ConversationView {
                 conversation,
                 area.width,
                 self.full_activity_details,
+                image_previews,
                 if cache.key == Some(key) {
                     &cache.entries
                 } else {
@@ -285,10 +343,59 @@ impl ConversationView {
             .take(usize::from(area.height))
             .cloned()
             .collect::<Vec<_>>();
+        let image_rows = transcript_image_rows(&cache.entries, image_previews);
         drop(cache);
 
         frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
         selection.highlight(frame);
+        for (row, entry_id) in image_rows {
+            if row < scroll || row >= scroll + usize::from(area.height) {
+                continue;
+            }
+            let Some(previews) = image_previews.get(&entry_id) else {
+                continue;
+            };
+            let y = area.y + (row - scroll) as u16;
+            let image_height = previews
+                .iter()
+                .map(|preview| preview.size().height.saturating_add(2))
+                .max()
+                .unwrap_or_default()
+                .min(area.bottom().saturating_sub(y));
+            let marker_style = Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD);
+            for marker_offset in 0..image_height {
+                frame.render_widget(
+                    Paragraph::new(Span::styled("▎", marker_style)),
+                    Rect::new(area.x, y + marker_offset, 1, 1),
+                );
+            }
+            let mut x = area.x.saturating_add(2);
+            for preview in previews {
+                let size = preview.size();
+                let width = size
+                    .width
+                    .saturating_add(2)
+                    .min(area.right().saturating_sub(x));
+                let height = size
+                    .height
+                    .saturating_add(2)
+                    .min(area.bottom().saturating_sub(y));
+                if width < 3 || height < 3 {
+                    break;
+                }
+                frame.render_widget(
+                    ratatui::widgets::Block::default().borders(ratatui::widgets::Borders::ALL),
+                    Rect::new(x, y, width, height),
+                );
+                frame.render_widget(
+                    Image::new(preview),
+                    Rect::new(x + 1, y + 1, width - 2, height - 2),
+                );
+                x = x.saturating_add(width.saturating_add(1));
+            }
+        }
     }
 
     pub(super) fn link_at(&self, column: u16, row: u16) -> Option<String> {
@@ -320,6 +427,7 @@ fn render_transcript(
     conversation: &ThreadSession,
     width: u16,
     full_activity_details: bool,
+    image_previews: &HashMap<String, Vec<Protocol>>,
     cached: &[(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
@@ -347,8 +455,21 @@ fn render_transcript(
             continue;
         }
         let start = lines.len();
+        if matches!(entry.content, TranscriptContent::User { .. })
+            && let Some(previews) = image_previews.get(&entry.id)
+        {
+            let image_height = previews
+                .iter()
+                .map(|preview| preview.size().height.saturating_add(2))
+                .max()
+                .unwrap_or_default();
+            for _ in 0..image_height {
+                lines.push(Line::default());
+                content_starts.push(0);
+            }
+        }
         let (text, marker, text_style) = match &entry.content {
-            TranscriptContent::User { text } => (
+            TranscriptContent::User { text, .. } => (
                 text.as_str(),
                 Some((
                     "▎ ",
@@ -412,6 +533,25 @@ fn render_transcript(
         ));
     }
     (lines, content_starts, rendered_entries)
+}
+
+fn transcript_image_rows(
+    entries: &[(
+        t2code_app::conversation::TranscriptEntry,
+        Vec<Line<'static>>,
+        Vec<usize>,
+    )],
+    image_previews: &HashMap<String, Vec<Protocol>>,
+) -> Vec<(usize, String)> {
+    let mut row = 0;
+    let mut image_rows = Vec::new();
+    for (entry, lines, _) in entries {
+        if image_previews.contains_key(&entry.id) {
+            image_rows.push((row, entry.id.clone()));
+        }
+        row += lines.len();
+    }
+    image_rows
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
@@ -564,6 +704,7 @@ mod tests {
         apply_run_event, conversation_ui, dispatch, key, mouse_scroll, primary_text,
     };
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+    use image::ImageEncoder;
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_app::{
         conversation::{PendingFollowUp, TranscriptEntry},
@@ -571,10 +712,58 @@ mod tests {
     };
     use t2code_harness::{
         ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, ApprovalRequest,
-        FileChangeKind, HarnessError, RunEvent, RunHandle, RunOutcome, test_support::TestHarness,
+        FileChangeKind, HarnessError, PromptImage, RunEvent, RunHandle, RunOutcome,
+        test_support::TestHarness,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn saved_user_images_render_above_their_message_after_reopening() {
+        use ratatui_image::picker::{Picker, ProtocolType};
+
+        let mut ui = conversation_ui();
+        let pixels = image::RgbaImage::from_pixel(10, 20, image::Rgba([255, 0, 0, 255]));
+        let mut image_data = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut image_data)
+            .write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "user-image".to_owned(),
+                content: TranscriptContent::User {
+                    text: "inspect this".to_owned(),
+                    images: vec![PromptImage {
+                        mime_type: "image/png".to_owned(),
+                        data: image_data.into(),
+                    }],
+                },
+            });
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Iterm2);
+        ui.image_picker = Some(picker);
+        ui.open_conversation();
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let image_y = (0..20)
+            .find(|&y| buffer[(3, y)].symbol().contains("]1337;File=inline=1;"))
+            .expect("restored image is rendered");
+        let row_text = |y| (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        let message_y = (0..20)
+            .find(|&y| row_text(y).contains("inspect this"))
+            .expect("user message is rendered");
+        assert!(image_y < message_y);
+        assert_eq!(buffer[(0, image_y)].symbol(), "▎");
+    }
 
     #[tokio::test]
     async fn command_selection_menu_completes_input() {
@@ -644,6 +833,7 @@ mod tests {
             ui.app.conversation().focused_session().unwrap(),
             40,
             false,
+            &HashMap::new(),
             &[],
         );
         assert_eq!(content_starts[0], 2);
@@ -806,6 +996,7 @@ mod tests {
                 id: "user-1".to_owned(),
                 content: TranscriptContent::User {
                     text: "previous prompt".to_owned(),
+                    images: Vec::new(),
                 },
             });
 
@@ -840,6 +1031,7 @@ mod tests {
                 id: "user-1".to_owned(),
                 content: TranscriptContent::User {
                     text: "previous prompt".to_owned(),
+                    images: Vec::new(),
                 },
             });
         ui.conversation.input.get_mut().insert_str("draft line one");
@@ -1563,6 +1755,7 @@ mod tests {
                 id: "user".to_owned(),
                 content: TranscriptContent::User {
                     text: "inspect the project carefully\n\nkeep errors".to_owned(),
+                    images: Vec::new(),
                 },
             },
             TranscriptEntry {
@@ -1606,7 +1799,11 @@ mod tests {
     async fn submitting_during_an_active_run_keeps_the_draft_and_scroll_position() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        assert!(ui.app.submit_prompt("first".to_owned(), &harness).await);
+        assert!(
+            ui.app
+                .submit_prompt("first".to_owned(), Vec::new(), &harness)
+                .await
+        );
         ui.conversation.input.get_mut().insert_str("next prompt");
         ui.conversation.history_scroll.set(5);
 
@@ -1712,6 +1909,7 @@ mod tests {
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please check this".to_owned(),
+                images: Vec::new(),
                 error: Some("turn already completed".to_owned()),
             });
 
@@ -1748,6 +1946,7 @@ mod tests {
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please check this".to_owned(),
+                images: Vec::new(),
                 error: None,
             });
 

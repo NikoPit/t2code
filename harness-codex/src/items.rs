@@ -1,6 +1,9 @@
-use codex_codes::{ThreadItem, ThreadItemPayload, UserInput};
+use codex_codes::{ThreadItem, ThreadItemPayload, UserInput, UserInputImageReference};
 
-use t2code_harness::{AgentActivity, AgentActivityKind, ThreadMessage, ThreadMessageContent};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use t2code_harness::{
+    AgentActivity, AgentActivityKind, PromptImage, ThreadMessage, ThreadMessageContent,
+};
 
 use super::activity::{
     command_status, display_command, file_change_activities, mcp_output, mcp_status,
@@ -11,14 +14,15 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
     let (id, content) = match item.payload {
         ThreadItemPayload::UserMessage { id, content, .. } => {
             let text = content
-                .into_iter()
+                .iter()
                 .filter_map(|part| match part {
-                    UserInput::Text { text, .. } => Some(text),
+                    UserInput::Text { text, .. } => Some(text.as_str()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
                 .join("");
-            (id, ThreadMessageContent::User { text })
+            let images = content.iter().filter_map(user_input_image).collect();
+            (id, ThreadMessageContent::User { text, images })
         }
         ThreadItemPayload::AgentMessage { id, text, .. } => {
             (id, ThreadMessageContent::Assistant { text })
@@ -97,9 +101,8 @@ pub(super) fn normalize_history_item(item: ThreadItem) -> Vec<ThreadMessage> {
 
 fn message_is_empty(message: &ThreadMessage) -> bool {
     match &message.content {
-        ThreadMessageContent::User { text } | ThreadMessageContent::Assistant { text } => {
-            text.is_empty()
-        }
+        ThreadMessageContent::User { text, images } => text.is_empty() && images.is_empty(),
+        ThreadMessageContent::Assistant { text } => text.is_empty(),
         ThreadMessageContent::Activity(activity) => match &activity.kind {
             AgentActivityKind::CommandExecution {
                 command, output, ..
@@ -110,5 +113,45 @@ fn message_is_empty(message: &ThreadMessage) -> bool {
                 input.is_null() && output.as_deref().unwrap_or_default().is_empty()
             }
         },
+    }
+}
+
+fn user_input_image(input: &UserInput) -> Option<PromptImage> {
+    let (mime_type, data) = match input {
+        UserInput::Image {
+            image: UserInputImageReference::Inline { url },
+            ..
+        } => {
+            let (metadata, encoded) = url.strip_prefix("data:")?.split_once(",")?;
+            if !metadata.ends_with(";base64") {
+                return None;
+            }
+            let mime_type = metadata.strip_suffix(";base64")?;
+            (mime_type, BASE64_STANDARD.decode(encoded).ok()?)
+        }
+        UserInput::LocalImage { path, .. } => {
+            let mime_type = mime_type_for_path(path)?;
+            (mime_type, std::fs::read(path).ok()?)
+        }
+        _ => return None,
+    };
+    Some(PromptImage {
+        mime_type: mime_type.to_owned(),
+        data: data.into(),
+    })
+}
+
+fn mime_type_for_path(path: &str) -> Option<&'static str> {
+    match std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
     }
 }

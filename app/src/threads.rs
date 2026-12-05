@@ -428,7 +428,10 @@ mod tests {
             app.set_new_thread_settings(settings.clone());
             app.create_thread(&harness).await.unwrap();
             app.set_new_thread_settings(t2code_harness::ModelSettings::default());
-            assert!(app.submit_prompt("work".to_owned(), &harness).await);
+            assert!(
+                app.submit_prompt("work".to_owned(), Vec::new(), &harness)
+                    .await
+            );
             assert_eq!(
                 harness.created_settings.lock().unwrap().as_slice(),
                 std::slice::from_ref(&settings)
@@ -451,7 +454,10 @@ mod tests {
             harness.created_working_dirs.lock().unwrap().as_slice(),
             std::slice::from_ref(worktree)
         );
-        assert!(app.submit_prompt("work".to_owned(), &harness).await);
+        assert!(
+            app.submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+        );
         assert_eq!(
             harness.started_working_dirs.lock().unwrap().as_slice(),
             std::slice::from_ref(worktree)
@@ -558,8 +564,12 @@ mod tests {
         assert_eq!(app.threads.items, [created]);
 
         assert!(
-            app.submit_prompt("  first message\nmore text  ".to_owned(), &harness)
-                .await
+            app.submit_prompt(
+                "  first message\nmore text  ".to_owned(),
+                Vec::new(),
+                &harness
+            )
+            .await
         );
         assert_eq!(app.threads.items[0].preview, "first message");
         for _ in 0..2 {
@@ -674,6 +684,7 @@ mod tests {
                 id: "saved-message".to_owned(),
                 content: t2code_harness::ThreadMessageContent::User {
                     text: "keep this".to_owned(),
+                    images: Vec::new(),
                 },
             }],
         );
