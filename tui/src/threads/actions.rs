@@ -1,8 +1,10 @@
-use std::{future::Future, time::Duration};
+use std::{collections::VecDeque, future::Future, time::Duration};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
+use futures_util::{Stream, StreamExt};
 use ratatui::backend::Backend;
 use t2code_harness::{Harness, HarnessThread};
+use tokio::time::{Instant, MissedTickBehavior};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
@@ -112,23 +114,33 @@ impl Tui {
         }
     }
 
-    pub(crate) async fn execute_thread_action<B, H>(
+    /// Returns `true` to continue the event loop, or `false` when the user confirms
+    /// quitting during a pending operation. Backend failures are displayed in the UI.
+    pub(crate) async fn execute_thread_action<B, H, S>(
         &mut self,
         action: ThreadAction,
         harness: &H,
         terminal: &mut ratatui::Terminal<B>,
-    ) -> anyhow::Result<()>
+        input_events: &mut S,
+        pending_events: &mut VecDeque<Event>,
+    ) -> anyhow::Result<bool>
     where
         B: Backend,
         H: Harness,
+        S: Stream<Item = std::io::Result<Event>> + Unpin,
     {
         match action {
             ThreadAction::Create => {
                 if self.threads.models.loading {
-                    return Ok(());
+                    return Ok(true);
                 }
                 let future = self.app.prepare_thread_creation(harness);
-                let result = self.wait_for_future_with_redraw(terminal, future).await?;
+                let Some(result) = self
+                    .wait_for_future_with_redraw(terminal, future, input_events, pending_events)
+                    .await?
+                else {
+                    return Ok(false);
+                };
                 if self.app.apply_thread_creation_result(result).is_ok() {
                     self.open_conversation();
                 }
@@ -140,17 +152,23 @@ impl Tui {
                     .prepare_thread_open(&thread, format!("Opening {name}"))
                 {
                     self.open_conversation();
-                    return Ok(());
+                    return Ok(true);
                 }
                 let working_dir = thread
                     .working_dir
                     .clone()
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
                 let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.load_thread(&working_dir, &thread.id).await
-                    })
+                    .wait_for_future_with_redraw(
+                        terminal,
+                        async { harness.load_thread(&working_dir, &thread.id).await },
+                        input_events,
+                        pending_events,
+                    )
                     .await?;
+                let Some(result) = result else {
+                    return Ok(false);
+                };
                 if self.app.apply_thread_open_result(thread, result).is_ok() {
                     self.open_conversation();
                 }
@@ -171,10 +189,16 @@ impl Tui {
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
                 let thread_id = thread.id.clone();
                 let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.delete_thread(&working_dir, &thread_id).await
-                    })
+                    .wait_for_future_with_redraw(
+                        terminal,
+                        async { harness.delete_thread(&working_dir, &thread_id).await },
+                        input_events,
+                        pending_events,
+                    )
                     .await?;
+                let Some(result) = result else {
+                    return Ok(false);
+                };
                 let result = self.app.apply_thread_deletion_result(&thread, result);
                 if result.is_ok() {
                     self.threads.selected = self
@@ -192,34 +216,54 @@ impl Tui {
                     .await;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    pub(crate) async fn wait_for_future_with_redraw<B, F, O>(
+    pub(crate) async fn wait_for_future_with_redraw<B, F, O, S>(
         &mut self,
         terminal: &mut ratatui::Terminal<B>,
         future: F,
-    ) -> anyhow::Result<O>
+        input_events: &mut S,
+        pending_events: &mut VecDeque<Event>,
+    ) -> anyhow::Result<Option<O>>
     where
         B: Backend,
         F: Future<Output = O>,
+        S: Stream<Item = std::io::Result<Event>> + Unpin,
     {
         let mut future = Box::pin(future);
-        tokio::select! {
-            result = &mut future => Ok(result),
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {
-                loop {
-                    terminal
-                        .draw(|frame| super::super::draw(frame, self))
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    tokio::select! {
-                        result = &mut future => return Ok(result),
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                            self.spinner_frame = self.spinner_frame.wrapping_add(1);
+        let mut redraw_ticks = tokio::time::interval_at(
+            Instant::now() + Duration::from_millis(150),
+            Duration::from_millis(100),
+        );
+        redraw_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                result = &mut future => return Ok(Some(result)),
+                event = input_events.next() => {
+                    let event = event
+                        .ok_or_else(|| anyhow::anyhow!("terminal input stream closed"))??;
+                    self.reset_quit_on_input(&event);
+                    if super::super::is_quit_key(&event) {
+                        if self.confirm_quit().is_break() {
+                            return Ok(None);
                         }
+                    } else {
+                        pending_events.push_back(event);
                     }
+                },
+                _ = async {
+                    tokio::time::sleep_until(self.quit_deadline.expect("quit confirmation is pending")).await;
+                }, if self.quit_deadline.is_some() => {
+                    self.quit_deadline = None;
+                },
+                _ = redraw_ticks.tick() => {
+                    self.spinner_frame = self.spinner_frame.wrapping_add(1);
                 }
             }
+            terminal
+                .draw(|frame| super::super::draw(frame, self))
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
     }
 
