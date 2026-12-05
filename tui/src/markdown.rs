@@ -4,6 +4,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::Line,
 };
+use std::ops::Range;
 use tui_markdown::{Options, StyleSheet};
 use unicode_width::UnicodeWidthChar;
 
@@ -42,21 +43,29 @@ impl StyleSheet for CodexStyle {
 
 #[cfg(test)]
 pub(crate) fn render(text: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
-    render_with_continuations(text, width, marker_style).0
+    render_with_source_ranges(text, width, marker_style).0
 }
 
-pub(crate) fn render_with_continuations(
+pub(crate) fn render_with_source_ranges(
     text: &str,
     width: u16,
     marker_style: Style,
-) -> (Vec<Line<'static>>, Vec<bool>) {
+) -> (Vec<Line<'static>>, Vec<Range<usize>>, String) {
     let text = strip_ansi_escapes::strip_str(text);
     let options = Options::new(CodexStyle).table_width(width.saturating_sub(2));
     let markdown = tui_markdown::from_str_with_options(&text, &options);
     let mut lines = Vec::new();
-    let mut continuations = Vec::new();
+    let mut source_ranges = Vec::new();
+    let mut logical_text = String::new();
 
-    for source_line in markdown.lines {
+    for (line_index, source_line) in markdown.lines.into_iter().enumerate() {
+        if line_index > 0 {
+            logical_text.push('\n');
+        }
+        let source_text = source_line.to_string();
+        let source_start = logical_text.len();
+        logical_text.push_str(&source_text);
+        let mut source_cursor = 0;
         let first_message_line = lines.is_empty();
         let wrapped = wrap_styled_line(
             &source_line,
@@ -64,11 +73,20 @@ pub(crate) fn render_with_continuations(
             first_message_line,
             (ASSISTANT_MARKER, marker_style),
         );
-        continuations.extend((0..wrapped.len()).map(|index| index > 0));
+        for line in &wrapped {
+            let rendered = line.to_string();
+            let content = rendered.get(2..).unwrap_or_default();
+            let found = source_text[source_cursor..]
+                .find(content)
+                .map_or(source_cursor, |offset| source_cursor + offset);
+            let end = found + content.len();
+            source_ranges.push(source_start + found..source_start + end);
+            source_cursor = end;
+        }
         lines.extend(wrapped);
     }
 
-    (lines, continuations)
+    (lines, source_ranges, logical_text)
 }
 
 pub(crate) fn link_at(text: &str, line: &Line<'_>, column: u16) -> Option<String> {

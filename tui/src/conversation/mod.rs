@@ -47,12 +47,14 @@ struct TranscriptRenderCache {
     dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
-    continuations: Rc<[bool]>,
+    source_text: Rc<str>,
+    source_ranges: Rc<[Option<std::ops::Range<usize>>]>,
     entries: Vec<(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
-        Vec<bool>,
+        Vec<Option<std::ops::Range<usize>>>,
+        String,
     )>,
 }
 
@@ -242,7 +244,7 @@ impl ConversationView {
             || cache.dirty
             || cache.entries.len() != conversation.transcript.len()
         {
-            let (lines, content_starts, continuations, entries) = render_transcript(
+            let (lines, content_starts, source_text, source_ranges, entries) = render_transcript(
                 conversation,
                 area.width,
                 self.full_activity_details,
@@ -254,7 +256,8 @@ impl ConversationView {
             );
             cache.lines = Rc::from(lines);
             cache.content_starts = Rc::from(content_starts);
-            cache.continuations = Rc::from(continuations);
+            cache.source_text = Rc::from(source_text);
+            cache.source_ranges = Rc::from(source_ranges);
             cache.entries = entries;
             cache.key = Some(key);
             cache.dirty = false;
@@ -264,7 +267,8 @@ impl ConversationView {
         let scroll = selection.update_rendered(
             Rc::clone(&cache.lines),
             Rc::clone(&cache.content_starts),
-            Rc::clone(&cache.continuations),
+            Rc::clone(&cache.source_text),
+            Rc::clone(&cache.source_ranges),
             area,
             self.history_scroll,
         );
@@ -290,7 +294,7 @@ impl ConversationView {
         let line_index = usize::from(scroll + row.saturating_sub(area.y));
         let cache = self.transcript_cache.borrow();
         let mut entry_start = 0;
-        for (entry, lines, _, _) in &cache.entries {
+        for (entry, lines, _, _, _) in &cache.entries {
             let entry_end = entry_start + lines.len();
             if (entry_start..entry_end).contains(&line_index)
                 && let TranscriptContent::Assistant { text } = &entry.content
@@ -315,35 +319,54 @@ fn render_transcript(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
-        Vec<bool>,
+        Vec<Option<std::ops::Range<usize>>>,
+        String,
     )],
 ) -> (
     Vec<Line<'static>>,
     Vec<usize>,
-    Vec<bool>,
+    String,
+    Vec<Option<std::ops::Range<usize>>>,
     Vec<(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
-        Vec<bool>,
+        Vec<Option<std::ops::Range<usize>>>,
+        String,
     )>,
 ) {
     let mut lines = Vec::new();
     let mut content_starts = Vec::new();
-    let mut continuations = Vec::new();
+    let mut source_ranges = Vec::new();
+    let mut source_text = String::new();
     let mut rendered_entries = Vec::with_capacity(conversation.transcript.len());
     for entry in &conversation.transcript {
-        if let Some((_, cached_lines, cached_starts, cached_continuations)) =
-            cached.iter().find(|(old, _, _, _)| old == entry)
+        if let Some((_, cached_lines, cached_starts, cached_ranges, cached_text)) =
+            cached.iter().find(|(old, _, _, _, _)| old == entry)
         {
+            let source_base = if cached_text.is_empty() {
+                source_text.len()
+            } else {
+                if !source_text.is_empty() {
+                    source_text.push_str("\n\n");
+                }
+                let base = source_text.len();
+                source_text.push_str(cached_text);
+                base
+            };
             lines.extend(cached_lines.iter().cloned());
             content_starts.extend(cached_starts.iter().copied());
-            continuations.extend(cached_continuations.iter().copied());
+            source_ranges.extend(cached_ranges.iter().map(|range| {
+                range
+                    .as_ref()
+                    .map(|range| source_base + range.start..source_base + range.end)
+            }));
             rendered_entries.push((
                 entry.clone(),
                 cached_lines.clone(),
                 cached_starts.clone(),
-                cached_continuations.clone(),
+                cached_ranges.clone(),
+                cached_text.clone(),
             ));
             continue;
         }
@@ -360,22 +383,40 @@ fn render_transcript(
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             TranscriptContent::Assistant { text } => {
-                let (rendered, wrapped) = super::markdown::render_with_continuations(
-                    text,
-                    width,
-                    Style::default().fg(Color::White),
-                );
+                let (rendered, local_ranges, logical_text) =
+                    super::markdown::render_with_source_ranges(
+                        text,
+                        width,
+                        Style::default().fg(Color::White),
+                    );
+                if !source_text.is_empty() {
+                    source_text.push_str("\n\n");
+                }
+                let source_base = source_text.len();
+                source_text.push_str(&logical_text);
                 lines.extend(rendered);
                 content_starts.resize(lines.len(), 2);
-                continuations.extend(wrapped);
+                source_ranges.extend(
+                    local_ranges
+                        .iter()
+                        .map(|range| Some(source_base + range.start..source_base + range.end)),
+                );
                 lines.push(Line::default());
                 content_starts.push(0);
-                continuations.push(false);
+                source_ranges.push(None);
                 rendered_entries.push((
                     entry.clone(),
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
-                    continuations[start..].to_vec(),
+                    source_ranges[start..]
+                        .iter()
+                        .map(|range| {
+                            range
+                                .as_ref()
+                                .map(|range| range.start - source_base..range.end - source_base)
+                        })
+                        .collect(),
+                    logical_text,
                 ));
                 continue;
             }
@@ -383,15 +424,16 @@ fn render_transcript(
             TranscriptContent::Activity(activity) => {
                 lines.extend(render_activity(activity, width, full_activity_details));
                 content_starts.resize(lines.len(), 2);
-                continuations.resize(lines.len(), false);
+                source_ranges.resize(lines.len(), None);
                 lines.push(Line::default());
                 content_starts.push(0);
-                continuations.push(false);
+                source_ranges.push(None);
                 rendered_entries.push((
                     entry.clone(),
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
-                    continuations[start..].to_vec(),
+                    source_ranges[start..].to_vec(),
+                    String::new(),
                 ));
                 continue;
             }
@@ -409,20 +451,27 @@ fn render_transcript(
                 spans.push(Span::styled(content.to_owned(), text_style));
                 lines.push(Line::from(spans));
                 content_starts.push(UnicodeWidthStr::width(indent));
-                continuations.push(false);
+                source_ranges.push(None);
             }
         }
         lines.push(Line::default());
         content_starts.push(0);
-        continuations.push(false);
+        source_ranges.push(None);
         rendered_entries.push((
             entry.clone(),
             lines[start..].to_vec(),
             content_starts[start..].to_vec(),
-            continuations[start..].to_vec(),
+            source_ranges[start..].to_vec(),
+            String::new(),
         ));
     }
-    (lines, content_starts, continuations, rendered_entries)
+    (
+        lines,
+        content_starts,
+        source_text,
+        source_ranges,
+        rendered_entries,
+    )
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
@@ -651,7 +700,7 @@ mod tests {
                 id: "activity-1".to_owned(),
                 content: TranscriptContent::Activity(command_activity("echo hello")),
             });
-        let (lines, content_starts, continuations, _) = render_transcript(
+        let (lines, content_starts, source_text, source_ranges, _) = render_transcript(
             ui.app.conversation().focused_session().unwrap(),
             40,
             false,
@@ -663,7 +712,8 @@ mod tests {
         selection.update_rendered(
             Rc::from(lines),
             Rc::from(content_starts),
-            Rc::from(continuations),
+            Rc::from(source_text),
+            Rc::from(source_ranges),
             ratatui::layout::Rect::new(0, 0, 40, 10),
             0,
         );

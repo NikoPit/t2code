@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::rc::Rc;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -15,7 +16,8 @@ struct Position {
 pub(super) struct Selection {
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
-    continuations: Rc<[bool]>,
+    source_text: Rc<str>,
+    source_ranges: Rc<[Option<Range<usize>>]>,
     area: Rect,
     scroll: usize,
     anchor: Option<Position>,
@@ -41,11 +43,6 @@ impl Selection {
         self.content_starts = Rc::from(content_starts);
     }
 
-    #[cfg(test)]
-    pub(super) fn set_continuations(&mut self, continuations: Vec<bool>) {
-        self.continuations = Rc::from(continuations);
-    }
-
     /// Keep document coordinates stable while output arrives or the viewport scrolls.
     #[cfg(test)]
     pub(super) fn update(&mut self, lines: &[Line<'_>], area: Rect, history_scroll: u16) -> u16 {
@@ -55,11 +52,12 @@ impl Selection {
                 .map(|line| Line::from(line.to_string()))
                 .collect::<Vec<_>>(),
         );
-        let continuations = Rc::from(vec![false; lines.len()]);
+        let source_ranges = Rc::from(vec![None; lines.len()]);
         self.update_rendered(
             lines,
             Rc::clone(&self.content_starts),
-            continuations,
+            Rc::from(""),
+            source_ranges,
             area,
             history_scroll,
         )
@@ -69,7 +67,8 @@ impl Selection {
         &mut self,
         lines: Rc<[Line<'static>]>,
         content_starts: Rc<[usize]>,
-        continuations: Rc<[bool]>,
+        source_text: Rc<str>,
+        source_ranges: Rc<[Option<Range<usize>>]>,
         area: Rect,
         history_scroll: u16,
     ) -> u16 {
@@ -90,7 +89,8 @@ impl Selection {
         self.scroll = scroll.min(max_scroll).min(usize::from(u16::MAX));
         self.lines = lines;
         self.content_starts = content_starts;
-        self.continuations = continuations;
+        self.source_text = source_text;
+        self.source_ranges = source_ranges;
         self.area = area;
         if self.dragging
             && let Some((x, y)) = self.pointer
@@ -181,6 +181,12 @@ impl Selection {
         if start == end {
             return None;
         }
+        if let Some((source_start, source_end)) = self.source_selection(start.row, end.row)
+            && let Some(text) = self.source_text.get(source_start..source_end)
+            && !text.trim().is_empty()
+        {
+            return Some(text.to_owned());
+        }
         let mut selected: Vec<String> = Vec::new();
         for row in start.row..=end.row {
             let (left, right) = self.columns(row)?;
@@ -200,18 +206,58 @@ impl Selection {
                     break;
                 }
             }
-            let text = text.trim_end().to_owned();
-            if self.continuations.get(row).copied().unwrap_or(false)
-                && let Some(previous) = selected.last_mut()
-            {
-                previous.push(' ');
-                previous.push_str(&text);
-            } else {
-                selected.push(text);
-            }
+            selected.push(text.trim_end().to_owned());
         }
         let text = selected.join("\n");
         (!text.trim().is_empty()).then_some(text)
+    }
+
+    fn source_selection(&self, start_row: usize, end_row: usize) -> Option<(usize, usize)> {
+        let mut selected_start = None;
+        let mut selected_end = 0;
+        for row in start_row..=end_row {
+            let source = self.source_ranges.get(row)?.as_ref();
+            let (left, right) = self.columns(row)?;
+            let line = self.lines.get(row)?.to_string();
+            let mut column = 0;
+            let mut byte = 0;
+            let mut row_start = None;
+            let mut row_end = 0;
+            let mut selected_text = String::new();
+            for grapheme in line.graphemes(true) {
+                let width = grapheme.width();
+                if column < right
+                    && column + width > left
+                    && column >= self.content_starts.get(row).copied().unwrap_or(0)
+                {
+                    row_start.get_or_insert(byte);
+                    row_end = byte + grapheme.len();
+                    selected_text.push_str(grapheme);
+                }
+                column += width;
+                byte += grapheme.len();
+                if column >= usize::from(self.area.width) {
+                    break;
+                }
+            }
+            let Some(row_start) = row_start else {
+                continue;
+            };
+            let source = source?;
+            let prefix_bytes = ["• ", "▎ "]
+                .into_iter()
+                .find(|prefix| line.starts_with(prefix))
+                .map_or_else(|| usize::from(line.starts_with("  ")) * 2, str::len);
+            let mapped = source.start + row_start.saturating_sub(prefix_bytes)
+                ..source.start + row_end.saturating_sub(prefix_bytes);
+            if self.source_text.get(mapped.clone())? != selected_text {
+                return None;
+            }
+            selected_start =
+                Some(selected_start.map_or(mapped.start, |value: usize| value.min(mapped.start)));
+            selected_end = selected_end.max(mapped.end);
+        }
+        selected_start.map(|start| (start, selected_end))
     }
 
     pub(super) fn highlight(&self, frame: &mut ratatui::Frame<'_>) {
@@ -290,15 +336,44 @@ mod tests {
     }
 
     #[test]
-    fn copied_wrapped_assistant_text_joins_visual_continuations() {
+    fn copied_wrapped_assistant_text_uses_source_ranges() {
         let mut selection = Selection::default();
         let lines = vec![Line::from("• a long"), Line::from("  agent response")];
         let area = Rect::new(0, 0, 20, 2);
-        selection.update(&lines, area, 0);
-        selection.set_content_starts(vec![2, 2]);
-        selection.set_continuations(vec![false, true]);
+        selection.update_rendered(
+            Rc::from(lines),
+            Rc::from(vec![2, 2]),
+            Rc::from("a long agent response"),
+            Rc::from(vec![Some(0..6), Some(7..21)]),
+            area,
+            0,
+        );
         drag(&mut selection, (0, 0), (16, 1));
+        assert_eq!(selection.source_selection(0, 1), Some((0, 21)));
         assert_eq!(selection.text().as_deref(), Some("a long agent response"));
+    }
+
+    #[test]
+    fn copied_long_tokens_keep_their_source_text_across_visual_wraps() {
+        for source in ["abcdefghijklmno", "one two three four"] {
+            let (lines, source_ranges, source_text) = crate::markdown::render_with_source_ranges(
+                source,
+                10,
+                ratatui::style::Style::default(),
+            );
+            let area = Rect::new(0, 0, 10, lines.len() as u16);
+            let mut selection = Selection::default();
+            selection.update_rendered(
+                Rc::from(lines.clone()),
+                Rc::from(vec![2; lines.len()]),
+                Rc::from(source_text),
+                Rc::from(source_ranges.into_iter().map(Some).collect::<Vec<_>>()),
+                area,
+                0,
+            );
+            drag(&mut selection, (0, 0), (9, lines.len() as u16 - 1));
+            assert_eq!(selection.text().as_deref(), Some(source));
+        }
     }
 
     #[test]
