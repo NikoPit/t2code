@@ -319,6 +319,13 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     let result = async {
         execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+        #[cfg(target_os = "macos")]
+        execute!(
+            std::io::stdout(),
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+            )
+        )?;
         run_terminal(&mut terminal, working_dir, harness).await
     }
     .await;
@@ -326,6 +333,11 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
         std::io::stdout(),
         DisableBracketedPaste,
         DisableMouseCapture
+    );
+    #[cfg(target_os = "macos")]
+    let _ = execute!(
+        std::io::stdout(),
+        crossterm::event::PopKeyboardEnhancementFlags
     );
     ratatui::restore();
     result
