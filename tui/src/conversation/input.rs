@@ -282,15 +282,36 @@ impl Tui {
     async fn submit_prompt(&mut self, harness: &impl Harness) {
         let prompt = self.conversation.input.lines().join("\n");
         let images = std::mem::take(&mut self.conversation.pending_images);
+        let session = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open");
+        let is_follow_up = session.active_run.is_some();
+        let transcript_len = session.transcript.len();
         if self
             .app
             .submit_prompt(prompt, images.clone(), harness)
             .await
         {
+            let image_entry_id = if is_follow_up {
+                self.app
+                    .conversation()
+                    .focused_session()
+                    .and_then(|session| session.pending_follow_ups.last())
+                    .map(|follow_up| format!("accepted-{}", follow_up.id))
+            } else {
+                Some(format!("local-user-{transcript_len}"))
+            };
+            if let Some(image_entry_id) = image_entry_id
+                && !self.conversation.pending_image_previews.is_empty()
+            {
+                self.conversation.sent_image_previews.insert(
+                    image_entry_id,
+                    std::mem::take(&mut self.conversation.pending_image_previews),
+                );
+            }
             self.conversation.invalidate_transcript_cache();
-            self.conversation
-                .sent_image_previews
-                .append(&mut self.conversation.pending_image_previews);
             self.conversation.clear_prompt();
         } else {
             self.conversation.pending_images = images;

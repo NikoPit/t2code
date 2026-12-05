@@ -1,4 +1,4 @@
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc};
 
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
@@ -31,7 +31,7 @@ pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
     pub(super) pending_images: Vec<PromptImage>,
     pub(super) pending_image_previews: Vec<Protocol>,
-    pub(super) sent_image_previews: Vec<Protocol>,
+    pub(super) sent_image_previews: HashMap<String, Vec<Protocol>>,
     pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
@@ -61,7 +61,7 @@ impl Default for ConversationView {
             input: prompt_editor(),
             pending_images: Vec::new(),
             pending_image_previews: Vec::new(),
-            sent_image_previews: Vec::new(),
+            sent_image_previews: HashMap::new(),
             image_paste_error: None,
             history_scroll: 0,
             full_activity_details: false,
@@ -233,22 +233,7 @@ impl ConversationView {
         area: Rect,
         conversation: &ThreadSession,
     ) {
-        let sent_preview_height = if self.sent_image_previews.is_empty() {
-            0
-        } else {
-            self.sent_image_previews
-                .iter()
-                .map(|image| image.size().height.saturating_add(2))
-                .max()
-                .unwrap_or_default()
-                .min(area.height.saturating_sub(1))
-        };
-        let transcript_area = Rect::new(
-            area.x,
-            area.y,
-            area.width,
-            area.height.saturating_sub(sent_preview_height),
-        );
+        let transcript_area = area;
         let key = (transcript_area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
         if cache.key != Some(key)
@@ -259,7 +244,8 @@ impl ConversationView {
                 conversation,
                 transcript_area.width,
                 self.full_activity_details,
-                if cache.key == Some(key) {
+                &self.sent_image_previews,
+                if cache.key == Some(key) && !cache.dirty {
                     &cache.entries
                 } else {
                     &[]
@@ -286,18 +272,31 @@ impl ConversationView {
             .take(usize::from(transcript_area.height))
             .cloned()
             .collect::<Vec<_>>();
+        let image_rows = transcript_image_rows(&cache.entries, &self.sent_image_previews);
         drop(cache);
 
         frame.render_widget(Paragraph::new(Text::from(visible_lines)), transcript_area);
         selection.highlight(frame);
-        if sent_preview_height > 0 {
-            let mut x = area.x.saturating_add(2);
-            let y = area.bottom().saturating_sub(sent_preview_height);
-            for preview in &self.sent_image_previews {
+        for (row, entry_id) in image_rows {
+            let scroll = usize::from(scroll);
+            if row < scroll || row >= scroll + usize::from(transcript_area.height) {
+                continue;
+            }
+            let Some(previews) = self.sent_image_previews.get(&entry_id) else {
+                continue;
+            };
+            let mut x = transcript_area.x.saturating_add(2);
+            let y = transcript_area.y + (row - scroll) as u16;
+            for preview in previews {
                 let size = preview.size();
-                let panel_width = size.width.saturating_add(2);
-                let width = panel_width.min(area.right().saturating_sub(x));
-                let height = size.height.saturating_add(2).min(sent_preview_height);
+                let width = size
+                    .width
+                    .saturating_add(2)
+                    .min(transcript_area.right().saturating_sub(x));
+                let height = size
+                    .height
+                    .saturating_add(2)
+                    .min(transcript_area.bottom().saturating_sub(y));
                 if width < 3 || height < 3 {
                     break;
                 }
@@ -319,6 +318,7 @@ fn render_transcript(
     conversation: &ThreadSession,
     width: u16,
     full_activity_details: bool,
+    image_previews: &HashMap<String, Vec<Protocol>>,
     cached: &[(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
@@ -404,6 +404,19 @@ fn render_transcript(
         }
         lines.push(Line::default());
         content_starts.push(0);
+        if matches!(entry.content, TranscriptContent::User { .. })
+            && let Some(previews) = image_previews.get(&entry.id)
+        {
+            let image_height = previews
+                .iter()
+                .map(|preview| preview.size().height.saturating_add(2))
+                .max()
+                .unwrap_or_default();
+            for _ in 0..image_height {
+                lines.push(Line::default());
+                content_starts.push(0);
+            }
+        }
         rendered_entries.push((
             entry.clone(),
             lines[start..].to_vec(),
@@ -411,6 +424,33 @@ fn render_transcript(
         ));
     }
     (lines, content_starts, rendered_entries)
+}
+
+fn transcript_image_rows(
+    entries: &[(
+        t2code_app::conversation::TranscriptEntry,
+        Vec<Line<'static>>,
+        Vec<usize>,
+    )],
+    image_previews: &HashMap<String, Vec<Protocol>>,
+) -> Vec<(usize, String)> {
+    let mut row = 0;
+    let mut image_rows = Vec::new();
+    for (entry, lines, _) in entries {
+        if let Some(previews) = image_previews.get(&entry.id) {
+            let image_height = previews
+                .iter()
+                .map(|preview| preview.size().height.saturating_add(2))
+                .max()
+                .unwrap_or_default() as usize;
+            image_rows.push((
+                row + lines.len().saturating_sub(image_height),
+                entry.id.clone(),
+            ));
+        }
+        row += lines.len();
+    }
+    image_rows
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
@@ -1409,18 +1449,39 @@ mod tests {
             .find(|&y| buffer[(0, y)].symbol() == "›")
             .expect("prompt is below the preview");
         assert_eq!(prompt_y, preview_y + 3);
-        ui.conversation
-            .sent_image_previews
-            .append(&mut ui.conversation.pending_image_previews);
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "local-user-0".to_owned(),
+                content: TranscriptContent::User {
+                    text: "sent image".to_owned(),
+                },
+            });
+        ui.conversation.sent_image_previews.insert(
+            "local-user-0".to_owned(),
+            std::mem::take(&mut ui.conversation.pending_image_previews),
+        );
+        ui.conversation.invalidate_transcript_cache();
         ui.conversation.clear_prompt();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let mut transcript_terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        transcript_terminal
+            .draw(|frame| crate::draw(frame, &ui))
+            .unwrap();
+        let transcript_buffer = transcript_terminal.backend().buffer();
+        let sent_message_y = (0..20)
+            .find(|&y| transcript_buffer[(0, y)].symbol() == "▎")
+            .expect("submitted user message is rendered");
+        let sent_preview_y = (0..20)
+            .find(|&y| {
+                transcript_buffer[(3, y)]
+                    .symbol()
+                    .contains("]1337;File=inline=1;")
+            })
+            .expect("sent image is rendered in the transcript");
         assert!(
-            terminal
-                .backend()
-                .buffer()
-                .content
-                .iter()
-                .any(|cell| { cell.symbol().contains("]1337;File=inline=1;") })
+            sent_preview_y > sent_message_y,
+            "sent image should appear beneath its user message"
         );
     }
 
