@@ -525,9 +525,9 @@ fn draw_footer(
     crate::footer::draw(
         frame,
         Rect::new(
-            area.x.saturating_add(1),
+            area.x.saturating_add(2),
             area.y,
-            area.width.saturating_sub(1),
+            area.width.saturating_sub(2),
             area.height,
         ),
         values,
@@ -726,11 +726,11 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(
-            text.starts_with(" Codex gpt-6.1-sol xhigh · workspace/t2code · New thread"),
+            text.starts_with("  Codex gpt-6.1-sol xhigh · workspace/t2code · New thread"),
             "footer text: {text:?}"
         );
 
-        let separator_x = " Codex gpt-6.1-sol xhigh".len() as u16;
+        let separator_x = "  Codex gpt-6.1-sol xhigh".len() as u16;
         assert_eq!(
             terminal.backend().buffer()[(separator_x + 1, 0)].symbol(),
             "·"
