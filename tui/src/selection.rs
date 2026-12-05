@@ -356,11 +356,8 @@ mod tests {
     #[test]
     fn copied_long_tokens_keep_their_source_text_across_visual_wraps() {
         for source in ["abcdefghijklmno", "one two three four"] {
-            let (lines, source_ranges, source_text) = crate::markdown::render_with_source_ranges(
-                source,
-                10,
-                ratatui::style::Style::default(),
-            );
+            let (lines, source_ranges, source_text) =
+                crate::markdown::render(source, 10, ratatui::style::Style::default());
             let area = Rect::new(0, 0, 10, lines.len() as u16);
             let mut selection = Selection::default();
             selection.update_rendered(

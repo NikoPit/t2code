@@ -41,7 +41,7 @@ impl StyleSheet for CodexStyle {
     }
 }
 
-pub(crate) fn render_with_source_ranges(
+pub(crate) fn render(
     text: &str,
     width: u16,
     marker_style: Style,
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn renders_markdown_styles_lists_and_hanging_indentation() {
-        let (lines, _, _) = super::render_with_source_ranges(
+        let (lines, _, _) = super::render(
             "**Bold** and *italic* with `code`\n\n- first item\n- second item",
             14,
             ratatui::style::Style::default(),
@@ -186,7 +186,7 @@ mod tests {
             ("##### Heading", Modifier::ITALIC),
             ("###### Heading", Modifier::ITALIC),
         ] {
-            let (lines, _, _) = super::render_with_source_ranges(source, 80, Style::default());
+            let (lines, _, _) = super::render(source, 80, Style::default());
             assert_eq!(lines.len(), 1);
             assert_eq!(lines[0].to_string(), "• Heading");
             assert_eq!(lines[0].style.add_modifier, modifiers);
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn inline_code_and_links_use_accent_colors_without_backgrounds() {
-        let (lines, _, _) = super::render_with_source_ranges(
+        let (lines, _, _) = super::render(
             "`code` and [docs](https://example.com)",
             80,
             Style::default(),
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn link_at_returns_the_url_for_link_label_and_destination() {
         let source = "[docs](https://example.com)";
-        let (lines, _, _) = super::render_with_source_ranges(source, 80, Style::default());
+        let (lines, _, _) = super::render(source, 80, Style::default());
         let line = &lines[0];
         let mut start = 0;
         let mut positions = Vec::new();
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn fenced_code_is_highlighted_without_fences_or_solid_backgrounds() {
-        let (lines, _, _) = super::render_with_source_ranges(
+        let (lines, _, _) = super::render(
             "```rust\nfn main() {\n    println!(\"hello\");\n}\n```",
             80,
             Style::default(),
@@ -265,8 +265,7 @@ mod tests {
 
     #[test]
     fn wrapping_keeps_inline_styles_and_only_one_assistant_marker() {
-        let (lines, _, _) =
-            super::render_with_source_ranges("**abcdefghijklmno**", 10, Style::default());
+        let (lines, _, _) = super::render("**abcdefghijklmno**", 10, Style::default());
         assert_eq!(
             lines.iter().map(Line::to_string).collect::<Vec<_>>(),
             ["• abcdefgh", "  ijklmno"]
@@ -281,7 +280,7 @@ mod tests {
 
     #[test]
     fn tables_reserve_space_for_the_assistant_indent() {
-        let (lines, _, _) = super::render_with_source_ranges(
+        let (lines, _, _) = super::render(
             "| Name | Notes |\n| --- | --- |\n| Widget | A long description that needs wrapping |",
             32,
             Style::default(),

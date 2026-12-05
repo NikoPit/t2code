@@ -384,11 +384,7 @@ fn render_transcript(
             ),
             TranscriptContent::Assistant { text } => {
                 let (rendered, local_ranges, logical_text) =
-                    super::markdown::render_with_source_ranges(
-                        text,
-                        width,
-                        Style::default().fg(Color::White),
-                    );
+                    super::markdown::render(text, width, Style::default().fg(Color::White));
                 if !source_text.is_empty() {
                     source_text.push_str("\n\n");
                 }
@@ -737,11 +733,8 @@ mod tests {
     fn commands_and_markdown_code_use_the_default_theme() {
         let command = "printf 'hello'";
         let activity = render_activity(&command_activity(command), 80, false);
-        let (markdown, _, _) = crate::markdown::render_with_source_ranges(
-            &format!("```sh\n{command}\n```"),
-            80,
-            Style::default(),
-        );
+        let (markdown, _, _) =
+            crate::markdown::render(&format!("```sh\n{command}\n```"), 80, Style::default());
         for lines in [activity, markdown] {
             let string = lines
                 .iter()
