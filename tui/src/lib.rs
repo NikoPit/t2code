@@ -16,7 +16,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
+        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
 };
@@ -106,7 +107,7 @@ impl Tui {
     ) -> ControlFlow<()> {
         self.reset_quit_on_input(&event);
         if let Event::Key(key) = &event {
-            let picker_navigation = self.screen == Screen::Threads
+            let picker_navigation = self.threads.models.is_open()
                 && key.kind == KeyEventKind::Repeat
                 && self.threads.models.accepts_repeat(*key);
             if key.kind != KeyEventKind::Press
@@ -115,8 +116,7 @@ impl Tui {
             {
                 return ControlFlow::Continue(());
             }
-            if self.screen == Screen::Threads
-                && self.threads.models.is_open()
+            if self.threads.models.is_open()
                 && key.code == KeyCode::Char('c')
                 && key.modifiers == KeyModifiers::CONTROL
             {
@@ -207,9 +207,6 @@ impl Tui {
         if transcript_changed {
             self.conversation.invalidate_transcript_cache();
         }
-        if transcript_changed && !self.conversation.selection.borrow().active() {
-            self.conversation.history_scroll = 0;
-        }
         self.app
             .apply_session_run_update(update.session_id, update.event);
         if self.screen == Screen::Conversation
@@ -231,6 +228,7 @@ impl Tui {
         if !self
             .conversation
             .input
+            .borrow()
             .lines()
             .iter()
             .all(|line| line.is_empty())
@@ -240,8 +238,8 @@ impl Tui {
         let Some(pending) = self.app.take_failed_follow_up() else {
             return;
         };
-        self.conversation.input.insert_str(&pending.text);
-        self.conversation.history_scroll = 0;
+        self.conversation.input.get_mut().insert_str(&pending.text);
+        self.conversation.history_scroll.set(0);
     }
 }
 
@@ -289,7 +287,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
                 ui.harness_name,
-            )
+                ui.app.focused_model_settings(),
+                ui.app
+                    .focused_model_settings()
+                    .model
+                    .as_deref()
+                    .and_then(|id| ui.threads.models.display_name(id)),
+            );
+            ui.threads.models.draw(frame, ui.harness_name);
         }
     }
 }
@@ -305,7 +310,17 @@ enum RuntimeInput {
 
 pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
+    let keyboard_enhancement_enabled = matches!(
+        crossterm::terminal::supports_keyboard_enhancement(),
+        Ok(true)
+    );
     let result = async {
+        if keyboard_enhancement_enabled {
+            execute!(
+                std::io::stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+        }
         execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
         #[cfg(target_os = "macos")]
         execute!(
@@ -317,6 +332,9 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
         run_terminal(&mut terminal, working_dir, harness).await
     }
     .await;
+    if keyboard_enhancement_enabled {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         std::io::stdout(),
         DisableBracketedPaste,
@@ -466,7 +484,7 @@ mod tests {
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        HarnessThread, RunHandle, RunOutcome,
+        ActivityStatus, AgentActivity, AgentActivityKind, HarnessThread, RunHandle, RunOutcome,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -714,12 +732,12 @@ mod tests {
     async fn left_stays_in_the_conversation_when_the_composer_has_text() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("draft");
+        ui.conversation.input.get_mut().insert_str("draft");
 
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
 
         assert_eq!(ui.screen, Screen::Conversation);
-        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
     }
 
     #[tokio::test]
@@ -811,7 +829,7 @@ mod tests {
         );
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["n"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["n"]);
     }
 
     #[tokio::test]
@@ -893,7 +911,7 @@ mod tests {
             .await
             .unwrap();
         let session_id = ui.app.conversation().focused_id().unwrap();
-        ui.conversation.input.insert_str("first message");
+        ui.conversation.input.get_mut().insert_str("first message");
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         // Returning must complete before the backend is allowed to answer.
@@ -982,7 +1000,7 @@ mod tests {
                 .is_continue()
         );
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
 
         ui.app.open_loaded_thread(test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
@@ -1035,7 +1053,7 @@ mod tests {
         dispatch(&mut ui, quit.clone(), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('x')), &harness).await;
         assert!(ui.quit_deadline.is_none());
-        assert_eq!(ui.conversation.input.lines(), &["x"]);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["x"]);
         dispatch(&mut ui, quit.clone(), &harness).await;
         ui.quit_deadline = Some(Instant::now() - Duration::from_millis(1));
         dispatch(&mut ui, quit.clone(), &harness).await;
@@ -1119,37 +1137,85 @@ mod tests {
         assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
     }
 
-    #[test]
-    fn transcript_updates_follow_output_without_resetting_display_preferences() {
+    #[tokio::test]
+    async fn transcript_updates_preserve_the_visible_history_until_scrolled_to_bottom() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        ui.conversation.input.insert_str("draft");
-        ui.conversation.history_scroll = 10;
+        ui.conversation.input.get_mut().insert_str("draft");
         ui.conversation.full_activity_details = true;
+        for index in 0..20 {
+            apply_run_event(
+                &mut ui,
+                RunEvent::AssistantTextDelta {
+                    item_id: format!("assistant-{index}"),
+                    delta: format!("History line {index}"),
+                },
+            );
+        }
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let mut render_rows = |ui: &Tui| {
+            terminal.draw(|frame| draw(frame, ui)).unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..12)
+                .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let bottom_rows = render_rows(&ui);
+        dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
+        let history_rows = render_rows(&ui);
+        assert_ne!(history_rows[0], bottom_rows[0]);
+
         apply_run_event(
             &mut ui,
-            RunEvent::Status(t2code_harness::AgentStatus::Working),
+            RunEvent::Activity {
+                item_id: "tool-1".to_owned(),
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Running),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: None,
+                        exit_code: None,
+                    },
+                },
+            },
         );
-        assert_eq!(ui.conversation.history_scroll, 10);
+        assert_eq!(render_rows(&ui), history_rows);
 
         apply_run_event(
             &mut ui,
             RunEvent::AssistantTextDelta {
-                item_id: "assistant-1".to_owned(),
-                delta: "Hello".to_owned(),
+                item_id: "after-activity".to_owned(),
+                delta: "Latest reply".to_owned(),
             },
         );
-        assert_eq!(ui.conversation.history_scroll, 0);
-        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert_eq!(render_rows(&ui), history_rows);
+        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
         assert!(ui.conversation.full_activity_details);
-        assert_eq!(
-            primary_text(
-                &ui.app
-                    .conversation()
-                    .focused_session()
-                    .expect("thread is open")
-                    .transcript[0]
-            ),
-            "Hello"
+
+        dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
+        assert!(ui.conversation.history_scroll.get() > 0);
+        dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
+        assert_eq!(ui.conversation.history_scroll.get(), 0);
+        assert!(
+            render_rows(&ui)
+                .iter()
+                .any(|row| row.contains("Latest reply"))
+        );
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::AssistantTextDelta {
+                item_id: "following-output".to_owned(),
+                delta: "Next reply".to_owned(),
+            },
+        );
+        assert!(
+            render_rows(&ui)
+                .iter()
+                .any(|row| row.contains("Next reply"))
         );
     }
 }

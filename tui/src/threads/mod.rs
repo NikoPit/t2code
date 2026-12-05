@@ -4,6 +4,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
+use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
 use t2code_app::{App, WorktreeMode};
@@ -21,7 +22,7 @@ pub(super) enum ThreadAction {
 }
 
 mod actions;
-mod models;
+pub(crate) mod models;
 
 #[cfg(test)]
 use crate::{Screen, Tui};
@@ -35,6 +36,22 @@ pub(super) struct ThreadListView {
     pub(super) refresh_requested: bool,
     pub(super) pending_delete: Option<HarnessThread>,
     pub(super) models: models::ModelPickerView,
+    pub(super) order: Option<Vec<ThreadKey>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ThreadKey {
+    id: String,
+    working_dir: Option<PathBuf>,
+}
+
+impl From<&HarnessThread> for ThreadKey {
+    fn from(thread: &HarnessThread) -> Self {
+        Self {
+            id: thread.id.clone(),
+            working_dir: thread.working_dir.clone(),
+        }
+    }
 }
 
 impl ThreadListView {
@@ -73,7 +90,7 @@ impl ThreadListView {
             areas[0],
         );
 
-        let groups = thread_groups(app);
+        let groups = thread_groups(app, self.order.as_deref());
         let selected_index = groups
             .iter()
             .flat_map(|(_, indices)| indices)
@@ -145,7 +162,11 @@ impl ThreadListView {
                         .width
                         .saturating_sub(prefix_width + title_width + label_width);
                     row.push(Span::raw(" ".repeat(spacer_width as usize)));
-                    let label_style = Style::default().fg(color);
+                    let label_style = if selected {
+                        Style::default().fg(color).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(color)
+                    };
                     row.push(Span::styled(label, label_style));
                 }
                 lines.push(Line::from(row));
@@ -212,9 +233,20 @@ impl ThreadListView {
     }
 }
 
-fn thread_groups(app: &App) -> Vec<(Option<std::path::PathBuf>, Vec<usize>)> {
+fn thread_groups(app: &App, order: Option<&[ThreadKey]>) -> Vec<(Option<PathBuf>, Vec<usize>)> {
     let mut groups = Vec::<(Option<std::path::PathBuf>, Vec<usize>)>::new();
-    for (index, thread) in app.threads().items().iter().enumerate() {
+    let mut indices = (0..app.threads().items().len()).collect::<Vec<_>>();
+    if let Some(order) = order {
+        indices.sort_by_key(|index| {
+            let thread = &app.threads().items()[*index];
+            order
+                .iter()
+                .position(|key| key == &ThreadKey::from(thread))
+                .unwrap_or(usize::MAX)
+        });
+    }
+    for index in indices {
+        let thread = &app.threads().items()[index];
         let directory = thread.working_dir.as_ref().map(|directory| {
             app.worktree_source_directory(directory)
                 .unwrap_or_else(|| directory.clone())
@@ -228,8 +260,11 @@ fn thread_groups(app: &App) -> Vec<(Option<std::path::PathBuf>, Vec<usize>)> {
     groups
 }
 
-fn displayed_threads(app: &App) -> impl Iterator<Item = &HarnessThread> {
-    thread_groups(app)
+fn displayed_threads<'a>(
+    app: &'a App,
+    order: Option<&[ThreadKey]>,
+) -> impl Iterator<Item = &'a HarnessThread> {
+    thread_groups(app, order)
         .into_iter()
         .flat_map(|(_, indices)| indices)
         .map(|index| &app.threads().items()[index])
@@ -560,6 +595,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thread_order_stays_fixed_until_the_menu_is_reopened() {
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let first = HarnessThread {
+            id: "first".to_owned(),
+            ..test_thread()
+        };
+        let second = HarnessThread {
+            id: "second".to_owned(),
+            ..test_thread()
+        };
+
+        ui.apply_thread_refresh_result(Ok(vec![first.clone(), second.clone()]));
+        ui.apply_thread_refresh_result(Ok(vec![second.clone(), first.clone()]));
+        assert_eq!(ui.selected_thread().unwrap().id, "first");
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "second");
+
+        ui.show_threads();
+        ui.threads.selected = 0;
+        ui.apply_thread_refresh_result(Ok(vec![first.clone(), second.clone()]));
+        ui.threads.selected = 0;
+        assert_eq!(ui.selected_thread().unwrap().id, "first");
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "second");
+    }
+
+    #[tokio::test]
     async fn deleting_a_thread_requires_confirmation_and_can_be_cancelled() {
         let thread = test_thread();
         let thread_id = thread.id.clone();
@@ -812,6 +875,7 @@ mod tests {
             );
             for x in 60 - label.len() as u16..60 {
                 assert_eq!(buffer[(x, 2)].fg, color);
+                assert!(buffer[(x, 2)].modifier.contains(Modifier::BOLD));
             }
         }
     }

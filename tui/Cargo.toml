@@ -14,6 +14,7 @@ image.workspace = true
 ratatui.workspace = true
 ratatui-textarea.workspace = true
 ratatui-image.workspace = true
+pulldown-cmark.workspace = true
 serde_json.workspace = true
 strip-ansi-escapes.workspace = true
 syntect.workspace = true
@@ -25,6 +26,7 @@ tui-markdown.workspace = true
 unicode-truncate.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true
+open.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

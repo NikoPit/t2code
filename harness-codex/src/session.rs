@@ -23,6 +23,17 @@ pub(super) enum ResumeError {
     Failed(anyhow::Error),
 }
 
+pub(super) fn is_no_saved_rollout(error: &codex_codes::Error) -> bool {
+    matches!(
+        error,
+        codex_codes::Error::JsonRpc {
+            code: -32600,
+            message,
+            ..
+        } if message.starts_with("no rollout found for thread id ")
+    )
+}
+
 pub(super) async fn connect(directory: &Path) -> Result<AsyncClient> {
     let builder = AppServerBuilder::new().working_directory(directory);
     timeout(STARTUP_TIMEOUT, AsyncClient::start_with(builder))
@@ -94,13 +105,7 @@ impl CodexSession for AsyncClient {
         .await;
         match result {
             Ok(_) => Ok(()),
-            Err(codex_codes::Error::JsonRpc {
-                code: -32600,
-                message,
-                ..
-            }) if message.starts_with("no rollout found for thread id ") => {
-                Err(ResumeError::NoSavedRollout)
-            }
+            Err(error) if is_no_saved_rollout(&error) => Err(ResumeError::NoSavedRollout),
             Err(error) => Err(ResumeError::Failed(error.into())),
         }
     }
@@ -224,6 +229,33 @@ fn user_input(prompt: String, images: Vec<PromptImage>) -> Vec<UserInput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_only_missing_saved_rollout_errors() {
+        for (code, message) in [
+            (-32600, "no rollout found for thread id missing"),
+            (-32600, "no rollout found for thread id 123"),
+        ] {
+            let error = codex_codes::Error::JsonRpc {
+                code,
+                message: message.to_owned(),
+                data: None,
+            };
+            assert!(is_no_saved_rollout(&error));
+        }
+
+        for (code, message) in [
+            (-32601, "no rollout found for thread id missing"),
+            (-32600, "no rollout found for a different resource"),
+        ] {
+            let error = codex_codes::Error::JsonRpc {
+                code,
+                message: message.to_owned(),
+                data: None,
+            };
+            assert!(!is_no_saved_rollout(&error));
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires Codex; creates a persistent test thread but sends no model request"]
