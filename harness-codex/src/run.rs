@@ -100,7 +100,12 @@ async fn drive<C: CodexSession + ?Sized>(
     };
     let turn_id = timeout(
         STARTUP_TIMEOUT,
-        client.begin_turn(thread_id.clone(), request.prompt, request.model_settings),
+        client.begin_turn(
+            thread_id.clone(),
+            request.prompt,
+            request.images,
+            request.model_settings,
+        ),
     )
     .await
     .context("Codex did not start the run in time")??;
@@ -125,7 +130,12 @@ async fn drive<C: CodexSession + ?Sized>(
                 let id = follow_up.id;
                 let text = follow_up.text.clone();
                 let result = client
-                    .steer_turn(thread_id.clone(), expected_turn_id.clone(), text.clone())
+                    .steer_turn(
+                        thread_id.clone(),
+                        expected_turn_id.clone(),
+                        text.clone(),
+                        follow_up.images,
+                    )
                     .await
                     .map_err(error::normalize);
                 let event = match result {
@@ -236,6 +246,7 @@ mod tests {
             &mut self,
             thread_id: String,
             prompt: String,
+            _images: Vec<t2code_harness::PromptImage>,
             settings: t2code_harness::ModelSettings,
         ) -> Result<String> {
             self.started_settings.push(settings);
@@ -252,6 +263,7 @@ mod tests {
             thread_id: String,
             turn_id: String,
             prompt: String,
+            _images: Vec<t2code_harness::PromptImage>,
         ) -> Result<()> {
             self.steers.push((thread_id, turn_id, prompt));
             if let Some(signal) = self.steer_recorded.take() {
@@ -332,6 +344,7 @@ mod tests {
                     working_dir: directory.path().to_owned(),
                     thread_id: "thread-1".to_owned(),
                     prompt: "hello".to_owned(),
+                    images: Vec::new(),
                 },
                 &events,
                 approvals,
@@ -451,6 +464,7 @@ mod tests {
                 working_dir: directory.path().to_owned(),
                 thread_id: "thread-1".to_owned(),
                 prompt: "Run the tests".to_owned(),
+                images: Vec::new(),
             },
             &event_tx,
             approval_rx,
@@ -568,6 +582,7 @@ mod tests {
                 working_dir: directory.path().to_owned(),
                 thread_id: "turnless-thread".to_owned(),
                 prompt: "hello".to_owned(),
+                images: Vec::new(),
             },
             &events,
             approval_rx,
@@ -654,6 +669,7 @@ mod tests {
                     working_dir: directory.path().to_owned(),
                     thread_id: "thread-1".to_owned(),
                     prompt: "first prompt".to_owned(),
+                    images: Vec::new(),
                 },
                 &first_events,
                 first_approvals,
@@ -667,6 +683,7 @@ mod tests {
                     working_dir: directory.path().to_owned(),
                     thread_id: "thread-2".to_owned(),
                     prompt: "second prompt".to_owned(),
+                    images: Vec::new(),
                 },
                 &second_events,
                 second_approvals,
@@ -723,6 +740,7 @@ mod tests {
             .queue_follow_up(
                 "follow-up-1".to_owned(),
                 "Please check the tests".to_owned(),
+                Vec::new(),
             )
             .unwrap();
         let mut active_turn = None;
@@ -733,6 +751,7 @@ mod tests {
                 working_dir: directory.path().to_owned(),
                 thread_id: "thread-1".to_owned(),
                 prompt: "Run the tests".to_owned(),
+                images: Vec::new(),
             },
             &events,
             approval_rx,

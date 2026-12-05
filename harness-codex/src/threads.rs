@@ -246,7 +246,7 @@ mod tests {
         ThreadItem, ThreadItemPayload, UserInput,
     };
     use t2code_harness::{
-        ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
+        ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind, PromptImage,
         ThreadMessageContent,
     };
 
@@ -310,6 +310,12 @@ mod tests {
                     text: "prompt".to_owned(),
                     text_elements: None,
                 },
+                UserInput::Image {
+                    detail: None,
+                    image: codex_codes::UserInputImageReference::Inline {
+                        url: "data:image/png;base64,aW1hZ2U=".to_owned(),
+                    },
+                },
             ],
             id: "user-1".to_owned(),
         }))
@@ -318,7 +324,11 @@ mod tests {
         assert_eq!(
             user.content,
             ThreadMessageContent::User {
-                text: "first prompt".to_owned()
+                text: "first prompt".to_owned(),
+                images: vec![PromptImage {
+                    mime_type: "image/png".to_owned(),
+                    data: b"image".to_vec().into(),
+                }],
             }
         );
 

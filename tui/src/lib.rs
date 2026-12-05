@@ -23,6 +23,7 @@ use crossterm::{
 };
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
+use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
@@ -46,6 +47,7 @@ struct Tui {
     harness_name: &'static str,
     threads: ThreadListView,
     conversation: ConversationView,
+    image_picker: Option<Picker>,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -58,6 +60,7 @@ impl Tui {
             harness_name,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
+            image_picker: None,
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -204,9 +207,6 @@ impl Tui {
         if transcript_changed {
             self.conversation.invalidate_transcript_cache();
         }
-        if transcript_changed && !self.conversation.selection.borrow().active() {
-            self.conversation.history_scroll = 0;
-        }
         self.app
             .apply_session_run_update(update.session_id, update.event);
         if self.screen == Screen::Conversation
@@ -239,7 +239,7 @@ impl Tui {
             return;
         };
         self.conversation.input.get_mut().insert_str(&pending.text);
-        self.conversation.history_scroll = 0;
+        self.conversation.history_scroll.set(0);
     }
 }
 
@@ -282,6 +282,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             ui.conversation.draw(
                 frame,
                 conversation,
+                ui.app.conversation().focused_id().expect("thread is open"),
                 location,
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
@@ -321,6 +322,13 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
             )?;
         }
         execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
+        #[cfg(target_os = "macos")]
+        execute!(
+            std::io::stdout(),
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
+            )
+        )?;
         run_terminal(&mut terminal, working_dir, harness).await
     }
     .await;
@@ -332,6 +340,11 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
         DisableBracketedPaste,
         DisableMouseCapture
     );
+    #[cfg(target_os = "macos")]
+    let _ = execute!(
+        std::io::stdout(),
+        crossterm::event::PopKeyboardEnhancementFlags
+    );
     ratatui::restore();
     result
 }
@@ -342,6 +355,9 @@ async fn run_terminal(
     harness: impl Harness,
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
+    ui.image_picker = Picker::from_query_stdio()
+        .ok()
+        .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
     ui.app.load_state(&harness)?;
     ui.threads.models.request_refresh();
     terminal.draw(|frame| draw(frame, &ui))?;
@@ -468,7 +484,7 @@ mod tests {
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        HarnessThread, RunHandle, RunOutcome,
+        ActivityStatus, AgentActivity, AgentActivityKind, HarnessThread, RunHandle, RunOutcome,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -1121,37 +1137,85 @@ mod tests {
         assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
     }
 
-    #[test]
-    fn transcript_updates_follow_output_without_resetting_display_preferences() {
+    #[tokio::test]
+    async fn transcript_updates_preserve_the_visible_history_until_scrolled_to_bottom() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let harness = TestHarness::default();
         let mut ui = conversation_ui();
         ui.conversation.input.get_mut().insert_str("draft");
-        ui.conversation.history_scroll = 10;
         ui.conversation.full_activity_details = true;
+        for index in 0..20 {
+            apply_run_event(
+                &mut ui,
+                RunEvent::AssistantTextDelta {
+                    item_id: format!("assistant-{index}").into(),
+                    delta: format!("History line {index}"),
+                },
+            );
+        }
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        let mut render_rows = |ui: &Tui| {
+            terminal.draw(|frame| draw(frame, ui)).unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..12)
+                .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let bottom_rows = render_rows(&ui);
+        dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
+        let history_rows = render_rows(&ui);
+        assert_ne!(history_rows[0], bottom_rows[0]);
+
         apply_run_event(
             &mut ui,
-            RunEvent::Status(t2code_harness::AgentStatus::Working),
+            RunEvent::Activity {
+                item_id: "tool-1".into(),
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Running),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: None,
+                        exit_code: None,
+                    },
+                },
+            },
         );
-        assert_eq!(ui.conversation.history_scroll, 10);
+        assert_eq!(render_rows(&ui), history_rows);
 
         apply_run_event(
             &mut ui,
             RunEvent::AssistantTextDelta {
-                item_id: "assistant-1".into(),
-                delta: "Hello".to_owned(),
+                item_id: "after-activity".into(),
+                delta: "Latest reply".to_owned(),
             },
         );
-        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(render_rows(&ui), history_rows);
         assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
         assert!(ui.conversation.full_activity_details);
-        assert_eq!(
-            primary_text(
-                &ui.app
-                    .conversation()
-                    .focused_session()
-                    .expect("thread is open")
-                    .transcript[0]
-            ),
-            "Hello"
+
+        dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
+        assert!(ui.conversation.history_scroll.get() > 0);
+        dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
+        assert_eq!(ui.conversation.history_scroll.get(), 0);
+        assert!(
+            render_rows(&ui)
+                .iter()
+                .any(|row| row.contains("Latest reply"))
+        );
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::AssistantTextDelta {
+                item_id: "following-output".into(),
+                delta: "Next reply".to_owned(),
+            },
+        );
+        assert!(
+            render_rows(&ui)
+                .iter()
+                .any(|row| row.contains("Next reply"))
         );
     }
 }

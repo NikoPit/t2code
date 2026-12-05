@@ -120,6 +120,7 @@ impl Harness for TestHarness {
             id: "saved-user-1".into(),
             content: ThreadMessageContent::User {
                 text: "Saved prompt".to_owned(),
+                images: Vec::new(),
             },
         }])
     }

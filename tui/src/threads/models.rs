@@ -657,7 +657,11 @@ mod tests {
                 dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
             }
             assert_eq!(ui.screen, Screen::Conversation);
-            assert!(ui.app.submit_prompt("hello".to_owned(), &harness).await);
+            assert!(
+                ui.app
+                    .submit_prompt("hello".to_owned(), Vec::new(), &harness)
+                    .await
+            );
             let expected = ModelSettings {
                 model: Some("other-model".to_owned()),
                 reasoning_effort: Some("high".to_owned()),

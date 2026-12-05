@@ -1,16 +1,127 @@
 use super::super::threads::models::ModelPickerTarget;
+use clipboard_rs::{Clipboard, ClipboardContext, common::RustImage};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use image::ImageEncoder;
+use ratatui::layout::Size;
 use ratatui::style::Style;
+use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{TextArea, WrapMode};
-use t2code_harness::{ApprovalDecision, Harness};
+use t2code_app::conversation::TranscriptContent;
+use t2code_harness::{ApprovalDecision, Harness, PromptImage, TranscriptMessageId};
 
 use super::super::{Screen, Tui};
 use super::ConversationView;
 
+pub(super) fn load_clipboard_image(
+    picker: Option<Picker>,
+) -> std::result::Result<(PromptImage, Option<Protocol>), String> {
+    let clipboard_rs_error = match ClipboardContext::new() {
+        Ok(clipboard) => match clipboard.get_image() {
+            Ok(image) => match image.to_rgba8() {
+                Ok(rgba) => {
+                    if let Some(image) = prepare_image(rgba, picker.as_ref()) {
+                        return Ok(image);
+                    }
+                    "clipboard-rs could not prepare the image".to_owned()
+                }
+                Err(error) => format!("clipboard-rs could not decode the image: {error}"),
+            },
+            Err(error) => format!("clipboard-rs found no image: {error}"),
+        },
+        Err(error) => format!("clipboard-rs could not open the clipboard: {error}"),
+    };
+
+    let arboard_result = (|| {
+        let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+        let image = clipboard.get_image().map_err(|error| error.to_string())?;
+        let width = u32::try_from(image.width).map_err(|error| error.to_string())?;
+        let height = u32::try_from(image.height).map_err(|error| error.to_string())?;
+        let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())
+            .ok_or_else(|| "invalid RGBA image data".to_owned())?;
+        prepare_image(rgba, picker.as_ref()).ok_or_else(|| "could not prepare image".to_owned())
+    })();
+
+    arboard_result.map_err(|arboard_error| {
+        format!("{clipboard_rs_error}. arboard fallback failed: {arboard_error}")
+    })
+}
+
+fn prepare_image(
+    rgba: image::RgbaImage,
+    picker: Option<&Picker>,
+) -> Option<(PromptImage, Option<Protocol>)> {
+    let (width, height) = (rgba.width(), rgba.height());
+    let mut encoded = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut encoded)
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    let preview = picker.and_then(|picker| {
+        picker
+            .new_protocol(
+                image::DynamicImage::ImageRgba8(rgba),
+                Size::new(18, 6),
+                Resize::Fit(None),
+            )
+            .ok()
+    });
+    Some((
+        PromptImage {
+            mime_type: "image/png".to_owned(),
+            data: encoded.into(),
+        },
+        preview,
+    ))
+}
+
 impl Tui {
     pub(crate) fn open_conversation(&mut self) {
         self.app.mark_focused_completion_seen();
+        let sent_image_previews = std::mem::take(&mut self.conversation.sent_image_previews);
         self.conversation = ConversationView::default();
+        self.conversation.sent_image_previews = sent_image_previews;
+        let session_id = self
+            .app
+            .conversation()
+            .focused_id()
+            .expect("thread is open");
+        let transcript_images = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open")
+            .transcript
+            .iter()
+            .filter_map(|entry| match &entry.content {
+                TranscriptContent::User { images, .. } if !images.is_empty() => {
+                    Some((entry.id.clone(), images.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if let Some(picker) = &self.image_picker {
+            let previews = self
+                .conversation
+                .sent_image_previews
+                .entry(session_id)
+                .or_default();
+            for (entry_id, images) in transcript_images {
+                if previews.contains_key(&entry_id) {
+                    continue;
+                }
+                let protocols = images
+                    .iter()
+                    .filter_map(|image| {
+                        let decoded = image::load_from_memory(&image.data).ok()?;
+                        picker
+                            .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
+                            .ok()
+                    })
+                    .collect::<Vec<_>>();
+                if !protocols.is_empty() {
+                    previews.insert(entry_id, protocols);
+                }
+            }
+        }
         self.screen = Screen::Conversation;
     }
 
@@ -42,7 +153,12 @@ impl Tui {
                     .approvals
                     .is_empty() =>
             {
-                self.conversation.input.get_mut().insert_str(text);
+                if text.is_empty() {
+                    self.paste_image(true);
+                } else {
+                    self.conversation.input.get_mut().insert_str(text);
+                    self.paste_image(false);
+                }
             }
             _ => {}
         }
@@ -138,6 +254,11 @@ impl Tui {
             return;
         }
 
+        if is_image_paste_key(key.code, key.modifiers) {
+            self.paste_image(true);
+            return;
+        }
+
         if !self.handle_history_scroll_key(key.code)
             && !self.handle_vertical_history_scroll_key(key.code)
         {
@@ -173,6 +294,15 @@ impl Tui {
         };
         self.conversation.scroll_history_lines(lines);
         true
+    }
+
+    fn paste_image(&mut self, report_error: bool) {
+        self.conversation.image_paste_error = None;
+        match load_clipboard_image(self.image_picker.clone()) {
+            Ok((image, preview)) => self.conversation.add_pasted_image(image, preview),
+            Err(error) if report_error => self.conversation.image_paste_error = Some(error),
+            Err(_) => {}
+        }
     }
 
     async fn handle_approval_key(&mut self, key: KeyEvent) {
@@ -213,10 +343,68 @@ impl Tui {
             }
             return;
         }
-        if self.app.submit_prompt(prompt, harness).await {
+        let images = std::mem::take(&mut self.conversation.pending_images);
+        let session_id = self
+            .app
+            .conversation()
+            .focused_id()
+            .expect("thread is open");
+        let session = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open");
+        let is_follow_up = session.active_run.is_some();
+        let transcript_len = session.transcript.len();
+        if self
+            .app
+            .submit_prompt(prompt, images.clone(), harness)
+            .await
+        {
+            let image_entry_id = if is_follow_up {
+                self.app
+                    .conversation()
+                    .focused_session()
+                    .and_then(|session| session.pending_follow_ups.last())
+                    .map(|follow_up| {
+                        TranscriptMessageId::from(format!("accepted-{}", follow_up.id))
+                    })
+            } else {
+                Some(TranscriptMessageId::from(format!(
+                    "local-user-{transcript_len}"
+                )))
+            };
+            if let Some(image_entry_id) = image_entry_id
+                && !self.conversation.pending_image_previews.is_empty()
+            {
+                self.conversation
+                    .sent_image_previews
+                    .entry(session_id)
+                    .or_default()
+                    .insert(
+                        image_entry_id,
+                        std::mem::take(&mut self.conversation.pending_image_previews),
+                    );
+            }
             self.conversation.invalidate_transcript_cache();
             self.conversation.clear_prompt();
+        } else {
+            self.conversation.pending_images = images;
         }
+    }
+}
+
+pub(super) fn is_image_paste_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    if !matches!(code, KeyCode::Char('v' | 'V')) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        modifiers.contains(KeyModifiers::SUPER) || modifiers.contains(KeyModifiers::CONTROL)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        modifiers == KeyModifiers::CONTROL
     }
 }
 
@@ -225,7 +413,16 @@ impl ConversationView {
         self.selection.get_mut().clear();
         *self.input.get_mut() = prompt_editor();
         *self.input_area.get_mut() = None;
-        self.history_scroll = 0;
+        self.pending_images.clear();
+        self.pending_image_previews.clear();
+        self.history_scroll.set(0);
+    }
+
+    pub(crate) fn add_pasted_image(&mut self, image: PromptImage, preview: Option<Protocol>) {
+        if let Some(preview) = preview {
+            self.pending_image_previews.push(preview);
+        }
+        self.pending_images.push(image);
     }
 
     pub(super) fn set_input_text(&mut self, text: &str) {
@@ -242,11 +439,11 @@ impl ConversationView {
             self.selection.get_mut().scroll_lines(lines);
             return;
         }
-        if lines > 0 {
-            self.history_scroll = self.history_scroll.saturating_add(lines as u16);
-        } else {
-            self.history_scroll = self.history_scroll.saturating_sub(lines.unsigned_abs());
-        }
+        self.history_scroll.set(
+            self.history_scroll
+                .get()
+                .saturating_add_signed(isize::from(lines)),
+        );
     }
 }
 

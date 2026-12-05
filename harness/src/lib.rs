@@ -18,7 +18,14 @@ pub struct RunRequest {
     pub working_dir: PathBuf,
     pub thread_id: String,
     pub prompt: String,
+    pub images: Vec<PromptImage>,
     pub model_settings: ModelSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptImage {
+    pub mime_type: String,
+    pub data: std::sync::Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,7 +70,7 @@ pub struct ThreadMessage {
     pub content: ThreadMessageContent,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TranscriptMessageId(String);
 
 impl TranscriptMessageId {
@@ -86,8 +93,13 @@ impl From<&str> for TranscriptMessageId {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadMessageContent {
-    User { text: String },
-    Assistant { text: String },
+    User {
+        text: String,
+        images: Vec<PromptImage>,
+    },
+    Assistant {
+        text: String,
+    },
     Activity(AgentActivity),
 }
 
@@ -171,6 +183,7 @@ pub struct FollowUpRequest {
     /// Identifies the submission for its acceptance or rejection event.
     pub id: String,
     pub text: String,
+    pub images: Vec<PromptImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,9 +298,14 @@ impl RunHandle {
     }
 
     /// Queues a tracked follow-up without waiting for the backend response.
-    pub fn queue_follow_up(&self, id: String, text: String) -> Result<()> {
+    pub fn queue_follow_up(
+        &self,
+        id: String,
+        text: String,
+        images: Vec<PromptImage>,
+    ) -> Result<()> {
         self.follow_ups
-            .try_send(FollowUpRequest { id, text })
+            .try_send(FollowUpRequest { id, text, images })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Closed(_) => {
                     anyhow::anyhow!("the run has already ended")
