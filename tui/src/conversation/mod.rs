@@ -55,10 +55,14 @@ struct TranscriptRenderCache {
     dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
+    source_text: Rc<str>,
+    source_ranges: Rc<[Option<std::ops::Range<usize>>]>,
     entries: Vec<(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
+        Vec<Option<std::ops::Range<usize>>>,
+        String,
     )>,
 }
 
@@ -308,7 +312,7 @@ impl ConversationView {
             || cache.dirty
             || cache.transcript_len != conversation.transcript.len()
         {
-            let (lines, content_starts, entries) = render_transcript(
+            let (lines, content_starts, source_text, source_ranges, entries) = render_transcript(
                 conversation,
                 area.width,
                 self.full_activity_details,
@@ -322,6 +326,8 @@ impl ConversationView {
             );
             cache.lines = Rc::from(lines);
             cache.content_starts = Rc::from(content_starts);
+            cache.source_text = Rc::from(source_text);
+            cache.source_ranges = Rc::from(source_ranges);
             cache.entries = entries;
             cache.key = Some(key);
             cache.transcript_len = conversation.transcript.len();
@@ -341,6 +347,8 @@ impl ConversationView {
         let scroll = selection.update_rendered(
             Rc::clone(&cache.lines),
             Rc::clone(&cache.content_starts),
+            Rc::clone(&cache.source_text),
+            Rc::clone(&cache.source_ranges),
             area,
             self.history_scroll.get(),
         );
@@ -415,7 +423,7 @@ impl ConversationView {
         let line_index = scroll + usize::from(row.saturating_sub(area.y));
         let cache = self.transcript_cache.borrow();
         let mut entry_start = 0;
-        for (entry, lines, _) in &cache.entries {
+        for (entry, lines, _, _, _) in &cache.entries {
             let entry_end = entry_start + lines.len();
             if (entry_start..entry_end).contains(&line_index)
                 && let TranscriptContent::Assistant { text } = &entry.content
@@ -442,18 +450,26 @@ fn render_transcript(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
+        Vec<Option<std::ops::Range<usize>>>,
+        String,
     )],
 ) -> (
     Vec<Line<'static>>,
     Vec<usize>,
+    String,
+    Vec<Option<std::ops::Range<usize>>>,
     Vec<(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
+        Vec<Option<std::ops::Range<usize>>>,
+        String,
     )>,
 ) {
     let mut lines = Vec::new();
     let mut content_starts = Vec::new();
+    let mut source_ranges = Vec::new();
+    let mut source_text = String::new();
     let mut rendered_entries = Vec::with_capacity(conversation.transcript.len());
     let mut index = 0;
     while index < conversation.transcript.len() {
@@ -482,10 +498,13 @@ fn render_transcript(
                 Span::styled(shortcut, Style::default().fg(Color::DarkGray)),
             ]));
             content_starts.push(2);
+            source_ranges.push(None);
             rendered_entries.push((
                 entry.clone(),
                 lines[group_start..].to_vec(),
                 content_starts[group_start..].to_vec(),
+                vec![None],
+                String::new(),
             ));
             if expanded_activity_groups {
                 for activity_entry in &conversation.transcript[index..end] {
@@ -495,27 +514,53 @@ fn render_transcript(
                     let activity_start = lines.len();
                     lines.extend(render_activity(activity, width, full_activity_details));
                     content_starts.resize(lines.len(), 2);
+                    source_ranges.resize(lines.len(), None);
                     lines.push(Line::default());
                     content_starts.push(0);
+                    source_ranges.push(None);
                     rendered_entries.push((
                         activity_entry.clone(),
                         lines[activity_start..].to_vec(),
                         content_starts[activity_start..].to_vec(),
+                        source_ranges[activity_start..].to_vec(),
+                        String::new(),
                     ));
                 }
             } else {
                 lines.push(Line::default());
                 content_starts.push(0);
+                source_ranges.push(None);
             }
             index = end;
             continue;
         }
-        if let Some((_, cached_lines, cached_starts)) =
-            cached.iter().find(|(old, _, _)| old == entry)
+        if let Some((_, cached_lines, cached_starts, cached_ranges, cached_text)) =
+            cached.iter().find(|(old, _, _, _, _)| old == entry)
         {
+            let source_base = if cached_text.is_empty() {
+                source_text.len()
+            } else {
+                if !source_text.is_empty() {
+                    source_text.push_str("\n\n");
+                }
+                let base = source_text.len();
+                source_text.push_str(cached_text);
+                base
+            };
             lines.extend(cached_lines.iter().cloned());
             content_starts.extend(cached_starts.iter().copied());
-            rendered_entries.push((entry.clone(), cached_lines.clone(), cached_starts.clone()));
+            source_ranges.extend(cached_ranges.iter().map(|range| {
+                range
+                    .as_ref()
+                    .map(|range| source_base + range.start..source_base + range.end)
+            }));
+            rendered_entries.push((
+                entry.clone(),
+                cached_lines.clone(),
+                cached_starts.clone(),
+                cached_ranges.clone(),
+                cached_text.clone(),
+            ));
             index += 1;
             continue;
         }
@@ -531,6 +576,7 @@ fn render_transcript(
             for _ in 0..image_height {
                 lines.push(Line::default());
                 content_starts.push(0);
+                source_ranges.push(None);
             }
         }
         let (text, marker, text_style) = match &entry.content {
@@ -545,18 +591,36 @@ fn render_transcript(
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             TranscriptContent::Assistant { text } => {
-                lines.extend(super::markdown::render(
-                    text,
-                    width,
-                    Style::default().fg(Color::White),
-                ));
+                let (rendered, local_ranges, logical_text) =
+                    super::markdown::render(text, width, Style::default().fg(Color::White));
+                if !source_text.is_empty() {
+                    source_text.push_str("\n\n");
+                }
+                let source_base = source_text.len();
+                source_text.push_str(&logical_text);
+                lines.extend(rendered);
                 content_starts.resize(lines.len(), 2);
+                source_ranges.extend(
+                    local_ranges
+                        .iter()
+                        .map(|range| Some(source_base + range.start..source_base + range.end)),
+                );
                 lines.push(Line::default());
                 content_starts.push(0);
+                source_ranges.push(None);
                 rendered_entries.push((
                     entry.clone(),
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
+                    source_ranges[start..]
+                        .iter()
+                        .map(|range| {
+                            range
+                                .as_ref()
+                                .map(|range| range.start - source_base..range.end - source_base)
+                        })
+                        .collect(),
+                    logical_text,
                 ));
                 index += 1;
                 continue;
@@ -577,18 +641,28 @@ fn render_transcript(
                 spans.push(Span::styled(content.to_owned(), text_style));
                 lines.push(Line::from(spans));
                 content_starts.push(UnicodeWidthStr::width(indent));
+                source_ranges.push(None);
             }
         }
         lines.push(Line::default());
         content_starts.push(0);
+        source_ranges.push(None);
         rendered_entries.push((
             entry.clone(),
             lines[start..].to_vec(),
             content_starts[start..].to_vec(),
+            source_ranges[start..].to_vec(),
+            String::new(),
         ));
         index += 1;
     }
-    (lines, content_starts, rendered_entries)
+    (
+        lines,
+        content_starts,
+        source_text,
+        source_ranges,
+        rendered_entries,
+    )
 }
 
 fn transcript_image_rows(
@@ -596,12 +670,14 @@ fn transcript_image_rows(
         t2code_app::conversation::TranscriptEntry,
         Vec<Line<'static>>,
         Vec<usize>,
+        Vec<Option<std::ops::Range<usize>>>,
+        String,
     )],
     image_previews: &HashMap<TranscriptMessageId, Vec<Protocol>>,
 ) -> Vec<(usize, TranscriptMessageId)> {
     let mut row = 0;
     let mut image_rows = Vec::new();
-    for (entry, lines, _) in entries {
+    for (entry, lines, _, _, _) in entries {
         if image_previews.contains_key(&entry.id) {
             image_rows.push((row, entry.id.clone()));
         }
@@ -911,7 +987,7 @@ mod tests {
                 id: "activity-1".into(),
                 content: TranscriptContent::Activity(command_activity("echo hello")),
             });
-        let (lines, content_starts, _) = render_transcript(
+        let (lines, content_starts, source_text, source_ranges, _) = render_transcript(
             ui.app.conversation().focused_session().unwrap(),
             40,
             false,
@@ -925,6 +1001,8 @@ mod tests {
         selection.update_rendered(
             Rc::from(lines),
             Rc::from(content_starts),
+            Rc::from(source_text),
+            Rc::from(source_ranges),
             ratatui::layout::Rect::new(0, 0, 40, 10),
             0,
         );
@@ -948,7 +1026,7 @@ mod tests {
     fn commands_and_markdown_code_use_the_default_theme() {
         let command = "printf 'hello'";
         let activity = render_activity(&command_activity(command), 80, false);
-        let markdown =
+        let (markdown, _, _) =
             crate::markdown::render(&format!("```sh\n{command}\n```"), 80, Style::default());
         for lines in [activity, markdown] {
             let string = lines

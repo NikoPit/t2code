@@ -4,6 +4,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::Line,
 };
+use std::ops::Range;
 use tui_markdown::{Options, StyleSheet};
 use unicode_width::UnicodeWidthChar;
 
@@ -40,23 +41,47 @@ impl StyleSheet for CodexStyle {
     }
 }
 
-pub(crate) fn render(text: &str, width: u16, marker_style: Style) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    text: &str,
+    width: u16,
+    marker_style: Style,
+) -> (Vec<Line<'static>>, Vec<Range<usize>>, String) {
     let text = strip_ansi_escapes::strip_str(text);
     let options = Options::new(CodexStyle).table_width(width.saturating_sub(2));
     let markdown = tui_markdown::from_str_with_options(&text, &options);
     let mut lines = Vec::new();
+    let mut source_ranges = Vec::new();
+    let mut logical_text = String::new();
 
-    for source_line in markdown.lines {
+    for (line_index, source_line) in markdown.lines.into_iter().enumerate() {
+        if line_index > 0 {
+            logical_text.push('\n');
+        }
+        let source_text = source_line.to_string();
+        let source_start = logical_text.len();
+        logical_text.push_str(&source_text);
+        let mut source_cursor = 0;
         let first_message_line = lines.is_empty();
-        lines.extend(wrap_styled_line(
+        let wrapped = wrap_styled_line(
             &source_line,
             width,
             first_message_line,
             (ASSISTANT_MARKER, marker_style),
-        ));
+        );
+        for line in &wrapped {
+            let rendered = line.to_string();
+            let content = rendered.get(2..).unwrap_or_default();
+            let found = source_text[source_cursor..]
+                .find(content)
+                .map_or(source_cursor, |offset| source_cursor + offset);
+            let end = found + content.len();
+            source_ranges.push(source_start + found..source_start + end);
+            source_cursor = end;
+        }
+        lines.extend(wrapped);
     }
 
-    lines
+    (lines, source_ranges, logical_text)
 }
 
 pub(crate) fn link_at(text: &str, line: &Line<'_>, column: u16) -> Option<String> {
@@ -109,11 +134,9 @@ mod tests {
         text::Line,
     };
 
-    use super::render;
-
     #[test]
     fn renders_markdown_styles_lists_and_hanging_indentation() {
-        let lines = render(
+        let (lines, _, _) = super::render(
             "**Bold** and *italic* with `code`\n\n- first item\n- second item",
             14,
             ratatui::style::Style::default(),
@@ -163,7 +186,7 @@ mod tests {
             ("##### Heading", Modifier::ITALIC),
             ("###### Heading", Modifier::ITALIC),
         ] {
-            let lines = render(source, 80, Style::default());
+            let (lines, _, _) = super::render(source, 80, Style::default());
             assert_eq!(lines.len(), 1);
             assert_eq!(lines[0].to_string(), "• Heading");
             assert_eq!(lines[0].style.add_modifier, modifiers);
@@ -173,7 +196,7 @@ mod tests {
 
     #[test]
     fn inline_code_and_links_use_accent_colors_without_backgrounds() {
-        let lines = render(
+        let (lines, _, _) = super::render(
             "`code` and [docs](https://example.com)",
             80,
             Style::default(),
@@ -198,7 +221,7 @@ mod tests {
     #[test]
     fn link_at_returns_the_url_for_link_label_and_destination() {
         let source = "[docs](https://example.com)";
-        let lines = render(source, 80, Style::default());
+        let (lines, _, _) = super::render(source, 80, Style::default());
         let line = &lines[0];
         let mut start = 0;
         let mut positions = Vec::new();
@@ -219,7 +242,7 @@ mod tests {
 
     #[test]
     fn fenced_code_is_highlighted_without_fences_or_solid_backgrounds() {
-        let lines = render(
+        let (lines, _, _) = super::render(
             "```rust\nfn main() {\n    println!(\"hello\");\n}\n```",
             80,
             Style::default(),
@@ -242,7 +265,7 @@ mod tests {
 
     #[test]
     fn wrapping_keeps_inline_styles_and_only_one_assistant_marker() {
-        let lines = render("**abcdefghijklmno**", 10, Style::default());
+        let (lines, _, _) = super::render("**abcdefghijklmno**", 10, Style::default());
         assert_eq!(
             lines.iter().map(Line::to_string).collect::<Vec<_>>(),
             ["• abcdefgh", "  ijklmno"]
@@ -257,7 +280,7 @@ mod tests {
 
     #[test]
     fn tables_reserve_space_for_the_assistant_indent() {
-        let lines = render(
+        let (lines, _, _) = super::render(
             "| Name | Notes |\n| --- | --- |\n| Widget | A long description that needs wrapping |",
             32,
             Style::default(),
