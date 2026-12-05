@@ -520,7 +520,7 @@ fn draw_footer(
         right.push("In worktree".to_owned());
     }
     right.push(thread_name.to_owned());
-    crate::footer::draw_split(frame, area, [left], right);
+    crate::footer::draw_split(frame, area, 2, [left], right);
 }
 
 fn harness_footer(

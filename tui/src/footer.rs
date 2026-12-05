@@ -1,5 +1,5 @@
 use ratatui::{
-    layout::{Alignment, Rect},
+    layout::Rect,
     style::{Color, Style},
     text::{Line, Span},
     widgets::Paragraph,
@@ -9,12 +9,13 @@ use unicode_width::UnicodeWidthStr;
 pub(super) fn draw_split<'a>(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
+    horizontal_padding: u16,
     left: impl IntoIterator<Item = impl Into<Line<'a>>>,
     right: impl IntoIterator<Item = impl Into<Line<'a>>>,
 ) {
     let left = join_values(left);
     let right = join_values(right);
-    let horizontal_padding = 2.min(area.width / 2);
+    let horizontal_padding = horizontal_padding.min(area.width / 2);
     let content_area = Rect::new(
         area.x.saturating_add(horizontal_padding),
         area.y,
@@ -26,14 +27,12 @@ pub(super) fn draw_split<'a>(
     let right_width = line_width(&right);
 
     if left_width.saturating_add(right_width).saturating_add(2) <= content_area.width {
+        let gap = content_area.width - left_width - right_width;
+        let mut spans = left.spans;
+        spans.push(Span::raw(" ".repeat(gap as usize)));
+        spans.extend(right.spans);
         frame.render_widget(
-            Paragraph::new(left).style(Style::default().fg(Color::White)),
-            content_area,
-        );
-        frame.render_widget(
-            Paragraph::new(right)
-                .alignment(Alignment::Right)
-                .style(Style::default().fg(Color::White)),
+            Paragraph::new(Line::from(spans)).style(Style::default().fg(Color::White)),
             content_area,
         );
     } else {
