@@ -684,6 +684,7 @@ mod tests {
                 id: "saved-message".to_owned(),
                 content: t2code_harness::ThreadMessageContent::User {
                     text: "keep this".to_owned(),
+                    images: Vec::new(),
                 },
             }],
         );

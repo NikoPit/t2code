@@ -78,6 +78,49 @@ impl Tui {
         let sent_image_previews = std::mem::take(&mut self.conversation.sent_image_previews);
         self.conversation = ConversationView::default();
         self.conversation.sent_image_previews = sent_image_previews;
+        let session_id = self
+            .app
+            .conversation()
+            .focused_id()
+            .expect("thread is open");
+        let transcript_images = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open")
+            .transcript
+            .iter()
+            .filter_map(|entry| match &entry.content {
+                TranscriptContent::User { images, .. } if !images.is_empty() => {
+                    Some((entry.id.clone(), images.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if let Some(picker) = &self.image_picker {
+            let previews = self
+                .conversation
+                .sent_image_previews
+                .entry(session_id)
+                .or_default();
+            for (entry_id, images) in transcript_images {
+                if previews.contains_key(&entry_id) {
+                    continue;
+                }
+                let protocols = images
+                    .iter()
+                    .filter_map(|image| {
+                        let decoded = image::load_from_memory(&image.data).ok()?;
+                        picker
+                            .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
+                            .ok()
+                    })
+                    .collect::<Vec<_>>();
+                if !protocols.is_empty() {
+                    previews.insert(entry_id, protocols);
+                }
+            }
+        }
         self.screen = Screen::Conversation;
     }
 
@@ -207,7 +250,7 @@ impl Tui {
                         .transcript
                         .iter()
                         .filter_map(|entry| match &entry.content {
-                            TranscriptContent::User { text } => Some(text.clone()),
+                            TranscriptContent::User { text, .. } => Some(text.clone()),
                             _ => None,
                         })
                         .collect::<Vec<_>>();

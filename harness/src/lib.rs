@@ -72,8 +72,13 @@ pub struct ThreadMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadMessageContent {
-    User { text: String },
-    Assistant { text: String },
+    User {
+        text: String,
+        images: Vec<PromptImage>,
+    },
+    Assistant {
+        text: String,
+    },
     Activity(AgentActivity),
 }
 

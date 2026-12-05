@@ -46,7 +46,9 @@ impl ThreadSession {
             .into_iter()
             .map(|message| {
                 let content = match message.content {
-                    ThreadMessageContent::User { text } => TranscriptContent::User { text },
+                    ThreadMessageContent::User { text, images } => {
+                        TranscriptContent::User { text, images }
+                    }
                     ThreadMessageContent::Assistant { text } => {
                         TranscriptContent::Assistant { text }
                     }
@@ -127,15 +129,18 @@ impl ThreadSession {
                 });
             }
             RunEvent::FollowUpAccepted { id, text } => {
-                if self
+                if let Some(index) = self
                     .pending_follow_ups
                     .iter()
-                    .any(|pending| pending.id == id)
+                    .position(|pending| pending.id == id)
                 {
-                    self.pending_follow_ups.retain(|pending| pending.id != id);
+                    let pending = self.pending_follow_ups.remove(index);
                     self.push_entry(TranscriptEntry {
                         id: format!("accepted-{id}"),
-                        content: TranscriptContent::User { text },
+                        content: TranscriptContent::User {
+                            text,
+                            images: pending.images,
+                        },
                     });
                 }
             }
@@ -249,6 +254,7 @@ impl ThreadSession {
                     self.pending_follow_ups.push(PendingFollowUp {
                         id,
                         text: prompt,
+                        images: images.clone(),
                         error: None,
                     });
                     return true;
@@ -273,6 +279,7 @@ impl ThreadSession {
             id: format!("local-user-{}", self.transcript.len()),
             content: TranscriptContent::User {
                 text: prompt.clone(),
+                images: images.clone(),
             },
         });
         let thread_id = self

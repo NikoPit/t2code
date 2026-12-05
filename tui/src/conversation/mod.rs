@@ -122,7 +122,6 @@ impl ConversationView {
                 .min(usize::from(u16::MAX - 2)) as u16;
             input_height
                 .saturating_add(self.image_preview_height())
-                .saturating_add(u16::from(self.image_preview_height() > 0))
                 .saturating_add(2)
                 .min(max_composer_height)
         };
@@ -190,15 +189,9 @@ impl ConversationView {
             }
             let text_area = Rect::new(
                 input_area.x,
-                input_area
-                    .y
-                    .saturating_add(preview_height)
-                    .saturating_add(u16::from(preview_height > 0)),
+                input_area.y.saturating_add(preview_height),
                 input_area.width,
-                input_area
-                    .height
-                    .saturating_sub(preview_height)
-                    .saturating_sub(u16::from(preview_height > 0)),
+                input_area.height.saturating_sub(preview_height),
             );
             frame.render_widget(
                 Paragraph::new("›").style(
@@ -387,7 +380,7 @@ fn render_transcript(
             }
         }
         let (text, marker, text_style) = match &entry.content {
-            TranscriptContent::User { text } => (
+            TranscriptContent::User { text, .. } => (
                 text.as_str(),
                 Some((
                     "▎ ",
@@ -753,12 +746,14 @@ mod tests {
                 id: "user-1".to_owned(),
                 content: TranscriptContent::User {
                     text: "first prompt".to_owned(),
+                    images: Vec::new(),
                 },
             },
             TranscriptEntry {
                 id: "user-2".to_owned(),
                 content: TranscriptContent::User {
                     text: "second prompt".to_owned(),
+                    images: Vec::new(),
                 },
             },
         ]);
@@ -788,6 +783,7 @@ mod tests {
                 id: "user-1".to_owned(),
                 content: TranscriptContent::User {
                     text: "previous prompt".to_owned(),
+                    images: Vec::new(),
                 },
             });
         ui.conversation.input.insert_str("draft line one");
@@ -1437,11 +1433,21 @@ mod tests {
 
     #[test]
     fn pasted_image_preview_renders_above_the_prompt() {
+        use image::ImageEncoder;
         let mut ui = conversation_ui();
         use ratatui_image::picker::{Picker, ProtocolType};
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ProtocolType::Iterm2);
         let pixels = image::RgbaImage::from_pixel(10, 20, image::Rgba([255, 0, 0, 255]));
+        let mut image_data = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut image_data)
+            .write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
         let preview = picker
             .new_protocol(
                 image::DynamicImage::ImageRgba8(pixels),
@@ -1452,7 +1458,7 @@ mod tests {
         ui.conversation.add_pasted_image(
             PromptImage {
                 mime_type: "image/png".to_owned(),
-                data: Vec::new().into(),
+                data: image_data.clone().into(),
             },
             Some(preview),
         );
@@ -1467,7 +1473,7 @@ mod tests {
         let prompt_y = (preview_y + 1..10)
             .find(|&y| buffer[(0, y)].symbol() == "›")
             .expect("prompt is below the preview");
-        assert_eq!(prompt_y, preview_y + 3);
+        assert_eq!(prompt_y, preview_y + 2);
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .transcript
@@ -1475,18 +1481,17 @@ mod tests {
                 id: "local-user-0".to_owned(),
                 content: TranscriptContent::User {
                     text: "sent image".to_owned(),
+                    images: vec![PromptImage {
+                        mime_type: "image/png".to_owned(),
+                        data: image_data.into(),
+                    }],
                 },
             });
-        ui.conversation
-            .sent_image_previews
-            .entry(ui.app.conversation().focused_id().unwrap())
-            .or_default()
-            .insert(
-                "local-user-0".to_owned(),
-                std::mem::take(&mut ui.conversation.pending_image_previews),
-            );
         ui.conversation.invalidate_transcript_cache();
         ui.conversation.clear_prompt();
+        ui.conversation.sent_image_previews.clear();
+        ui.image_picker = Some(picker);
+        ui.open_conversation();
         let mut transcript_terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
         transcript_terminal
             .draw(|frame| crate::draw(frame, &ui))
@@ -1611,6 +1616,7 @@ mod tests {
                 id: "user".to_owned(),
                 content: TranscriptContent::User {
                     text: "inspect the project carefully\n\nkeep errors".to_owned(),
+                    images: Vec::new(),
                 },
             },
             TranscriptEntry {
@@ -1761,6 +1767,7 @@ mod tests {
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please check this".to_owned(),
+                images: Vec::new(),
                 error: Some("turn already completed".to_owned()),
             });
 
@@ -1797,6 +1804,7 @@ mod tests {
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please check this".to_owned(),
+                images: Vec::new(),
                 error: None,
             });
 
