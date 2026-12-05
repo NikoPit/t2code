@@ -40,6 +40,13 @@ pub(crate) fn draw_run(
     );
 }
 
+pub(crate) fn draw_error(frame: &mut ratatui::Frame<'_>, area: Rect, text: &str) {
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().fg(Color::Red)),
+        area,
+    );
+}
+
 fn draw_status(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,

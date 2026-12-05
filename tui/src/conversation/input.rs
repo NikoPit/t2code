@@ -13,10 +13,36 @@ use super::ConversationView;
 
 pub(super) fn load_clipboard_image(
     picker: Option<Picker>,
-) -> Option<(PromptImage, Option<Protocol>)> {
-    let clipboard = ClipboardContext::new().ok()?;
-    let rgba = clipboard.get_image().ok()?.to_rgba8().ok()?;
-    prepare_image(rgba, picker.as_ref())
+) -> std::result::Result<(PromptImage, Option<Protocol>), String> {
+    let clipboard_rs_error = match ClipboardContext::new() {
+        Ok(clipboard) => match clipboard.get_image() {
+            Ok(image) => match image.to_rgba8() {
+                Ok(rgba) => {
+                    if let Some(image) = prepare_image(rgba, picker.as_ref()) {
+                        return Ok(image);
+                    }
+                    "clipboard-rs could not prepare the image".to_owned()
+                }
+                Err(error) => format!("clipboard-rs could not decode the image: {error}"),
+            },
+            Err(error) => format!("clipboard-rs found no image: {error}"),
+        },
+        Err(error) => format!("clipboard-rs could not open the clipboard: {error}"),
+    };
+
+    let arboard_result = (|| {
+        let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+        let image = clipboard.get_image().map_err(|error| error.to_string())?;
+        let width = u32::try_from(image.width).map_err(|error| error.to_string())?;
+        let height = u32::try_from(image.height).map_err(|error| error.to_string())?;
+        let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())
+            .ok_or_else(|| "invalid RGBA image data".to_owned())?;
+        prepare_image(rgba, picker.as_ref()).ok_or_else(|| "could not prepare image".to_owned())
+    })();
+
+    arboard_result.map_err(|arboard_error| {
+        format!("{clipboard_rs_error}. arboard fallback failed: {arboard_error}")
+    })
 }
 
 fn prepare_image(
@@ -129,6 +155,7 @@ impl Tui {
 
         if is_image_paste_key(key.code, key.modifiers) {
             if self.image_paste_task.is_none() {
+                self.conversation.image_paste_error = None;
                 self.image_paste_task = Some(tokio::task::spawn_blocking({
                     let picker = self.image_picker.clone();
                     move || load_clipboard_image(picker)
@@ -261,12 +288,12 @@ impl Tui {
 }
 
 pub(super) fn is_image_paste_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
-    if code != KeyCode::Char('v') {
+    if !matches!(code, KeyCode::Char('v' | 'V')) {
         return false;
     }
     #[cfg(target_os = "macos")]
     {
-        modifiers == KeyModifiers::SUPER
+        modifiers.contains(KeyModifiers::SUPER) || modifiers.contains(KeyModifiers::CONTROL)
     }
     #[cfg(not(target_os = "macos"))]
     {

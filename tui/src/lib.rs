@@ -48,7 +48,9 @@ struct Tui {
     threads: ThreadListView,
     conversation: ConversationView,
     image_picker: Option<Picker>,
-    image_paste_task: Option<tokio::task::JoinHandle<Option<(PromptImage, Option<Protocol>)>>>,
+    image_paste_task: Option<
+        tokio::task::JoinHandle<std::result::Result<(PromptImage, Option<Protocol>), String>>,
+    >,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -302,7 +304,12 @@ enum RuntimeInput {
     ModelsLoaded(Result<ModelCatalog>),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
-    ImagePasted(Result<Option<(PromptImage, Option<Protocol>)>, tokio::task::JoinError>),
+    ImagePasted(
+        Result<
+            std::result::Result<(PromptImage, Option<Protocol>), String>,
+            tokio::task::JoinError,
+        >,
+    ),
     QuitConfirmationExpired,
 }
 
@@ -400,8 +407,15 @@ async fn run_terminal(
                 }
                 RuntimeInput::ImagePasted(result) => {
                     ui.image_paste_task = None;
-                    if let Ok(Some((image, preview))) = result {
-                        ui.conversation.add_pasted_image(image, preview);
+                    match result {
+                        Ok(Ok((image, preview))) => {
+                            ui.conversation.image_paste_error = None;
+                            ui.conversation.add_pasted_image(image, preview);
+                        }
+                        Ok(Err(error)) => ui.conversation.image_paste_error = Some(error),
+                        Err(error) => {
+                            ui.conversation.image_paste_error = Some(error.to_string());
+                        }
                     }
                 }
                 RuntimeInput::Terminal(Some(Ok(event))) => {

@@ -13,6 +13,7 @@ t2code-app = { path = "app", version = "0.1.0" }
 t2code-tui = { path = "tui", version = "0.1.0" }
 
 anyhow = "1"
+arboard = { version = "3", features = ["image-data"] }
 base64 = "0.23"
 clipboard-rs = "0.3.5"
 async-trait = "0.1"

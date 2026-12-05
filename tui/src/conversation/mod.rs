@@ -32,6 +32,7 @@ pub(super) struct ConversationView {
     pub(super) pending_images: Vec<PromptImage>,
     pub(super) pending_image_previews: Vec<Protocol>,
     pub(super) sent_image_previews: Vec<Protocol>,
+    pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
@@ -61,6 +62,7 @@ impl Default for ConversationView {
             pending_images: Vec::new(),
             pending_image_previews: Vec::new(),
             sent_image_previews: Vec::new(),
+            image_paste_error: None,
             history_scroll: 0,
             full_activity_details: false,
             selection: RefCell::default(),
@@ -102,7 +104,8 @@ impl ConversationView {
             .status
             .as_ref()
             .filter(|status| !matches!(status, AgentStatus::WaitingForApproval));
-        let status_height = u16::from(quit_pending || status.is_some());
+        let status_height =
+            u16::from(quit_pending || status.is_some() || self.image_paste_error.is_some());
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let footer_height = 1;
@@ -138,6 +141,8 @@ impl ConversationView {
             super::status::draw_quit_confirmation(frame, areas[1]);
         } else if let Some(status) = status {
             super::status::draw_run(frame, areas[1], status, spinner_frame);
+        } else if let Some(error) = &self.image_paste_error {
+            super::status::draw_error(frame, areas[1], &format!("Image paste failed: {error}"));
         }
         if pending_height > 0 {
             frame.render_widget(
@@ -1428,6 +1433,14 @@ mod tests {
                 KeyModifiers::SUPER
             ));
             assert!(!super::input::is_image_paste_key(
+                KeyCode::Char('v'),
+                KeyModifiers::ALT
+            ));
+            assert!(super::input::is_image_paste_key(
+                KeyCode::Char('V'),
+                KeyModifiers::SUPER | KeyModifiers::SHIFT
+            ));
+            assert!(super::input::is_image_paste_key(
                 KeyCode::Char('v'),
                 KeyModifiers::CONTROL
             ));
