@@ -514,24 +514,13 @@ fn draw_footer(
         })
         .unwrap_or("New thread");
 
-    let mut values = vec![
-        harness_footer(thread, model_settings, model_display_name, harness_name),
-        display_path(working_dir),
-    ];
+    let left = harness_footer(thread, model_settings, model_display_name, harness_name);
+    let mut right = vec![display_path(working_dir)];
     if in_worktree {
-        values.push("In worktree".to_owned());
+        right.push("In worktree".to_owned());
     }
-    values.push(thread_name.to_owned());
-    crate::footer::draw(
-        frame,
-        Rect::new(
-            area.x.saturating_add(2),
-            area.y,
-            area.width.saturating_sub(2),
-            area.height,
-        ),
-        values,
-    );
+    right.push(thread_name.to_owned());
+    crate::footer::draw_split(frame, area, [left], right);
 }
 
 fn harness_footer(
@@ -725,12 +714,21 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(
-            text.starts_with("  Codex gpt-6.1-sol xhigh · workspace/t2code · New thread"),
+        assert!(text.starts_with("  Codex gpt-6.1-sol xhigh"));
+        assert!(text.ends_with("  "));
+        let right_group = "workspace/t2code · New thread";
+        let right_group_width = UnicodeWidthStr::width(right_group) as u16;
+        let right_group_x = 100 - 2 - right_group_width;
+        assert_eq!(
+            text.chars()
+                .skip(usize::from(right_group_x))
+                .take(right_group.chars().count())
+                .collect::<String>(),
+            right_group,
             "footer text: {text:?}"
         );
 
-        let separator_x = "  Codex gpt-6.1-sol xhigh".len() as u16;
+        let separator_x = right_group_x + "workspace/t2code".len() as u16;
         assert_eq!(
             terminal.backend().buffer()[(separator_x + 1, 0)].symbol(),
             "·"
@@ -776,7 +774,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains(" · ~/projects/t2code · New thread"));
+        assert!(text.contains("~/projects/t2code · New thread"));
     }
 
     #[tokio::test]
