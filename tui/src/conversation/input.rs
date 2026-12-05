@@ -75,7 +75,9 @@ fn prepare_image(
 impl Tui {
     pub(crate) fn open_conversation(&mut self) {
         self.app.mark_focused_completion_seen();
+        let sent_image_previews = std::mem::take(&mut self.conversation.sent_image_previews);
         self.conversation = ConversationView::default();
+        self.conversation.sent_image_previews = sent_image_previews;
         self.screen = Screen::Conversation;
     }
 
@@ -287,6 +289,11 @@ impl Tui {
             .conversation()
             .focused_session()
             .expect("thread is open");
+        let session_id = self
+            .app
+            .conversation()
+            .focused_id()
+            .expect("thread is open");
         let is_follow_up = session.active_run.is_some();
         let transcript_len = session.transcript.len();
         if self
@@ -306,10 +313,14 @@ impl Tui {
             if let Some(image_entry_id) = image_entry_id
                 && !self.conversation.pending_image_previews.is_empty()
             {
-                self.conversation.sent_image_previews.insert(
-                    image_entry_id,
-                    std::mem::take(&mut self.conversation.pending_image_previews),
-                );
+                self.conversation
+                    .sent_image_previews
+                    .entry(session_id)
+                    .or_default()
+                    .insert(
+                        image_entry_id,
+                        std::mem::take(&mut self.conversation.pending_image_previews),
+                    );
             }
             self.conversation.invalidate_transcript_cache();
             self.conversation.clear_prompt();

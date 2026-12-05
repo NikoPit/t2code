@@ -8,7 +8,7 @@ use ratatui::{
 };
 use ratatui_image::{Image, protocol::Protocol};
 use ratatui_textarea::TextArea;
-use t2code_app::conversation::{ThreadSession, TranscriptContent};
+use t2code_app::conversation::{SessionId, ThreadSession, TranscriptContent};
 use t2code_harness::PromptImage;
 use t2code_harness::{AgentStatus, HarnessThread};
 use unicode_width::UnicodeWidthStr;
@@ -31,7 +31,7 @@ pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
     pub(super) pending_images: Vec<PromptImage>,
     pub(super) pending_image_previews: Vec<Protocol>,
-    pub(super) sent_image_previews: HashMap<String, Vec<Protocol>>,
+    pub(super) sent_image_previews: HashMap<SessionId, HashMap<String, Vec<Protocol>>>,
     pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
@@ -91,6 +91,7 @@ impl ConversationView {
         &self,
         frame: &mut ratatui::Frame<'_>,
         conversation: &ThreadSession,
+        session_id: SessionId,
         location: ConversationLocation<'_>,
         spinner_frame: usize,
         quit_pending: bool,
@@ -136,7 +137,12 @@ impl ConversationView {
             ])
             .split(frame.area());
 
-        self.draw_transcript(frame, areas[0], conversation);
+        self.draw_transcript(
+            frame,
+            areas[0],
+            conversation,
+            self.sent_image_previews.get(&session_id),
+        );
         if quit_pending {
             super::status::draw_quit_confirmation(frame, areas[1]);
         } else if let Some(status) = status {
@@ -232,7 +238,10 @@ impl ConversationView {
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
         conversation: &ThreadSession,
+        image_previews: Option<&HashMap<String, Vec<Protocol>>>,
     ) {
+        let empty_previews = HashMap::new();
+        let image_previews = image_previews.unwrap_or(&empty_previews);
         let transcript_area = area;
         let key = (transcript_area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
@@ -244,7 +253,7 @@ impl ConversationView {
                 conversation,
                 transcript_area.width,
                 self.full_activity_details,
-                &self.sent_image_previews,
+                image_previews,
                 if cache.key == Some(key) && !cache.dirty {
                     &cache.entries
                 } else {
@@ -272,7 +281,7 @@ impl ConversationView {
             .take(usize::from(transcript_area.height))
             .cloned()
             .collect::<Vec<_>>();
-        let image_rows = transcript_image_rows(&cache.entries, &self.sent_image_previews);
+        let image_rows = transcript_image_rows(&cache.entries, image_previews);
         drop(cache);
 
         frame.render_widget(Paragraph::new(Text::from(visible_lines)), transcript_area);
@@ -282,7 +291,7 @@ impl ConversationView {
             if row < scroll || row >= scroll + usize::from(transcript_area.height) {
                 continue;
             }
-            let Some(previews) = self.sent_image_previews.get(&entry_id) else {
+            let Some(previews) = image_previews.get(&entry_id) else {
                 continue;
             };
             let y = transcript_area.y + (row - scroll) as u16;
@@ -364,6 +373,19 @@ fn render_transcript(
             continue;
         }
         let start = lines.len();
+        if matches!(entry.content, TranscriptContent::User { .. })
+            && let Some(previews) = image_previews.get(&entry.id)
+        {
+            let image_height = previews
+                .iter()
+                .map(|preview| preview.size().height.saturating_add(2))
+                .max()
+                .unwrap_or_default();
+            for _ in 0..image_height {
+                lines.push(Line::default());
+                content_starts.push(0);
+            }
+        }
         let (text, marker, text_style) = match &entry.content {
             TranscriptContent::User { text } => (
                 text.as_str(),
@@ -422,19 +444,6 @@ fn render_transcript(
         }
         lines.push(Line::default());
         content_starts.push(0);
-        if matches!(entry.content, TranscriptContent::User { .. })
-            && let Some(previews) = image_previews.get(&entry.id)
-        {
-            let image_height = previews
-                .iter()
-                .map(|preview| preview.size().height.saturating_add(2))
-                .max()
-                .unwrap_or_default();
-            for _ in 0..image_height {
-                lines.push(Line::default());
-                content_starts.push(0);
-            }
-        }
         rendered_entries.push((
             entry.clone(),
             lines[start..].to_vec(),
@@ -455,16 +464,8 @@ fn transcript_image_rows(
     let mut row = 0;
     let mut image_rows = Vec::new();
     for (entry, lines, _) in entries {
-        if let Some(previews) = image_previews.get(&entry.id) {
-            let image_height = previews
-                .iter()
-                .map(|preview| preview.size().height.saturating_add(2))
-                .max()
-                .unwrap_or_default() as usize;
-            image_rows.push((
-                row + lines.len().saturating_sub(image_height),
-                entry.id.clone(),
-            ));
+        if image_previews.contains_key(&entry.id) {
+            image_rows.push((row, entry.id.clone()));
         }
         row += lines.len();
     }
@@ -1476,10 +1477,14 @@ mod tests {
                     text: "sent image".to_owned(),
                 },
             });
-        ui.conversation.sent_image_previews.insert(
-            "local-user-0".to_owned(),
-            std::mem::take(&mut ui.conversation.pending_image_previews),
-        );
+        ui.conversation
+            .sent_image_previews
+            .entry(ui.app.conversation().focused_id().unwrap())
+            .or_default()
+            .insert(
+                "local-user-0".to_owned(),
+                std::mem::take(&mut ui.conversation.pending_image_previews),
+            );
         ui.conversation.invalidate_transcript_cache();
         ui.conversation.clear_prompt();
         let mut transcript_terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
@@ -1487,8 +1492,13 @@ mod tests {
             .draw(|frame| crate::draw(frame, &ui))
             .unwrap();
         let transcript_buffer = transcript_terminal.backend().buffer();
+        let row_text = |y| {
+            (0..40)
+                .map(|x| transcript_buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
         let sent_message_y = (0..20)
-            .find(|&y| transcript_buffer[(0, y)].symbol() == "▎")
+            .find(|&y| row_text(y).contains("sent image"))
             .expect("submitted user message is rendered");
         let sent_preview_y = (0..20)
             .find(|&y| {
@@ -1498,10 +1508,26 @@ mod tests {
             })
             .expect("sent image is rendered in the transcript");
         assert!(
-            sent_preview_y > sent_message_y,
-            "sent image should appear beneath its user message"
+            sent_preview_y < sent_message_y,
+            "image should appear above its message"
         );
-        assert_eq!(transcript_buffer[(0, sent_preview_y)].symbol(), "▎");
+        assert_eq!(sent_message_y, sent_preview_y + 2);
+        for y in sent_preview_y..=sent_message_y {
+            assert_eq!(transcript_buffer[(0, y)].symbol(), "▎");
+        }
+
+        ui.open_conversation();
+        transcript_terminal
+            .draw(|frame| crate::draw(frame, &ui))
+            .unwrap();
+        assert!(
+            transcript_terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|cell| cell.symbol().contains("]1337;File=inline=1;"))
+        );
     }
 
     #[test]

@@ -291,6 +291,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             ui.conversation.draw(
                 frame,
                 conversation,
+                ui.app.conversation().focused_id().expect("thread is open"),
                 location,
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
