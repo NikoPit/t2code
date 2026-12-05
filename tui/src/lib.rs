@@ -9,7 +9,7 @@ mod wrapping;
 #[cfg(test)]
 mod test_support;
 
-use std::{ops::ControlFlow, path::PathBuf, time::Duration};
+use std::{collections::VecDeque, ops::ControlFlow, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -229,6 +229,16 @@ fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
             || modifiers == (KeyModifiers::SUPER | KeyModifiers::SHIFT))
 }
 
+fn is_quit_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key)
+            if key.kind != KeyEventKind::Release
+                && is_copy_key(key.code, key.modifiers)
+                && key.modifiers == KeyModifiers::CONTROL
+    )
+}
+
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
     match ui.screen {
         Screen::Threads => ui
@@ -325,6 +335,7 @@ async fn run_terminal(
     let mut initial_thread_load_pending = true;
     let mut model_load = None;
     let mut input_events = EventStream::new();
+    let mut pending_input_events = VecDeque::new();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -354,7 +365,12 @@ async fn run_terminal(
             terminal.draw(|frame| draw(frame, &ui))?;
 
             let event = tokio::select! {
-                input = input_events.next() => RuntimeInput::Terminal(input),
+                input = async {
+                    match pending_input_events.pop_front() {
+                        Some(event) => Some(Ok(event)),
+                        None => input_events.next().await,
+                    }
+                } => RuntimeInput::Terminal(input),
                 result = async { thread_load.as_mut().expect("thread load is pending").await },
                     if thread_load.is_some() => {
                     RuntimeInput::ThreadsLoaded(result)
@@ -396,7 +412,18 @@ async fn run_terminal(
                     }
                     if ui.is_thread_action_event(&event) {
                         if let Some(action) = ui.thread_action_for_event(&event) {
-                            ui.execute_thread_action(action, &harness, terminal).await?;
+                            if !ui
+                                .execute_thread_action_with_input(
+                                    action,
+                                    &harness,
+                                    terminal,
+                                    &mut input_events,
+                                    &mut pending_input_events,
+                                )
+                                .await?
+                            {
+                                break;
+                            }
                         }
                     } else if ui.handle_terminal_event(event, &harness).await.is_break() {
                         break;

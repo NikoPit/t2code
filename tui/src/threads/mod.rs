@@ -27,7 +27,7 @@ pub(crate) mod models;
 #[cfg(test)]
 use crate::{Screen, Tui};
 #[cfg(test)]
-use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEventKind, MouseEventKind};
 
 #[derive(Default)]
 pub(super) struct ThreadListView {
@@ -323,9 +323,12 @@ fn thread_title(thread: &HarnessThread) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
     use crate::test_support::{dispatch, key, mouse_scroll};
-    use crossterm::event::KeyModifiers;
+    use crossterm::event::{Event, KeyEvent, KeyModifiers};
+    use futures_util::stream;
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_app::{
         test_support::{focused_session_mut, git_repository, threads_mut},
@@ -1191,5 +1194,41 @@ mod tests {
         );
         let list_text = (0..80).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
         assert!(list_text.contains("Test thread"));
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_interrupts_a_slow_thread_operation() {
+        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut input_events = stream::iter([
+            Ok(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            ))),
+            Ok(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            ))),
+        ]);
+        let mut pending_events = VecDeque::new();
+
+        let result = ui
+            .wait_for_future_with_redraw_and_input(
+                &mut terminal,
+                std::future::pending::<()>(),
+                &mut input_events,
+                &mut pending_events,
+            )
+            .await
+            .unwrap();
+
+        assert!(result.is_none());
+        assert_eq!(
+            pending_events,
+            VecDeque::from([Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            ))])
+        );
     }
 }

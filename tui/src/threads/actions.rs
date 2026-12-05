@@ -1,6 +1,9 @@
-use std::{future::Future, time::Duration};
+use std::{collections::VecDeque, future::Future, time::Duration};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
+#[cfg(test)]
+use futures_util::stream;
+use futures_util::{Stream, StreamExt};
 use ratatui::backend::Backend;
 use t2code_harness::{Harness, HarnessThread};
 
@@ -112,23 +115,59 @@ impl Tui {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute_thread_action<B, H>(
         &mut self,
         action: ThreadAction,
         harness: &H,
         terminal: &mut ratatui::Terminal<B>,
-    ) -> anyhow::Result<()>
+    ) -> anyhow::Result<bool>
     where
         B: Backend,
         H: Harness,
     {
+        let mut input_events = stream::pending();
+        let mut pending_events = VecDeque::new();
+        self.execute_thread_action_with_input(
+            action,
+            harness,
+            terminal,
+            &mut input_events,
+            &mut pending_events,
+        )
+        .await
+    }
+
+    pub(crate) async fn execute_thread_action_with_input<B, H, S>(
+        &mut self,
+        action: ThreadAction,
+        harness: &H,
+        terminal: &mut ratatui::Terminal<B>,
+        input_events: &mut S,
+        pending_events: &mut VecDeque<Event>,
+    ) -> anyhow::Result<bool>
+    where
+        B: Backend,
+        H: Harness,
+        S: Stream<Item = std::io::Result<Event>> + Unpin,
+    {
         match action {
             ThreadAction::Create => {
                 if self.threads.models.loading {
-                    return Ok(());
+                    return Ok(true);
                 }
                 let future = self.app.prepare_thread_creation(harness);
-                let result = self.wait_for_future_with_redraw(terminal, future).await?;
+                let Some(result) = self
+                    .wait_for_future_with_redraw_and_input(
+                        terminal,
+                        future,
+                        input_events,
+                        pending_events,
+                    )
+                    .await?
+                else {
+                    return Ok(false);
+                };
                 if self.app.apply_thread_creation_result(result).is_ok() {
                     self.open_conversation();
                 }
@@ -140,17 +179,23 @@ impl Tui {
                     .prepare_thread_open(&thread, format!("Opening {name}"))
                 {
                     self.open_conversation();
-                    return Ok(());
+                    return Ok(true);
                 }
                 let working_dir = thread
                     .working_dir
                     .clone()
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
                 let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.load_thread(&working_dir, &thread.id).await
-                    })
+                    .wait_for_future_with_redraw_and_input(
+                        terminal,
+                        async { harness.load_thread(&working_dir, &thread.id).await },
+                        input_events,
+                        pending_events,
+                    )
                     .await?;
+                let Some(result) = result else {
+                    return Ok(false);
+                };
                 if self.app.apply_thread_open_result(thread, result).is_ok() {
                     self.open_conversation();
                 }
@@ -171,10 +216,16 @@ impl Tui {
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
                 let thread_id = thread.id.clone();
                 let result = self
-                    .wait_for_future_with_redraw(terminal, async {
-                        harness.delete_thread(&working_dir, &thread_id).await
-                    })
+                    .wait_for_future_with_redraw_and_input(
+                        terminal,
+                        async { harness.delete_thread(&working_dir, &thread_id).await },
+                        input_events,
+                        pending_events,
+                    )
                     .await?;
+                let Some(result) = result else {
+                    return Ok(false);
+                };
                 let result = self.app.apply_thread_deletion_result(&thread, result);
                 if result.is_ok() {
                     self.threads.selected = self
@@ -192,32 +243,71 @@ impl Tui {
                     .await;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) async fn wait_for_future_with_redraw<B, F, O>(
         &mut self,
         terminal: &mut ratatui::Terminal<B>,
         future: F,
-    ) -> anyhow::Result<O>
+    ) -> anyhow::Result<Option<O>>
     where
         B: Backend,
         F: Future<Output = O>,
     {
+        let mut input_events = stream::pending();
+        let mut pending_events = VecDeque::new();
+        self.wait_for_future_with_redraw_and_input(
+            terminal,
+            future,
+            &mut input_events,
+            &mut pending_events,
+        )
+        .await
+    }
+
+    pub(crate) async fn wait_for_future_with_redraw_and_input<B, F, O, S>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+        future: F,
+        input_events: &mut S,
+        pending_events: &mut VecDeque<Event>,
+    ) -> anyhow::Result<Option<O>>
+    where
+        B: Backend,
+        F: Future<Output = O>,
+        S: Stream<Item = std::io::Result<Event>> + Unpin,
+    {
         let mut future = Box::pin(future);
-        tokio::select! {
-            result = &mut future => Ok(result),
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {
-                loop {
-                    terminal
-                        .draw(|frame| super::super::draw(frame, self))
-                        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                    tokio::select! {
-                        result = &mut future => return Ok(result),
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                            self.spinner_frame = self.spinner_frame.wrapping_add(1);
-                        }
-                    }
+        loop {
+            tokio::select! {
+                result = &mut future => return Ok(Some(result)),
+                event = input_events.next() => match event {
+                    Some(Ok(event)) if super::super::is_quit_key(&event) => return Ok(None),
+                    Some(Ok(event)) => pending_events.push_back(event),
+                    Some(Err(error)) => return Err(error.into()),
+                    None => return Err(anyhow::anyhow!("terminal input stream closed")),
+                },
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                    break;
+                }
+            }
+        }
+        loop {
+            terminal
+                .draw(|frame| super::super::draw(frame, self))
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            tokio::select! {
+                result = &mut future => return Ok(Some(result)),
+                event = input_events.next() => match event {
+                    Some(Ok(event)) if super::super::is_quit_key(&event) => return Ok(None),
+                    Some(Ok(event)) => pending_events.push_back(event),
+                    Some(Err(error)) => return Err(error.into()),
+                    None => return Err(anyhow::anyhow!("terminal input stream closed")),
+                },
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    self.spinner_frame = self.spinner_frame.wrapping_add(1);
                 }
             }
         }
