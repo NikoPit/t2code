@@ -216,11 +216,12 @@ impl ThreadListView {
                 Span::styled("]", shortcut),
             ]);
         }
-        super::footer::draw(
+        super::footer::draw_split(
             frame,
             areas[3],
+            0,
+            [self.models.footer(app.new_thread_settings(), harness_name)],
             [
-                self.models.footer(app.new_thread_settings(), harness_name),
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
             ],
@@ -356,8 +357,11 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
         assert!(footer.contains("Worktree on [w]"));
-        let start = UnicodeWidthStr::width(&footer[..footer.find("Worktree").unwrap()]) as u16;
+        let model_key = footer.find("[m]").unwrap() as u16 + 1;
         let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(model_key, 5)].fg, Color::DarkGray);
+        assert!(buffer[(model_key, 5)].modifier.contains(Modifier::BOLD));
+        let start = UnicodeWidthStr::width(&footer[..footer.find("Worktree").unwrap()]) as u16;
         assert_eq!(buffer[(start + 12, 5)].fg, Color::DarkGray);
         assert!(!buffer[(start + 12, 5)].modifier.contains(Modifier::BOLD));
         assert_eq!(buffer[(start + 13, 5)].fg, Color::DarkGray);
