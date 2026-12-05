@@ -59,8 +59,29 @@ pub struct HarnessThread {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadMessage {
-    pub id: String,
+    pub id: TranscriptMessageId,
     pub content: ThreadMessageContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptMessageId(String);
+
+impl TranscriptMessageId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for TranscriptMessageId {
+    fn from(id: String) -> Self {
+        Self(id)
+    }
+}
+
+impl From<&str> for TranscriptMessageId {
+    fn from(id: &str) -> Self {
+        Self(id.to_owned())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,16 +216,16 @@ pub enum RunEvent {
     ThreadIdChanged(String),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {
-        item_id: String,
+        item_id: TranscriptMessageId,
         delta: String,
     },
     /// Complete assistant text for an item, replacing any streamed text for that item.
     AssistantMessage {
-        item_id: String,
+        item_id: TranscriptMessageId,
         text: String,
     },
     Activity {
-        item_id: String,
+        item_id: TranscriptMessageId,
         activity: AgentActivity,
     },
     /// The backend accepted a follow-up for the active run.

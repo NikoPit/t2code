@@ -1118,7 +1118,7 @@ mod tests {
                 apply_run_event(
                     &mut ui,
                     RunEvent::Activity {
-                        item_id: format!("patch-1:file:{path}"),
+                        item_id: format!("patch-1:file:{path}").into(),
                         activity: AgentActivity {
                             status: Some(status),
                             kind: AgentActivityKind::FileChange {

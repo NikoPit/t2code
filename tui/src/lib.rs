@@ -496,7 +496,7 @@ mod tests {
         apply_run_event(
             &mut ui,
             RunEvent::AssistantTextDelta {
-                item_id: "answer".to_owned(),
+                item_id: "answer".into(),
                 delta: "New answer".to_owned(),
             },
         );
@@ -648,7 +648,7 @@ mod tests {
 
         events
             .send(RunEvent::AssistantMessage {
-                item_id: "message-1".to_owned(),
+                item_id: "message-1".into(),
                 text: "still running".to_owned(),
             })
             .await
@@ -1136,7 +1136,7 @@ mod tests {
         apply_run_event(
             &mut ui,
             RunEvent::AssistantTextDelta {
-                item_id: "assistant-1".to_owned(),
+                item_id: "assistant-1".into(),
                 delta: "Hello".to_owned(),
             },
         );

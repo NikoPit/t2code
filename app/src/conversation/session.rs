@@ -8,7 +8,7 @@ use t2code_harness::{
     RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
-use super::{PendingFollowUp, TranscriptContent, TranscriptEntry, TranscriptEntryId};
+use super::{PendingFollowUp, TranscriptContent, TranscriptEntry, TranscriptMessageId};
 
 pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
@@ -55,7 +55,7 @@ impl ThreadSession {
                     }
                 };
                 TranscriptEntry {
-                    id: message.id.into(),
+                    id: message.id,
                     content,
                 }
             })
@@ -83,7 +83,7 @@ impl ThreadSession {
         }
     }
 
-    fn append_assistant_delta(&mut self, item_id: TranscriptEntryId, delta: String) {
+    fn append_assistant_delta(&mut self, item_id: TranscriptMessageId, delta: String) {
         if let Some(entry) = self.transcript.iter_mut().find(|entry| entry.id == item_id) {
             match &mut entry.content {
                 TranscriptContent::Assistant { text } => text.push_str(&delta),
@@ -112,17 +112,17 @@ impl ThreadSession {
                 }
             }
             RunEvent::AssistantTextDelta { item_id, delta } => {
-                self.append_assistant_delta(item_id.into(), delta);
+                self.append_assistant_delta(item_id, delta);
             }
             RunEvent::AssistantMessage { item_id, text } => {
                 self.push_entry(TranscriptEntry {
-                    id: item_id.into(),
+                    id: item_id,
                     content: TranscriptContent::Assistant { text },
                 });
             }
             RunEvent::Activity { item_id, activity } => {
                 self.push_entry(TranscriptEntry {
-                    id: item_id.into(),
+                    id: item_id,
                     content: TranscriptContent::Activity(activity),
                 });
             }

@@ -470,7 +470,7 @@ mod tests {
             ]
             .into_iter()
             .map(|change| ThreadMessage {
-                id: format!("file-change-1:file:{}", change.path),
+                id: format!("file-change-1:file:{}", change.path).into(),
                 content: ThreadMessageContent::Activity(AgentActivity {
                     status: Some(ActivityStatus::Denied),
                     kind: AgentActivityKind::FileChange { change },

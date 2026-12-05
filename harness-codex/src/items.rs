@@ -1,6 +1,8 @@
 use codex_codes::{ThreadItem, ThreadItemPayload, UserInput};
 
-use t2code_harness::{AgentActivity, AgentActivityKind, ThreadMessage, ThreadMessageContent};
+use t2code_harness::{
+    AgentActivity, AgentActivityKind, ThreadMessage, ThreadMessageContent, TranscriptMessageId,
+};
 
 use super::activity::{
     command_status, display_command, file_change_activities, mcp_output, mcp_status,
@@ -47,6 +49,7 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
             changes,
             status,
         } => {
+            let id = TranscriptMessageId::from(id);
             return file_change_activities(&id, changes, status)
                 .into_iter()
                 .map(|(id, activity)| ThreadMessage {
@@ -85,7 +88,10 @@ pub(super) fn normalize_item(item: ThreadItem) -> Vec<ThreadMessage> {
         _ => return Vec::new(),
     };
 
-    vec![ThreadMessage { id, content }]
+    vec![ThreadMessage {
+        id: id.into(),
+        content,
+    }]
 }
 
 pub(super) fn normalize_history_item(item: ThreadItem) -> Vec<ThreadMessage> {
