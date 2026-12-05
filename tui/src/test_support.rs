@@ -5,7 +5,7 @@ use t2code_harness::{AgentActivityKind, Harness, RunEvent, test_support::test_th
 
 pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
     match &entry.content {
-        TranscriptContent::User { text }
+        TranscriptContent::User { text, .. }
         | TranscriptContent::Assistant { text }
         | TranscriptContent::System { text } => text,
         TranscriptContent::Activity(activity) => match &activity.kind {

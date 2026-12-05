@@ -18,7 +18,14 @@ pub struct RunRequest {
     pub working_dir: PathBuf,
     pub thread_id: String,
     pub prompt: String,
+    pub images: Vec<PromptImage>,
     pub model_settings: ModelSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptImage {
+    pub mime_type: String,
+    pub data: std::sync::Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,14 +66,40 @@ pub struct HarnessThread {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadMessage {
-    pub id: String,
+    pub id: TranscriptMessageId,
     pub content: ThreadMessageContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TranscriptMessageId(String);
+
+impl TranscriptMessageId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for TranscriptMessageId {
+    fn from(id: String) -> Self {
+        Self(id)
+    }
+}
+
+impl From<&str> for TranscriptMessageId {
+    fn from(id: &str) -> Self {
+        Self(id.to_owned())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadMessageContent {
-    User { text: String },
-    Assistant { text: String },
+    User {
+        text: String,
+        images: Vec<PromptImage>,
+    },
+    Assistant {
+        text: String,
+    },
     Activity(AgentActivity),
 }
 
@@ -150,6 +183,7 @@ pub struct FollowUpRequest {
     /// Identifies the submission for its acceptance or rejection event.
     pub id: String,
     pub text: String,
+    pub images: Vec<PromptImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,16 +229,16 @@ pub enum RunEvent {
     ThreadIdChanged(String),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {
-        item_id: String,
+        item_id: TranscriptMessageId,
         delta: String,
     },
     /// Complete assistant text for an item, replacing any streamed text for that item.
     AssistantMessage {
-        item_id: String,
+        item_id: TranscriptMessageId,
         text: String,
     },
     Activity {
-        item_id: String,
+        item_id: TranscriptMessageId,
         activity: AgentActivity,
     },
     /// The backend accepted a follow-up for the active run.
@@ -264,9 +298,14 @@ impl RunHandle {
     }
 
     /// Queues a tracked follow-up without waiting for the backend response.
-    pub fn queue_follow_up(&self, id: String, text: String) -> Result<()> {
+    pub fn queue_follow_up(
+        &self,
+        id: String,
+        text: String,
+        images: Vec<PromptImage>,
+    ) -> Result<()> {
         self.follow_ups
-            .try_send(FollowUpRequest { id, text })
+            .try_send(FollowUpRequest { id, text, images })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Closed(_) => {
                     anyhow::anyhow!("the run has already ended")

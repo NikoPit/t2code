@@ -216,11 +216,12 @@ impl ThreadListView {
                 Span::styled("]", shortcut),
             ]);
         }
-        super::footer::draw(
+        super::footer::draw_split(
             frame,
             areas[3],
+            0,
+            [self.models.footer(app.new_thread_settings(), harness_name)],
             [
-                self.models.footer(app.new_thread_settings(), harness_name),
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
             ],
@@ -356,8 +357,11 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
         assert!(footer.contains("Worktree on [w]"));
-        let start = UnicodeWidthStr::width(&footer[..footer.find("Worktree").unwrap()]) as u16;
+        let model_key = footer.find("[m]").unwrap() as u16 + 1;
         let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(model_key, 5)].fg, Color::DarkGray);
+        assert!(buffer[(model_key, 5)].modifier.contains(Modifier::BOLD));
+        let start = UnicodeWidthStr::width(&footer[..footer.find("Worktree").unwrap()]) as u16;
         assert_eq!(buffer[(start + 12, 5)].fg, Color::DarkGray);
         assert!(!buffer[(start + 12, 5)].modifier.contains(Modifier::BOLD));
         assert_eq!(buffer[(start + 13, 5)].fg, Color::DarkGray);
@@ -890,7 +894,9 @@ mod tests {
         ui.app.load_unread_thread_store(path.clone()).unwrap();
         ui.app.open_created_thread(thread.clone());
         ui.open_conversation();
-        ui.app.submit_prompt("work".to_owned(), &harness).await;
+        ui.app
+            .submit_prompt("work".to_owned(), Vec::new(), &harness)
+            .await;
         ui.show_threads();
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
@@ -952,7 +958,9 @@ mod tests {
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.app.open_created_thread(thread.clone());
         assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
-        ui.app.submit_prompt("work".to_owned(), &harness).await;
+        ui.app
+            .submit_prompt("work".to_owned(), Vec::new(), &harness)
+            .await;
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
         )));
@@ -997,7 +1005,9 @@ mod tests {
             let mut ui = Tui::new(std::env::temp_dir(), "Test");
             ui.app.open_created_thread(thread.clone());
             ui.open_conversation();
-            ui.app.submit_prompt("work".to_owned(), &harness).await;
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await;
             let session_id = ui.app.conversation().focused_id().unwrap();
             if !viewing_completed_thread {
                 let other = HarnessThread {
@@ -1019,7 +1029,9 @@ mod tests {
             );
             if !viewing_completed_thread {
                 ui.app.focus_thread(&thread);
-                ui.app.submit_prompt("more work".to_owned(), &harness).await;
+                ui.app
+                    .submit_prompt("more work".to_owned(), Vec::new(), &harness)
+                    .await;
                 assert!(ui.app.conversation().thread_is_running(&thread));
                 assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
             }

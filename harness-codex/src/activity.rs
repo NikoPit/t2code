@@ -7,6 +7,7 @@ use codex_codes::{
 
 use t2code_harness::{
     ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
+    TranscriptMessageId,
 };
 
 /// Extracts the script from Codex's POSIX shell wrapper for display only.
@@ -52,17 +53,17 @@ pub(super) fn mcp_status(status: CodexMcpStatus) -> ActivityStatus {
 }
 
 pub(super) fn file_change_activities(
-    item_id: &str,
+    item_id: &TranscriptMessageId,
     changes: Vec<FileUpdateChange>,
     status: PatchApplyStatus,
-) -> Vec<(String, AgentActivity)> {
+) -> Vec<(TranscriptMessageId, AgentActivity)> {
     let status = Some(file_change_status(status));
     changes
         .into_iter()
         .map(|change| {
             // Use the source path so IDs match across live updates and saved history,
             // even when Codex reports the files in a different order.
-            let id = format!("{item_id}:file:{}", change.path);
+            let id = format!("{}:file:{}", item_id.as_str(), change.path).into();
             let change = FileChange {
                 path: change.path,
                 kind: match change.kind {

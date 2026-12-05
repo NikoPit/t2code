@@ -42,7 +42,12 @@ impl Selection {
 
     /// Keep document coordinates stable while output arrives or the viewport scrolls.
     #[cfg(test)]
-    pub(super) fn update(&mut self, lines: &[Line<'_>], area: Rect, history_scroll: u16) -> u16 {
+    pub(super) fn update(
+        &mut self,
+        lines: &[Line<'_>],
+        area: Rect,
+        history_scroll: usize,
+    ) -> usize {
         let lines = Rc::from(
             lines
                 .iter()
@@ -57,8 +62,8 @@ impl Selection {
         lines: Rc<[Line<'static>]>,
         content_starts: Rc<[usize]>,
         area: Rect,
-        history_scroll: u16,
-    ) -> u16 {
+        history_scroll: usize,
+    ) -> usize {
         if let Some((_, end)) = self.range()
             && (area.width != self.area.width
                 || (!Rc::ptr_eq(&lines, &self.lines)
@@ -71,9 +76,9 @@ impl Selection {
         let scroll = if self.active() {
             self.scroll
         } else {
-            max_scroll.saturating_sub(usize::from(history_scroll))
+            max_scroll.saturating_sub(history_scroll)
         };
-        self.scroll = scroll.min(max_scroll).min(usize::from(u16::MAX));
+        self.scroll = scroll.min(max_scroll);
         self.lines = lines;
         self.content_starts = content_starts;
         self.area = area;
@@ -82,7 +87,7 @@ impl Selection {
         {
             self.focus = self.position(x, y);
         }
-        self.scroll as u16
+        self.scroll
     }
 
     pub(super) fn scroll_lines(&mut self, lines: i16) {

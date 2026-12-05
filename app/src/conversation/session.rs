@@ -5,10 +5,10 @@ use std::{
 
 use t2code_harness::{
     AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, ModelSettings,
-    RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
+    PromptImage, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
-use super::{PendingFollowUp, TranscriptContent, TranscriptEntry};
+use super::{PendingFollowUp, TranscriptContent, TranscriptEntry, TranscriptMessageId};
 
 pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
@@ -46,7 +46,9 @@ impl ThreadSession {
             .into_iter()
             .map(|message| {
                 let content = match message.content {
-                    ThreadMessageContent::User { text } => TranscriptContent::User { text },
+                    ThreadMessageContent::User { text, images } => {
+                        TranscriptContent::User { text, images }
+                    }
                     ThreadMessageContent::Assistant { text } => {
                         TranscriptContent::Assistant { text }
                     }
@@ -83,7 +85,7 @@ impl ThreadSession {
         }
     }
 
-    fn append_assistant_delta(&mut self, item_id: String, delta: String) {
+    fn append_assistant_delta(&mut self, item_id: TranscriptMessageId, delta: String) {
         if let Some(entry) = self.transcript.iter_mut().find(|entry| entry.id == item_id) {
             match &mut entry.content {
                 TranscriptContent::Assistant { text } => text.push_str(&delta),
@@ -127,15 +129,18 @@ impl ThreadSession {
                 });
             }
             RunEvent::FollowUpAccepted { id, text } => {
-                if self
+                if let Some(index) = self
                     .pending_follow_ups
                     .iter()
-                    .any(|pending| pending.id == id)
+                    .position(|pending| pending.id == id)
                 {
-                    self.pending_follow_ups.retain(|pending| pending.id != id);
+                    let pending = self.pending_follow_ups.remove(index);
                     self.push_entry(TranscriptEntry {
-                        id: format!("accepted-{id}"),
-                        content: TranscriptContent::User { text },
+                        id: format!("accepted-{id}").into(),
+                        content: TranscriptContent::User {
+                            text,
+                            images: pending.images,
+                        },
                     });
                 }
             }
@@ -218,6 +223,7 @@ impl ThreadSession {
         &mut self,
         working_dir: PathBuf,
         prompt: String,
+        images: Vec<PromptImage>,
         harness: &impl Harness,
     ) -> bool {
         if self.current_thread.is_none() {
@@ -225,7 +231,7 @@ impl ThreadSession {
         }
 
         let prompt = prompt.trim().to_owned();
-        if prompt.is_empty() {
+        if prompt.is_empty() && images.is_empty() {
             return false;
         }
 
@@ -243,11 +249,12 @@ impl ThreadSession {
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
             let id = format!("local-follow-up-{}", self.next_follow_up_id);
-            match run.queue_follow_up(id.clone(), prompt.clone()) {
+            match run.queue_follow_up(id.clone(), prompt.clone(), images.clone()) {
                 Ok(()) => {
                     self.pending_follow_ups.push(PendingFollowUp {
                         id,
                         text: prompt,
+                        images: images.clone(),
                         error: None,
                     });
                     return true;
@@ -269,9 +276,10 @@ impl ThreadSession {
             thread.preview = prompt.lines().next().unwrap_or_default().to_owned();
         }
         self.transcript.push(TranscriptEntry {
-            id: format!("local-user-{}", self.transcript.len()),
+            id: format!("local-user-{}", self.transcript.len()).into(),
             content: TranscriptContent::User {
                 text: prompt.clone(),
+                images: images.clone(),
             },
         });
         let thread_id = self
@@ -286,6 +294,7 @@ impl ThreadSession {
                 working_dir,
                 thread_id,
                 prompt,
+                images,
                 model_settings: self.model_settings.clone(),
             })
             .await
