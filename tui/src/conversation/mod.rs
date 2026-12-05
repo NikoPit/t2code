@@ -522,7 +522,16 @@ fn draw_footer(
         values.push("In worktree".to_owned());
     }
     values.push(thread_name.to_owned());
-    crate::footer::draw(frame, area, values);
+    crate::footer::draw(
+        frame,
+        Rect::new(
+            area.x.saturating_add(1),
+            area.y,
+            area.width.saturating_sub(1),
+            area.height,
+        ),
+        values,
+    );
 }
 
 fn harness_footer(
@@ -717,11 +726,11 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(
-            text.starts_with("Codex gpt-6.1-sol xhigh · workspace/t2code · New thread"),
+            text.starts_with(" Codex gpt-6.1-sol xhigh · workspace/t2code · New thread"),
             "footer text: {text:?}"
         );
 
-        let separator_x = "Codex gpt-6.1-sol xhigh".len() as u16;
+        let separator_x = " Codex gpt-6.1-sol xhigh".len() as u16;
         assert_eq!(
             terminal.backend().buffer()[(separator_x + 1, 0)].symbol(),
             "·"
