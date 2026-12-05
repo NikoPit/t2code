@@ -2,6 +2,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 #[cfg(test)]
 use t2code_harness::AgentActivityKind;
+pub use t2code_harness::TranscriptMessageId;
 use t2code_harness::{AgentActivity, HarnessThread, RunEvent, ThreadMessage};
 
 mod run;
@@ -18,7 +19,7 @@ pub struct RunUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
-    pub id: String,
+    pub id: TranscriptMessageId,
     pub content: TranscriptContent,
 }
 
@@ -26,22 +27,30 @@ pub struct TranscriptEntry {
 pub struct PendingFollowUp {
     pub id: String,
     pub text: String,
+    pub images: Vec<t2code_harness::PromptImage>,
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptContent {
-    User { text: String },
-    Assistant { text: String },
+    User {
+        text: String,
+        images: Vec<t2code_harness::PromptImage>,
+    },
+    Assistant {
+        text: String,
+    },
     Activity(AgentActivity),
-    System { text: String },
+    System {
+        text: String,
+    },
 }
 
 impl TranscriptEntry {
     #[cfg(test)]
     pub(crate) fn primary_text(&self) -> &str {
         match &self.content {
-            TranscriptContent::User { text }
+            TranscriptContent::User { text, .. }
             | TranscriptContent::Assistant { text }
             | TranscriptContent::System { text } => text,
             TranscriptContent::Activity(activity) => match &activity.kind {
@@ -215,7 +224,8 @@ mod tests {
     use crate::App;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use t2code_harness::{
-        AgentStatus, ApprovalRequest, HarnessError, RunHandle, RunOutcome, ThreadMessageContent,
+        AgentStatus, ApprovalRequest, HarnessError, PromptImage, RunHandle, RunOutcome,
+        ThreadMessageContent,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -289,7 +299,7 @@ mod tests {
                 reasoning_effort: "default".to_owned(),
             },
             vec![ThreadMessage {
-                id: "message-1".to_owned(),
+                id: "message-1".into(),
                 content: ThreadMessageContent::Assistant {
                     text: "Saved answer".to_owned(),
                 },
@@ -307,7 +317,9 @@ mod tests {
             "thread-1"
         );
         assert_eq!(
-            screen.focused_session().expect("thread is open").transcript[0].id,
+            screen.focused_session().expect("thread is open").transcript[0]
+                .id
+                .as_str(),
             "message-1"
         );
         assert_eq!(
@@ -324,14 +336,17 @@ mod tests {
     async fn prompts_append_to_the_selected_persistent_thread() {
         let harness = TestHarness::default();
         let mut app = conversation_app();
-        assert!(app.submit_prompt("first prompt".to_owned(), &harness).await);
+        assert!(
+            app.submit_prompt("first prompt".to_owned(), Vec::new(), &harness)
+                .await
+        );
         app.apply_run_event(RunEvent::AssistantMessage {
-            item_id: "item-0".to_owned(),
+            item_id: "item-0".into(),
             text: "first answer".to_owned(),
         });
         app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
         assert!(
-            app.submit_prompt("second prompt".to_owned(), &harness)
+            app.submit_prompt("second prompt".to_owned(), Vec::new(), &harness)
                 .await
         );
         assert_eq!(
@@ -343,7 +358,7 @@ mod tests {
             Some(&AgentStatus::Starting)
         );
         app.apply_run_event(RunEvent::AssistantMessage {
-            item_id: "item-1".to_owned(),
+            item_id: "item-1".into(),
             text: "second answer".to_owned(),
         });
         assert_eq!(
@@ -401,7 +416,10 @@ mod tests {
         let mut thread = test_thread();
         thread.working_dir = Some(thread_working_dir.clone());
         app.conversation.open(thread, Vec::new());
-        assert!(app.submit_prompt("hello".to_owned(), &harness).await);
+        assert!(
+            app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
+                .await
+        );
 
         assert_eq!(
             &*harness.started_working_dirs.lock().unwrap(),
@@ -426,14 +444,19 @@ mod tests {
             follow_ups,
         ));
         app.apply_run_event(RunEvent::Status(AgentStatus::Working));
+        let image = PromptImage {
+            mime_type: "image/png".to_owned(),
+            data: b"image".to_vec().into(),
+        };
         let backend = tokio::spawn(async move {
             let request = requests.recv().await.unwrap();
             assert_eq!(request.text, "check this result");
+            assert_eq!(request.images.len(), 1);
             request.id
         });
 
         assert!(
-            app.submit_prompt("  check this result  ".to_owned(), &harness)
+            app.submit_prompt("  check this result  ".to_owned(), vec![image], &harness,)
                 .await
         );
         assert!(
@@ -472,6 +495,15 @@ mod tests {
                 .len(),
             1
         );
+        let transcript = &app
+            .conversation
+            .focused_session()
+            .expect("thread is open")
+            .transcript[0];
+        let TranscriptContent::User { images, .. } = &transcript.content else {
+            panic!("accepted follow-up should be a user message");
+        };
+        assert_eq!(images.len(), 1);
         assert_eq!(
             app.conversation
                 .focused_session()
@@ -522,7 +554,7 @@ mod tests {
         });
 
         assert!(
-            app.submit_prompt("please continue".to_owned(), &harness)
+            app.submit_prompt("please continue".to_owned(), Vec::new(), &harness)
                 .await
         );
         let id = backend.await.unwrap();
@@ -669,7 +701,7 @@ mod tests {
 
         events_a
             .send(RunEvent::AssistantMessage {
-                item_id: "message-a".to_owned(),
+                item_id: "message-a".into(),
                 text: "background answer".to_owned(),
             })
             .await
@@ -705,7 +737,7 @@ mod tests {
 
         events_b
             .send(RunEvent::AssistantMessage {
-                item_id: "message-b".to_owned(),
+                item_id: "message-b".into(),
                 text: "second answer".to_owned(),
             })
             .await
@@ -783,6 +815,7 @@ mod tests {
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please continue".to_owned(),
+                images: Vec::new(),
                 error: None,
             });
         app.apply_run_event(RunEvent::FollowUpRejected {
@@ -814,11 +847,11 @@ mod tests {
     fn assistant_deltas_append_and_final_message_replaces_the_streamed_text() {
         let mut app = conversation_app();
         app.apply_run_event(RunEvent::AssistantTextDelta {
-            item_id: "item-1".to_owned(),
+            item_id: "item-1".into(),
             delta: "partial".to_owned(),
         });
         app.apply_run_event(RunEvent::AssistantTextDelta {
-            item_id: "item-1".to_owned(),
+            item_id: "item-1".into(),
             delta: " response".to_owned(),
         });
         assert_eq!(
@@ -831,7 +864,7 @@ mod tests {
         );
 
         app.apply_run_event(RunEvent::AssistantMessage {
-            item_id: "item-1".to_owned(),
+            item_id: "item-1".into(),
             text: "complete response".to_owned(),
         });
         assert_eq!(
@@ -873,11 +906,17 @@ mod tests {
     async fn prompt_submission_rejects_missing_threads_empty_text_and_overlapping_runs() {
         let harness = TestHarness::default();
         let mut app = App::new(std::env::temp_dir());
-        assert!(!app.submit_prompt("hello".to_owned(), &harness).await);
+        assert!(
+            !app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
+                .await
+        );
         assert!(app.conversation.focused_session().is_none());
 
         app.conversation.open(test_thread(), Vec::new());
-        assert!(!app.submit_prompt(" \n ".to_owned(), &harness).await);
+        assert!(
+            !app.submit_prompt(" \n ".to_owned(), Vec::new(), &harness)
+                .await
+        );
         assert!(
             app.conversation
                 .focused_session()
@@ -888,10 +927,13 @@ mod tests {
         assert!(harness.started_prompts.lock().unwrap().is_empty());
 
         assert!(
-            app.submit_prompt("  hello\nworld  ".to_owned(), &harness)
+            app.submit_prompt("  hello\nworld  ".to_owned(), Vec::new(), &harness)
                 .await
         );
-        assert!(!app.submit_prompt("second".to_owned(), &harness).await);
+        assert!(
+            !app.submit_prompt("second".to_owned(), Vec::new(), &harness)
+                .await
+        );
         assert_eq!(
             app.conversation
                 .focused_session()

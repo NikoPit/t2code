@@ -2,6 +2,7 @@ use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use codex_codes::{
     AppServerBuilder, ApprovalsReviewer, AskForApproval, AsyncClient,
     CommandExecutionApprovalDecision, CommandExecutionRequestApprovalResponse,
@@ -12,7 +13,7 @@ use codex_codes::{
 use tokio::time::timeout;
 
 use super::events::ApprovalKind;
-use t2code_harness::{ApprovalDecision, ModelSettings};
+use t2code_harness::{ApprovalDecision, ModelSettings, PromptImage};
 
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -65,6 +66,7 @@ pub(super) trait CodexSession: Send {
         &mut self,
         thread_id: String,
         prompt: String,
+        images: Vec<PromptImage>,
         settings: ModelSettings,
     ) -> Result<String>;
     async fn steer_turn(
@@ -72,6 +74,7 @@ pub(super) trait CodexSession: Send {
         thread_id: String,
         turn_id: String,
         prompt: String,
+        images: Vec<PromptImage>,
     ) -> Result<()>;
     async fn next_message(&mut self) -> Result<Option<ServerMessage>>;
     async fn approve(
@@ -111,6 +114,7 @@ impl CodexSession for AsyncClient {
         &mut self,
         thread_id: String,
         prompt: String,
+        images: Vec<PromptImage>,
         settings: ModelSettings,
     ) -> Result<String> {
         let turn = AsyncClient::turn_start(
@@ -119,10 +123,7 @@ impl CodexSession for AsyncClient {
                 thread_id,
                 model: settings.model,
                 effort: settings.reasoning_effort.map(codex_codes::ReasoningEffort),
-                input: vec![UserInput::Text {
-                    text: prompt,
-                    text_elements: None,
-                }],
+                input: user_input(prompt, images),
                 ..Default::default()
             },
         )
@@ -135,15 +136,13 @@ impl CodexSession for AsyncClient {
         thread_id: String,
         turn_id: String,
         prompt: String,
+        images: Vec<PromptImage>,
     ) -> Result<()> {
         AsyncClient::turn_steer(
             self,
             &TurnSteerParams {
                 expected_turn_id: turn_id,
-                input: vec![UserInput::Text {
-                    text: prompt,
-                    text_elements: None,
-                }],
+                input: user_input(prompt, images),
                 thread_id,
                 ..Default::default()
             },
@@ -207,6 +206,24 @@ impl CodexSession for AsyncClient {
         AsyncClient::shutdown(*self).await?;
         Ok(())
     }
+}
+
+fn user_input(prompt: String, images: Vec<PromptImage>) -> Vec<UserInput> {
+    let mut input = vec![UserInput::Text {
+        text: prompt,
+        text_elements: None,
+    }];
+    input.extend(images.into_iter().map(|image| UserInput::Image {
+        detail: None,
+        image: codex_codes::UserInputImageReference::Inline {
+            url: format!(
+                "data:{};base64,{}",
+                image.mime_type,
+                BASE64_STANDARD.encode(image.data.as_ref())
+            ),
+        },
+    }));
+    input
 }
 
 #[cfg(test)]
