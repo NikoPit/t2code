@@ -2,13 +2,52 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use image::ImageEncoder;
 use ratatui::layout::Size;
 use ratatui::style::Style;
-use ratatui_image::{Resize, picker::Picker};
+use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
 use t2code_harness::{ApprovalDecision, Harness, PromptImage};
 
 use super::super::{Screen, Tui};
 use super::ConversationView;
+
+pub(super) fn load_clipboard_image(
+    picker: Option<Picker>,
+) -> Option<(PromptImage, Option<Protocol>)> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let image = clipboard.get_image().ok()?;
+    prepare_image(image, picker.as_ref())
+}
+
+fn prepare_image(
+    image: arboard::ImageData<'_>,
+    picker: Option<&Picker>,
+) -> Option<(PromptImage, Option<Protocol>)> {
+    let (width, height) = (
+        u32::try_from(image.width).ok()?,
+        u32::try_from(image.height).ok()?,
+    );
+    let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())?;
+    let mut encoded = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut encoded)
+        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    let preview = picker.and_then(|picker| {
+        picker
+            .new_protocol(
+                image::DynamicImage::ImageRgba8(rgba),
+                Size::new(18, 6),
+                Resize::Fit(None),
+            )
+            .ok()
+    });
+    Some((
+        PromptImage {
+            mime_type: "image/png".to_owned(),
+            data: encoded.into(),
+        },
+        preview,
+    ))
+}
 
 impl Tui {
     pub(crate) fn open_conversation(&mut self) {
@@ -91,10 +130,13 @@ impl Tui {
             return;
         }
 
-        if key.code == KeyCode::Char('v')
-            && key.modifiers == KeyModifiers::CONTROL
-            && self.conversation.paste_image(self.image_picker.as_ref())
-        {
+        if is_image_paste_key(key.code, key.modifiers) {
+            if self.image_paste_task.is_none() {
+                self.image_paste_task = Some(tokio::task::spawn_blocking({
+                    let picker = self.image_picker.clone();
+                    move || load_clipboard_image(picker)
+                }));
+            }
             return;
         }
 
@@ -211,10 +253,27 @@ impl Tui {
             .await
         {
             self.conversation.invalidate_transcript_cache();
+            self.conversation
+                .sent_image_previews
+                .append(&mut self.conversation.pending_image_previews);
             self.conversation.clear_prompt();
         } else {
             self.conversation.pending_images = images;
         }
+    }
+}
+
+pub(super) fn is_image_paste_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    if code != KeyCode::Char('v') {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        modifiers == KeyModifiers::SUPER
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        modifiers == KeyModifiers::CONTROL
     }
 }
 
@@ -230,49 +289,11 @@ impl ConversationView {
         self.prompt_history_draft = None;
     }
 
-    fn paste_image(&mut self, picker: Option<&Picker>) -> bool {
-        let Ok(mut clipboard) = arboard::Clipboard::new() else {
-            return false;
-        };
-        let Ok(image) = clipboard.get_image() else {
-            return false;
-        };
-        self.attach_image(image, picker)
-    }
-
-    pub(super) fn attach_image(
-        &mut self,
-        image: arboard::ImageData<'_>,
-        picker: Option<&Picker>,
-    ) -> bool {
-        let (Ok(width), Ok(height)) = (u32::try_from(image.width), u32::try_from(image.height))
-        else {
-            return false;
-        };
-        let Some(rgba) = image::RgbaImage::from_raw(width, height, image.bytes.into_owned()) else {
-            return false;
-        };
-        let mut encoded = Vec::new();
-        if image::codecs::png::PngEncoder::new(&mut encoded)
-            .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
-            .is_err()
-        {
-            return false;
-        }
-        if let Some(picker) = picker
-            && let Ok(preview) = picker.new_protocol(
-                image::DynamicImage::ImageRgba8(rgba),
-                Size::new(18, 6),
-                Resize::Fit(None),
-            )
-        {
+    pub(crate) fn add_pasted_image(&mut self, image: PromptImage, preview: Option<Protocol>) {
+        if let Some(preview) = preview {
             self.pending_image_previews.push(preview);
         }
-        self.pending_images.push(PromptImage {
-            mime_type: "image/png".to_owned(),
-            data: encoded,
-        });
-        true
+        self.pending_images.push(image);
     }
 
     pub(super) fn set_input_text(&mut self, text: &str) {

@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 use ratatui_image::{Image, protocol::Protocol};
 use ratatui_textarea::TextArea;
@@ -31,6 +31,7 @@ pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
     pub(super) pending_images: Vec<PromptImage>,
     pub(super) pending_image_previews: Vec<Protocol>,
+    pub(super) sent_image_previews: Vec<Protocol>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
     pub(super) selection: RefCell<super::selection::Selection>,
@@ -59,6 +60,7 @@ impl Default for ConversationView {
             input: prompt_editor(),
             pending_images: Vec::new(),
             pending_image_previews: Vec::new(),
+            sent_image_previews: Vec::new(),
             history_scroll: 0,
             full_activity_details: false,
             selection: RefCell::default(),
@@ -78,7 +80,7 @@ impl ConversationView {
     fn image_preview_height(&self) -> u16 {
         self.pending_image_previews
             .iter()
-            .map(|preview| preview.size().height)
+            .map(|preview| preview.size().height.saturating_add(2))
             .max()
             .unwrap_or_default()
     }
@@ -116,6 +118,7 @@ impl ConversationView {
                 .min(usize::from(u16::MAX - 2)) as u16;
             input_height
                 .saturating_add(self.image_preview_height())
+                .saturating_add(u16::from(self.image_preview_height() > 0))
                 .saturating_add(2)
                 .min(max_composer_height)
         };
@@ -156,27 +159,35 @@ impl ConversationView {
                 let mut preview_x = input_area.x.saturating_add(2);
                 for preview in &self.pending_image_previews {
                     let size = preview.size();
-                    let width = size.width.min(input_area.right().saturating_sub(preview_x));
-                    if width == 0 {
+                    let panel_width = size.width.saturating_add(2);
+                    let panel_height = size.height.saturating_add(2);
+                    let width = panel_width.min(input_area.right().saturating_sub(preview_x));
+                    let height = panel_height.min(preview_height);
+                    if width < 3 || height < 3 {
                         break;
                     }
                     frame.render_widget(
+                        Block::default().borders(Borders::ALL),
+                        Rect::new(preview_x, input_area.y, width, height),
+                    );
+                    frame.render_widget(
                         Image::new(preview),
-                        Rect::new(
-                            preview_x,
-                            input_area.y,
-                            width,
-                            preview_height.min(size.height),
-                        ),
+                        Rect::new(preview_x + 1, input_area.y + 1, width - 2, height - 2),
                     );
                     preview_x = preview_x.saturating_add(width.saturating_add(1));
                 }
             }
             let text_area = Rect::new(
                 input_area.x,
-                input_area.y.saturating_add(preview_height),
+                input_area
+                    .y
+                    .saturating_add(preview_height)
+                    .saturating_add(u16::from(preview_height > 0)),
                 input_area.width,
-                input_area.height.saturating_sub(preview_height),
+                input_area
+                    .height
+                    .saturating_sub(preview_height)
+                    .saturating_sub(u16::from(preview_height > 0)),
             );
             frame.render_widget(
                 Paragraph::new("›").style(
@@ -217,7 +228,23 @@ impl ConversationView {
         area: Rect,
         conversation: &ThreadSession,
     ) {
-        let key = (area.width, self.full_activity_details);
+        let sent_preview_height = if self.sent_image_previews.is_empty() {
+            0
+        } else {
+            self.sent_image_previews
+                .iter()
+                .map(|image| image.size().height.saturating_add(2))
+                .max()
+                .unwrap_or_default()
+                .min(area.height.saturating_sub(1))
+        };
+        let transcript_area = Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            area.height.saturating_sub(sent_preview_height),
+        );
+        let key = (transcript_area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
         if cache.key != Some(key)
             || cache.dirty
@@ -225,7 +252,7 @@ impl ConversationView {
         {
             let (lines, content_starts, entries) = render_transcript(
                 conversation,
-                area.width,
+                transcript_area.width,
                 self.full_activity_details,
                 if cache.key == Some(key) {
                     &cache.entries
@@ -244,20 +271,42 @@ impl ConversationView {
         let scroll = selection.update_rendered(
             Rc::clone(&cache.lines),
             Rc::clone(&cache.content_starts),
-            area,
+            transcript_area,
             self.history_scroll,
         );
         let visible_lines = cache
             .lines
             .iter()
             .skip(usize::from(scroll))
-            .take(usize::from(area.height))
+            .take(usize::from(transcript_area.height))
             .cloned()
             .collect::<Vec<_>>();
         drop(cache);
 
-        frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
+        frame.render_widget(Paragraph::new(Text::from(visible_lines)), transcript_area);
         selection.highlight(frame);
+        if sent_preview_height > 0 {
+            let mut x = area.x.saturating_add(2);
+            let y = area.bottom().saturating_sub(sent_preview_height);
+            for preview in &self.sent_image_previews {
+                let size = preview.size();
+                let panel_width = size.width.saturating_add(2);
+                let width = panel_width.min(area.right().saturating_sub(x));
+                let height = size.height.saturating_add(2).min(sent_preview_height);
+                if width < 3 || height < 3 {
+                    break;
+                }
+                frame.render_widget(
+                    Block::default().borders(Borders::ALL),
+                    Rect::new(x, y, width, height),
+                );
+                frame.render_widget(
+                    Image::new(preview),
+                    Rect::new(x + 1, y + 1, width - 2, height - 2),
+                );
+                x = x.saturating_add(width.saturating_add(1));
+            }
+        }
     }
 }
 
@@ -1328,25 +1377,36 @@ mod tests {
         use ratatui_image::picker::{Picker, ProtocolType};
         let mut picker = Picker::halfblocks();
         picker.set_protocol_type(ProtocolType::Iterm2);
-        assert!(ui.conversation.attach_image(
-            arboard::ImageData {
-                width: 10,
-                height: 20,
-                bytes: [255, 0, 0, 255].repeat(200).into(),
+        let pixels = image::RgbaImage::from_pixel(10, 20, image::Rgba([255, 0, 0, 255]));
+        let preview = picker
+            .new_protocol(
+                image::DynamicImage::ImageRgba8(pixels),
+                ratatui::layout::Size::new(18, 6),
+                ratatui_image::Resize::Fit(None),
+            )
+            .unwrap();
+        ui.conversation.add_pasted_image(
+            PromptImage {
+                mime_type: "image/png".to_owned(),
+                data: Vec::new().into(),
             },
-            Some(&picker),
-        ));
+            Some(preview),
+        );
 
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         let buffer = terminal.backend().buffer();
         let preview_y = (0..10)
-            .find(|&y| buffer[(2, y)].symbol().contains("]1337;File=inline=1;"))
+            .find(|&y| buffer[(3, y)].symbol().contains("]1337;File=inline=1;"))
             .expect("image preview is rendered");
+        assert_eq!(buffer[(2, preview_y - 1)].symbol(), "┌");
         let prompt_y = (preview_y + 1..10)
             .find(|&y| buffer[(0, y)].symbol() == "›")
             .expect("prompt is below the preview");
-        assert_eq!(prompt_y, preview_y + 1);
+        assert_eq!(prompt_y, preview_y + 3);
+        ui.conversation
+            .sent_image_previews
+            .append(&mut ui.conversation.pending_image_previews);
         ui.conversation.clear_prompt();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
         assert!(
@@ -1355,8 +1415,34 @@ mod tests {
                 .buffer()
                 .content
                 .iter()
-                .all(|cell| { !cell.symbol().contains("]1337;File=inline=1;") })
+                .any(|cell| { cell.symbol().contains("]1337;File=inline=1;") })
         );
+    }
+
+    #[test]
+    fn image_paste_uses_the_platform_shortcut() {
+        #[cfg(target_os = "macos")]
+        {
+            assert!(super::input::is_image_paste_key(
+                KeyCode::Char('v'),
+                KeyModifiers::SUPER
+            ));
+            assert!(!super::input::is_image_paste_key(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL
+            ));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(super::input::is_image_paste_key(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL
+            ));
+            assert!(!super::input::is_image_paste_key(
+                KeyCode::Char('v'),
+                KeyModifiers::SUPER
+            ));
+        }
     }
 
     #[test]

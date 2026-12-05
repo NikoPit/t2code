@@ -25,7 +25,7 @@ pub struct RunRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptImage {
     pub mime_type: String,
-    pub data: Vec<u8>,
+    pub data: std::sync::Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

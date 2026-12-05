@@ -23,11 +23,12 @@ use crossterm::{
 use futures_util::StreamExt;
 use ratatui::DefaultTerminal;
 use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::Protocol;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
 use t2code_app::App;
-use t2code_harness::{Harness, HarnessThread, ModelCatalog, RunEvent};
+use t2code_harness::{Harness, HarnessThread, ModelCatalog, PromptImage, RunEvent};
 use threads::ThreadListView;
 
 const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -47,6 +48,7 @@ struct Tui {
     threads: ThreadListView,
     conversation: ConversationView,
     image_picker: Option<Picker>,
+    image_paste_task: Option<tokio::task::JoinHandle<Option<(PromptImage, Option<Protocol>)>>>,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -60,6 +62,7 @@ impl Tui {
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
             image_picker: None,
+            image_paste_task: None,
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -299,6 +302,7 @@ enum RuntimeInput {
     ModelsLoaded(Result<ModelCatalog>),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
+    ImagePasted(Result<Option<(PromptImage, Option<Protocol>)>, tokio::task::JoinError>),
     QuitConfirmationExpired,
 }
 
@@ -374,6 +378,8 @@ async fn run_terminal(
                     if model_load.is_some() => RuntimeInput::ModelsLoaded(result),
                 event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
                 _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
+                pasted = async { ui.image_paste_task.as_mut().expect("paste task is pending").await },
+                    if ui.image_paste_task.is_some() => RuntimeInput::ImagePasted(pasted),
             };
 
             match event {
@@ -391,6 +397,12 @@ async fn run_terminal(
                 RuntimeInput::QuitConfirmationExpired => ui.quit_deadline = None,
                 RuntimeInput::AnimationTick => {
                     ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
+                }
+                RuntimeInput::ImagePasted(result) => {
+                    ui.image_paste_task = None;
+                    if let Ok(Some((image, preview))) = result {
+                        ui.conversation.add_pasted_image(image, preview);
+                    }
                 }
                 RuntimeInput::Terminal(Some(Ok(event))) => {
                     ui.reset_quit_on_input(&event);

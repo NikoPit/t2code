@@ -214,7 +214,7 @@ fn user_input(prompt: String, images: Vec<PromptImage>) -> Vec<UserInput> {
             url: format!(
                 "data:{};base64,{}",
                 image.mime_type,
-                BASE64_STANDARD.encode(image.data)
+                BASE64_STANDARD.encode(image.data.as_ref())
             ),
         },
     }));
