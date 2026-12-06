@@ -9,7 +9,7 @@ mod wrapping;
 #[cfg(test)]
 mod test_support;
 
-use std::{ops::ControlFlow, path::PathBuf, time::Duration};
+use std::{collections::VecDeque, ops::ControlFlow, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -100,6 +100,15 @@ impl Tui {
         }
     }
 
+    fn confirm_quit(&mut self) -> ControlFlow<()> {
+        let now = Instant::now();
+        if self.quit_deadline.is_some_and(|deadline| now < deadline) {
+            return ControlFlow::Break(());
+        }
+        self.quit_deadline = Some(now + QUIT_CONFIRMATION_TIMEOUT);
+        ControlFlow::Continue(())
+    }
+
     async fn handle_terminal_event(
         &mut self,
         event: Event,
@@ -141,11 +150,7 @@ impl Tui {
                     return ControlFlow::Continue(());
                 }
                 if key.modifiers == KeyModifiers::CONTROL {
-                    let now = Instant::now();
-                    if self.quit_deadline.is_some_and(|deadline| now < deadline) {
-                        return ControlFlow::Break(());
-                    }
-                    self.quit_deadline = Some(now + QUIT_CONFIRMATION_TIMEOUT);
+                    return self.confirm_quit();
                 }
                 return ControlFlow::Continue(());
             }
@@ -248,6 +253,16 @@ fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
         && (modifiers == KeyModifiers::CONTROL
             || modifiers == KeyModifiers::SUPER
             || modifiers == (KeyModifiers::SUPER | KeyModifiers::SHIFT))
+}
+
+fn is_quit_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(key)
+            if key.kind == KeyEventKind::Press
+                && is_copy_key(key.code, key.modifiers)
+                && key.modifiers == KeyModifiers::CONTROL
+    )
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
@@ -368,6 +383,7 @@ async fn run_terminal(
     let mut initial_thread_load_pending = true;
     let mut model_load = None;
     let mut input_events = EventStream::new();
+    let mut pending_input_events = VecDeque::new();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -375,12 +391,16 @@ async fn run_terminal(
         loop {
             if ui.threads.models.refresh_requested && model_load.is_none() {
                 ui.threads.models.refresh_requested = false;
-                model_load = Some(Box::pin(load_models(ui.app.working_dir().to_path_buf(), &harness)));
+                model_load = Some(Box::pin(load_models(
+                    ui.app.working_dir().to_path_buf(),
+                    &harness,
+                )));
             }
             if let Some(error) = ui.app.take_unread_thread_store_error() {
-                ui.app.set_thread_status(Some(
-                    t2code_app::threads::ThreadStatus::error(format!("{error:#}")),
-                ));
+                ui.app
+                    .set_thread_status(Some(t2code_app::threads::ThreadStatus::error(format!(
+                        "{error:#}"
+                    ))));
             }
             if ui.threads.refresh_requested && thread_load.is_none() {
                 ui.threads.refresh_requested = false;
@@ -396,7 +416,12 @@ async fn run_terminal(
                 _ = async {
                     tokio::time::sleep_until(ui.quit_deadline.expect("quit confirmation is pending")).await;
                 }, if ui.quit_deadline.is_some() => RuntimeInput::QuitConfirmationExpired,
-                input = input_events.next() => RuntimeInput::Terminal(input),
+                input = async {
+                    match pending_input_events.pop_front() {
+                        Some(event) => Some(Ok(event)),
+                        None => input_events.next().await,
+                    }
+                } => RuntimeInput::Terminal(input),
                 result = async { thread_load.as_mut().expect("thread load is pending").await },
                     if thread_load.is_some() => {
                     RuntimeInput::ThreadsLoaded(result)
@@ -440,7 +465,18 @@ async fn run_terminal(
                     }
                     if ui.is_thread_action_event(&event) {
                         if let Some(action) = ui.thread_action_for_event(&event) {
-                            ui.execute_thread_action(action, &harness, terminal).await?;
+                            if !ui
+                                .execute_thread_action(
+                                    action,
+                                    &harness,
+                                    terminal,
+                                    &mut input_events,
+                                    &mut pending_input_events,
+                                )
+                                .await?
+                            {
+                                break;
+                            }
                         }
                     } else if ui.handle_terminal_event(event, &harness).await.is_break() {
                         break;
@@ -886,7 +922,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_thread_is_visible_and_interactive_while_the_backend_listing_is_pending() {
-        use futures_util::FutureExt;
+        use futures_util::{FutureExt, stream};
         use ratatui::{Terminal, backend::TestBackend};
         use std::sync::Arc;
         use tokio::sync::Semaphore;
@@ -907,9 +943,15 @@ mod tests {
         let mut ui = Tui::new(std::env::temp_dir(), "Test");
         ui.apply_thread_refresh_result(Ok(vec![test_thread()]));
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
-        ui.execute_thread_action(threads::ThreadAction::Create, &harness, &mut terminal)
-            .await
-            .unwrap();
+        ui.execute_thread_action(
+            threads::ThreadAction::Create,
+            &harness,
+            &mut terminal,
+            &mut stream::pending(),
+            &mut VecDeque::new(),
+        )
+        .await
+        .unwrap();
         let session_id = ui.app.conversation().focused_id().unwrap();
         ui.conversation.input.get_mut().insert_str("first message");
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;

@@ -542,7 +542,10 @@ mod tests {
         Screen, Tui,
         test_support::{dispatch, key, mouse_scroll},
     };
+    use std::collections::VecDeque;
+
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
+    use futures_util::stream;
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_harness::{Harness, test_support::TestHarness};
 
@@ -650,6 +653,8 @@ mod tests {
                     super::super::ThreadAction::Create,
                     &harness,
                     &mut terminal,
+                    &mut stream::pending(),
+                    &mut VecDeque::new(),
                 )
                 .await
                 .unwrap();
