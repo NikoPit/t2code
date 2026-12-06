@@ -186,6 +186,28 @@ mod tests {
     }
 
     #[test]
+    fn compares_markdown_image_fallback_with_literal_img_text() {
+        let markdown_image = render("![Generated picture](generated.png)", 80, Style::default());
+        let literal_text = render("[img] Generated picture", 80, Style::default());
+
+        assert_eq!(markdown_image[0].to_string(), "• [img] Generated picture");
+        assert_eq!(literal_text[0].to_string(), "• [img] Generated picture");
+        assert!(markdown_image[0].spans.iter().any(|span| {
+            span.content.starts_with("[img]")
+                && span
+                    .style
+                    .add_modifier
+                    .contains(Modifier::DIM | Modifier::ITALIC)
+        }));
+        assert!(literal_text[0].spans.iter().all(|span| {
+            !span
+                .style
+                .add_modifier
+                .contains(Modifier::DIM | Modifier::ITALIC)
+        }));
+    }
+
+    #[test]
     fn fenced_code_is_highlighted_without_fences_or_solid_backgrounds() {
         let lines = render(
             "```rust\nfn main() {\n    println!(\"hello\");\n}\n```",
