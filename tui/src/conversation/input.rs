@@ -136,6 +136,12 @@ impl Tui {
                 MouseEventKind::ScrollUp => self.conversation.scroll_history_lines(3),
                 MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
                 MouseEventKind::Down(MouseButton::Left) => {
+                    if self
+                        .conversation
+                        .remove_pending_image_at(mouse.column, mouse.row)
+                    {
+                        return;
+                    }
                     if let Some(url) = self.conversation.link_at(mouse.column, mouse.row) {
                         let _ = open::that(url);
                     } else {
@@ -265,6 +271,19 @@ impl Tui {
             } else {
                 self.submit_prompt(harness).await;
             }
+            return;
+        }
+
+        if key.code == KeyCode::Backspace
+            && self
+                .conversation
+                .input
+                .borrow()
+                .lines()
+                .iter()
+                .all(|line| line.is_empty())
+            && self.conversation.remove_last_pending_image()
+        {
             return;
         }
 
@@ -429,14 +448,57 @@ impl ConversationView {
         *self.input_area.get_mut() = None;
         self.pending_images.clear();
         self.pending_image_previews.clear();
+        self.pending_image_preview_indices.clear();
+        self.pending_image_preview_areas.borrow_mut().clear();
         self.history_scroll.set(0);
     }
 
     pub(crate) fn add_pasted_image(&mut self, image: PromptImage, preview: Option<Protocol>) {
+        let image_index = self.pending_images.len();
         if let Some(preview) = preview {
             self.pending_image_previews.push(preview);
+            self.pending_image_preview_indices.push(image_index);
         }
         self.pending_images.push(image);
+    }
+
+    fn remove_pending_image(&mut self, image_index: usize) -> bool {
+        if image_index >= self.pending_images.len() {
+            return false;
+        }
+        self.pending_images.remove(image_index);
+        if let Some(preview_index) = self
+            .pending_image_preview_indices
+            .iter()
+            .position(|&index| index == image_index)
+        {
+            self.pending_image_previews.remove(preview_index);
+            self.pending_image_preview_indices.remove(preview_index);
+        }
+        for index in &mut self.pending_image_preview_indices {
+            if *index > image_index {
+                *index -= 1;
+            }
+        }
+        self.pending_image_preview_areas.borrow_mut().clear();
+        true
+    }
+
+    pub(super) fn remove_last_pending_image(&mut self) -> bool {
+        self.pending_images
+            .len()
+            .checked_sub(1)
+            .is_some_and(|index| self.remove_pending_image(index))
+    }
+
+    pub(super) fn remove_pending_image_at(&mut self, x: u16, y: u16) -> bool {
+        let image_index = self
+            .pending_image_preview_areas
+            .borrow()
+            .iter()
+            .find(|(area, _)| area.contains(ratatui::layout::Position { x, y }))
+            .map(|(_, image_index)| *image_index);
+        image_index.is_some_and(|index| self.remove_pending_image(index))
     }
 
     pub(super) fn set_input_text(&mut self, text: &str) {

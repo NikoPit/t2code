@@ -37,6 +37,8 @@ pub(super) struct ConversationView {
     input_area: RefCell<Option<Rect>>,
     pub(super) pending_images: Vec<PromptImage>,
     pub(super) pending_image_previews: Vec<Protocol>,
+    pending_image_preview_indices: Vec<usize>,
+    pending_image_preview_areas: RefCell<Vec<(Rect, usize)>>,
     pub(super) sent_image_previews: HashMap<SessionId, HashMap<TranscriptMessageId, Vec<Protocol>>>,
     pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: Cell<usize>,
@@ -73,6 +75,8 @@ impl Default for ConversationView {
             input_area: RefCell::new(None),
             pending_images: Vec::new(),
             pending_image_previews: Vec::new(),
+            pending_image_preview_indices: Vec::new(),
+            pending_image_preview_areas: RefCell::new(Vec::new()),
             sent_image_previews: HashMap::new(),
             image_paste_error: None,
             history_scroll: Cell::new(0),
@@ -224,7 +228,9 @@ impl ConversationView {
                 .min(input_area.height.saturating_sub(1));
             if preview_height > 0 {
                 let mut preview_x = input_area.x.saturating_add(2);
-                for preview in &self.pending_image_previews {
+                let mut preview_areas = self.pending_image_preview_areas.borrow_mut();
+                preview_areas.clear();
+                for (preview_index, preview) in self.pending_image_previews.iter().enumerate() {
                     let size = preview.size();
                     let width = size
                         .width
@@ -242,8 +248,18 @@ impl ConversationView {
                         Image::new(preview),
                         Rect::new(preview_x + 1, input_area.y + 1, width - 2, height - 2),
                     );
+                    if let Some(&image_index) =
+                        self.pending_image_preview_indices.get(preview_index)
+                    {
+                        preview_areas.push((
+                            Rect::new(preview_x, input_area.y, width, height),
+                            image_index,
+                        ));
+                    }
                     preview_x = preview_x.saturating_add(width.saturating_add(1));
                 }
+            } else {
+                self.pending_image_preview_areas.borrow_mut().clear();
             }
             let editor_area = Rect::new(
                 input_area.x.saturating_add(2),
@@ -916,6 +932,93 @@ mod tests {
             + 2;
         assert_eq!(message_y - image_y, image_height - 1);
         assert_eq!(buffer[(0, image_y)].symbol(), "▎");
+    }
+
+    #[tokio::test]
+    async fn backspace_on_an_empty_prompt_removes_the_last_pending_image() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.conversation.add_pasted_image(
+            PromptImage {
+                mime_type: "image/png".to_owned(),
+                data: b"first".to_vec().into(),
+            },
+            None,
+        );
+        ui.conversation.add_pasted_image(
+            PromptImage {
+                mime_type: "image/png".to_owned(),
+                data: b"last".to_vec().into(),
+            },
+            None,
+        );
+
+        dispatch(
+            &mut ui,
+            crate::test_support::key(KeyCode::Backspace),
+            &harness,
+        )
+        .await;
+
+        assert_eq!(ui.conversation.pending_images.len(), 1);
+        assert_eq!(ui.conversation.pending_images[0].data.as_ref(), b"first");
+    }
+
+    #[tokio::test]
+    async fn clicking_a_pending_image_removes_that_image() {
+        use crossterm::event::{MouseButton, MouseEvent};
+        use ratatui::layout::Size;
+        use ratatui_image::{Resize, picker::Picker};
+
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.conversation.add_pasted_image(
+            PromptImage {
+                mime_type: "image/png".to_owned(),
+                data: b"without-preview".to_vec().into(),
+            },
+            None,
+        );
+        let picker = Picker::halfblocks();
+        let preview = picker
+            .new_protocol(
+                image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                    10,
+                    10,
+                    image::Rgba([255, 0, 0, 255]),
+                )),
+                Size::new(18, 6),
+                Resize::Fit(None),
+            )
+            .unwrap();
+        ui.conversation.add_pasted_image(
+            PromptImage {
+                mime_type: "image/png".to_owned(),
+                data: b"with-preview".to_vec().into(),
+            },
+            Some(preview),
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let preview_area = ui.conversation.pending_image_preview_areas.borrow()[0].0;
+        dispatch(
+            &mut ui,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: preview_area.x,
+                row: preview_area.y,
+                modifiers: KeyModifiers::empty(),
+            }),
+            &harness,
+        )
+        .await;
+
+        assert_eq!(ui.conversation.pending_images.len(), 1);
+        assert_eq!(
+            ui.conversation.pending_images[0].data.as_ref(),
+            b"without-preview"
+        );
     }
 
     #[tokio::test]
