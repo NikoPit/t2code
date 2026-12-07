@@ -193,11 +193,8 @@ pub(super) fn image_protocol(
     use base64::{Engine, prelude::BASE64_STANDARD};
 
     let image = match source {
-        ImageSource::Path(path) => image::open(path).ok(),
-        ImageSource::Base64(data) => BASE64_STANDARD
-            .decode(data)
-            .ok()
-            .and_then(|bytes| image::load_from_memory(&bytes).ok()),
+        ImageSource::Path(path) => std::fs::read(path).ok().and_then(decode_image),
+        ImageSource::Base64(data) => BASE64_STANDARD.decode(data).ok().and_then(decode_image),
         ImageSource::Unavailable => None,
     }?;
     let width = width.saturating_sub(2).min(64);
@@ -207,6 +204,30 @@ pub(super) fn image_protocol(
     picker
         .new_protocol(image, Size::new(width, 16), Resize::Fit(None))
         .ok()
+}
+
+fn decode_image(bytes: Vec<u8>) -> Option<image::DynamicImage> {
+    image::load_from_memory(&bytes)
+        .ok()
+        .or_else(|| decode_svg(&bytes))
+}
+
+fn decode_svg(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut options = resvg::usvg::Options::default();
+    options.fontdb_mut().load_system_fonts();
+    let tree = resvg::usvg::Tree::from_data(bytes, &options).ok()?;
+    let size = tree.size();
+    let scale = (2048.0 / size.width().max(size.height())).min(1.0);
+    let width = (size.width() * scale).ceil() as u32;
+    let height = (size.height() * scale).ceil() as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let image = image::RgbaImage::from_raw(width, height, pixmap.take())?;
+    Some(image::DynamicImage::ImageRgba8(image))
 }
 
 fn image_fallback(source: &ImageSource, width: u16) -> Vec<Line<'static>> {
@@ -438,6 +459,14 @@ mod tests {
 
         assert!(protocol.size().width > 0);
         assert!(protocol.size().height > 0);
+    }
+
+    #[test]
+    fn svg_images_are_rasterized_with_their_colors() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#e02040"/></svg>"##;
+        let image = decode_svg(svg).unwrap().to_rgba8();
+
+        assert_eq!(image.get_pixel(0, 0).0, [224, 32, 64, 255]);
     }
 
     fn command_activity(command: &str) -> AgentActivity {
