@@ -58,12 +58,15 @@ impl ApprovalPrompt {
         }
         let marker_style = Style::default().fg(Color::Yellow);
         let action_row = actions_y.saturating_sub(area.y);
+        let first_text_row = lines.iter().position(|line| !line.to_string().is_empty());
+        let last_text_row = lines.iter().rposition(|line| !line.to_string().is_empty());
         let marker_lines = (0..area.height)
             .map(|row| {
-                let has_text = lines
-                    .get(usize::from(row))
-                    .is_some_and(|line| !line.to_string().is_empty());
-                if has_text || row == action_row {
+                let row_index = usize::from(row);
+                let is_inside_text = first_text_row
+                    .zip(last_text_row)
+                    .is_some_and(|(first, last)| (first..=last).contains(&row_index));
+                if is_inside_text || row == action_row {
                     Line::from(Span::styled("▎ ", marker_style))
                 } else {
                     Line::default()
