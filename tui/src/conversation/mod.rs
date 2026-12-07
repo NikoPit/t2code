@@ -501,14 +501,14 @@ fn render_transcript(
             ]));
             content_starts.push(2);
             source_ranges.push(None);
-            rendered_entries.push((
-                entry.clone(),
-                lines[group_start..].to_vec(),
-                content_starts[group_start..].to_vec(),
-                vec![None],
-                String::new(),
-            ));
             if expanded_activity_groups {
+                rendered_entries.push((
+                    entry.clone(),
+                    lines[group_start..].to_vec(),
+                    content_starts[group_start..].to_vec(),
+                    vec![None],
+                    String::new(),
+                ));
                 for activity_entry in &conversation.transcript[index..end] {
                     let TranscriptContent::Activity(activity) = &activity_entry.content else {
                         unreachable!();
@@ -532,6 +532,13 @@ fn render_transcript(
                 lines.push(Line::default());
                 content_starts.push(0);
                 source_ranges.push(None);
+                rendered_entries.push((
+                    entry.clone(),
+                    lines[group_start..].to_vec(),
+                    content_starts[group_start..].to_vec(),
+                    source_ranges[group_start..].to_vec(),
+                    String::new(),
+                ));
             }
             index = end;
             continue;
@@ -869,6 +876,13 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
+                id: "activity-before-image".into(),
+                content: TranscriptContent::Activity(command_activity("cargo test")),
+            });
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
                 id: "user-image".into(),
                 content: TranscriptContent::User {
                     text: "inspect this".to_owned(),
@@ -894,6 +908,13 @@ mod tests {
             .find(|&y| row_text(y).contains("inspect this"))
             .expect("user message is rendered");
         assert!(image_y < message_y);
+        let session_id = ui.app.conversation().focused_id().expect("thread is open");
+        let image_entry_id = TranscriptMessageId::from("user-image");
+        let image_height = ui.conversation.sent_image_previews[&session_id][&image_entry_id][0]
+            .size()
+            .height
+            + 2;
+        assert_eq!(message_y - image_y, image_height - 1);
         assert_eq!(buffer[(0, image_y)].symbol(), "▎");
     }
 
