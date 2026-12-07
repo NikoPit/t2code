@@ -14,7 +14,7 @@ pub(super) struct ApprovalPrompt {
 impl ApprovalPrompt {
     pub(super) fn new(description: &str, width: u16) -> Self {
         let text_width = width.saturating_sub(2);
-        let mut lines = Vec::new();
+        let mut lines = vec![Line::default()];
         lines.extend(
             wrap_with_indent("Allow this action?", text_width, "", "")
                 .into_iter()
@@ -29,6 +29,7 @@ impl ApprovalPrompt {
                     .map(Line::raw),
             );
         }
+        lines.push(Line::default());
         Self { lines }
     }
 
@@ -56,8 +57,18 @@ impl ApprovalPrompt {
             ));
         }
         let marker_style = Style::default().fg(Color::Yellow);
+        let action_row = actions_y.saturating_sub(area.y);
         let marker_lines = (0..area.height)
-            .map(|_| Line::from(Span::styled("▎ ", marker_style)))
+            .map(|row| {
+                let has_text = lines
+                    .get(usize::from(row))
+                    .is_some_and(|line| !line.to_string().is_empty());
+                if has_text || row == action_row {
+                    Line::from(Span::styled("▎ ", marker_style))
+                } else {
+                    Line::default()
+                }
+            })
             .collect::<Vec<_>>();
         frame.render_widget(
             Paragraph::new(marker_lines),
