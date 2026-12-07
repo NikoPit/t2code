@@ -23,11 +23,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(working_dir: PathBuf) -> Self {
-        Self::with_config(working_dir, Config::default())
-    }
-
-    pub fn with_config(working_dir: PathBuf, config: Config) -> Self {
+    pub fn new(working_dir: PathBuf, config: Config) -> Self {
         Self {
             worktree_settings: worktrees::WorktreeSettings::new(&working_dir),
             working_dir,
@@ -157,7 +153,7 @@ mod tests {
     #[tokio::test]
     async fn thread_operations_load_history_without_terminal_state() {
         let harness = TestHarness::default();
-        let mut app = App::new(std::env::temp_dir());
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.initialize(&harness).await;
         assert_eq!(app.threads.items, vec![test_thread()]);
 

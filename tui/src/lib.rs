@@ -55,7 +55,7 @@ struct Tui {
 impl Tui {
     fn with_config(working_dir: PathBuf, harness_name: &'static str, config: Config) -> Self {
         Self {
-            app: App::with_config(working_dir, config),
+            app: App::new(working_dir, config),
             screen: Screen::Threads,
             harness_name,
             threads: ThreadListView::default(),
