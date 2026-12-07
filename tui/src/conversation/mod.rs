@@ -265,8 +265,7 @@ impl ConversationView {
             let marker_style = Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD);
-            let marker_height = editor_area.height.saturating_add(preview_height);
-            let marker_lines = (0..marker_height)
+            let marker_lines = (0..input_area.height)
                 .map(|_| Line::from(Span::styled("▎ ", marker_style)))
                 .collect::<Vec<_>>();
             frame.render_widget(
@@ -275,7 +274,7 @@ impl ConversationView {
                     input_area.x,
                     input_area.y,
                     2.min(input_area.width),
-                    marker_height,
+                    input_area.height,
                 ),
             );
             frame.render_widget(&*input, editor_area);
@@ -502,14 +501,14 @@ fn render_transcript(
             ]));
             content_starts.push(2);
             source_ranges.push(None);
-            rendered_entries.push((
-                entry.clone(),
-                lines[group_start..].to_vec(),
-                content_starts[group_start..].to_vec(),
-                vec![None],
-                String::new(),
-            ));
             if expanded_activity_groups {
+                rendered_entries.push((
+                    entry.clone(),
+                    lines[group_start..].to_vec(),
+                    content_starts[group_start..].to_vec(),
+                    vec![None],
+                    String::new(),
+                ));
                 for activity_entry in &conversation.transcript[index..end] {
                     let TranscriptContent::Activity(activity) = &activity_entry.content else {
                         unreachable!();
@@ -533,6 +532,13 @@ fn render_transcript(
                 lines.push(Line::default());
                 content_starts.push(0);
                 source_ranges.push(None);
+                rendered_entries.push((
+                    entry.clone(),
+                    lines[group_start..].to_vec(),
+                    content_starts[group_start..].to_vec(),
+                    source_ranges[group_start..].to_vec(),
+                    String::new(),
+                ));
             }
             index = end;
             continue;
@@ -870,6 +876,13 @@ mod tests {
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
+                id: "activity-before-image".into(),
+                content: TranscriptContent::Activity(command_activity("cargo test")),
+            });
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
                 id: "user-image".into(),
                 content: TranscriptContent::User {
                     text: "inspect this".to_owned(),
@@ -895,6 +908,13 @@ mod tests {
             .find(|&y| row_text(y).contains("inspect this"))
             .expect("user message is rendered");
         assert!(image_y < message_y);
+        let session_id = ui.app.conversation().focused_id().expect("thread is open");
+        let image_entry_id = TranscriptMessageId::from("user-image");
+        let image_height = ui.conversation.sent_image_previews[&session_id][&image_entry_id][0]
+            .size()
+            .height
+            + 2;
+        assert_eq!(message_y - image_y, image_height - 1);
         assert_eq!(buffer[(0, image_y)].symbol(), "▎");
     }
 
@@ -1703,29 +1723,42 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
             terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
             let buffer = terminal.backend().buffer();
+            let actions_y = height - 3;
+            assert_eq!(buffer[(0, actions_y)].symbol(), "▎");
+            assert_eq!(buffer[(0, actions_y)].fg, Color::Yellow);
             let rows = (0..height)
                 .map(|y| {
-                    (0..40)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                        .trim_end()
-                        .to_owned()
+                    let row = (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+                    let row = row.trim_end();
+                    if let Some(row) = row.strip_prefix("▎") {
+                        row.strip_prefix(' ').unwrap_or(row).to_owned()
+                    } else {
+                        row.to_owned()
+                    }
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(rows[usize::from(height - 3)], "  allow y · deny n");
+            assert_eq!(rows[usize::from(height - 3)], "allow y · deny n");
             if height == 28 {
                 let title_y = rows
                     .iter()
-                    .position(|row| row == "  Allow this action?")
+                    .position(|row| row == "Allow this action?")
                     .unwrap();
+                let actions_y = rows
+                    .iter()
+                    .position(|row| row == "allow y · deny n")
+                    .unwrap();
+                assert_ne!(buffer[(0, title_y as u16 - 1)].symbol(), "▎");
+                assert_eq!(buffer[(0, title_y as u16 + 1)].symbol(), "▎");
+                assert_eq!(buffer[(0, actions_y as u16 - 1)].symbol(), "▎");
+                assert_ne!(buffer[(0, actions_y as u16 + 1)].symbol(), "▎");
                 assert_eq!(rows[title_y + 1], "");
-                assert_eq!(rows[title_y + 2], "  $ cargo test --workspace");
+                assert_eq!(rows[title_y + 2], "$ cargo test --workspace");
                 assert_eq!(rows[title_y + 3], "");
-                assert_eq!(rows[title_y + 4], "  Download dependencies with network");
-                assert_eq!(rows[title_y + 5], "  access before running the full test");
-                assert_eq!(rows[title_y + 6], "  suite.");
-                assert_eq!(rows[title_y + 7], "  Requested write access: /tmp/t2code-");
-                assert_eq!(rows[title_y + 8], "  tests");
+                assert_eq!(rows[title_y + 4], "Download dependencies with network");
+                assert_eq!(rows[title_y + 5], "access before running the full test");
+                assert_eq!(rows[title_y + 6], "suite.");
+                assert_eq!(rows[title_y + 7], "Requested write access: /tmp/t2code-");
+                assert_eq!(rows[title_y + 8], "tests");
             } else {
                 assert!(rows.iter().any(|row| row.ends_with("...")));
             }
