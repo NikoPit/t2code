@@ -350,7 +350,7 @@ mod tests {
     async fn w_toggles_worktree_mode_on_press_without_modifiers_and_outside_dialogs() {
         let repository = git_repository();
         let harness = TestHarness::default();
-        let mut ui = Tui::with_config(
+        let mut ui = Tui::new(
             repository.path().to_owned(),
             "Test",
             t2code_app::Config::default(),
@@ -418,7 +418,7 @@ mod tests {
         for redraw in [false, true] {
             let repository = git_repository();
             let harness = TestHarness::default();
-            let mut ui = Tui::with_config(
+            let mut ui = Tui::new(
                 repository.path().to_owned(),
                 "Test",
                 t2code_app::Config::default(),
@@ -461,7 +461,7 @@ mod tests {
     async fn unavailable_and_failed_worktrees_keep_the_thread_menu_open() {
         let harness = TestHarness::default();
         let directory = tempfile::tempdir().unwrap();
-        let mut ui = Tui::with_config(
+        let mut ui = Tui::new(
             directory.path().to_owned(),
             "Test",
             t2code_app::Config::default(),
@@ -473,7 +473,7 @@ mod tests {
             t2code_app::threads::StatusKind::Error
         );
         let repository = git_repository();
-        let mut ui = Tui::with_config(
+        let mut ui = Tui::new(
             repository.path().to_owned(),
             "Test",
             t2code_app::Config::default(),
@@ -537,7 +537,7 @@ mod tests {
     #[tokio::test]
     async fn mouse_wheel_moves_thread_selection() {
         let harness = TestHarness::default();
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items = (0..6)
             .map(|index| HarnessThread {
                 id: format!("thread-{index}"),
@@ -561,7 +561,7 @@ mod tests {
         let repository = git_repository();
         let source = repository.path().canonicalize().unwrap();
         let harness = TestHarness::default();
-        let mut ui = Tui::with_config(source.clone(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(source.clone(), "Test", t2code_app::Config::default());
         ui.app.toggle_worktrees().unwrap();
         let worktree = HarnessThread {
             id: "worktree".to_owned(),
@@ -634,7 +634,7 @@ mod tests {
     #[tokio::test]
     async fn thread_order_stays_fixed_until_the_menu_is_reopened() {
         let harness = TestHarness::default();
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         let first = HarnessThread {
             id: "first".to_owned(),
             ..test_thread()
@@ -664,7 +664,7 @@ mod tests {
         let thread = test_thread();
         let thread_id = thread.id.clone();
         let harness = TestHarness::default();
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(thread.clone());
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-2".to_owned(),
@@ -797,7 +797,7 @@ mod tests {
         let thread = test_thread();
         let thread_id = thread.id.clone();
         let harness = TestHarness::default();
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(thread.clone());
         ui.app.open_loaded_thread(thread.clone(), Vec::new());
 
@@ -816,7 +816,7 @@ mod tests {
 
     #[test]
     fn thread_screen_lists_threads_with_worktree_footer() {
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(test_thread());
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -844,7 +844,7 @@ mod tests {
         use t2code_harness::{AgentStatus, ApprovalRequest, RunEvent, RunOutcome};
 
         let thread = test_thread();
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(thread.clone());
         ui.app.open_loaded_thread(thread, Vec::new());
 
@@ -931,7 +931,7 @@ mod tests {
         let path = directory.path().join("state/unread-threads.json");
         let harness = TestHarness::default();
         let thread = test_thread();
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         ui.app.load_unread_thread_store(path.clone()).unwrap();
         ui.app.open_created_thread(thread.clone());
         ui.open_conversation();
@@ -967,8 +967,7 @@ mod tests {
         ui.app.shutdown().await;
         drop(ui);
 
-        let mut reopened =
-            Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut reopened = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         reopened.app.load_unread_thread_store(path).unwrap();
         reopened.refresh_threads(&harness).await;
         assert!(
@@ -997,7 +996,7 @@ mod tests {
     async fn unread_completion_is_blue_and_clears_when_opened() {
         let thread = test_thread();
         let harness = TestHarness::default();
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         ui.app.open_created_thread(thread.clone());
         assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
         ui.app
@@ -1044,8 +1043,7 @@ mod tests {
         let harness = TestHarness::default();
         for viewing_completed_thread in [true, false] {
             let thread = test_thread();
-            let mut ui =
-                Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+            let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
             ui.app.open_created_thread(thread.clone());
             ui.open_conversation();
             ui.app
@@ -1087,7 +1085,7 @@ mod tests {
 
         let first_directory = PathBuf::from("work").join("first");
         let second_directory = PathBuf::from("work").join("second");
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items = vec![
             HarnessThread {
                 id: "first-1".to_owned(),
@@ -1141,7 +1139,7 @@ mod tests {
             return;
         };
         let directory = std::path::PathBuf::from(home).join("projects/t2code");
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
             name: Some("Test thread".to_owned()),
@@ -1164,7 +1162,7 @@ mod tests {
 
     #[test]
     fn long_thread_titles_use_ellipsis_without_wrapping() {
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
             name: Some("I traced Ghostty. named".to_owned()),
@@ -1191,7 +1189,7 @@ mod tests {
     fn thread_status_is_separate_from_the_list_and_errors_are_red() {
         use ratatui::style::Color;
 
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).status = Some(ThreadStatus::error("Could not load threads"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -1226,7 +1224,7 @@ mod tests {
     fn thread_loading_status_uses_the_conversation_spinner() {
         use ratatui::style::Color;
 
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -1239,7 +1237,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_thread_operation_redraws_the_list_with_a_spinner() {
-        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(test_thread());
         threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
@@ -1289,8 +1287,7 @@ mod tests {
             ),
             (vec![quit.clone(), repeat.clone()], vec![repeat]),
         ] {
-            let mut ui =
-                Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
+            let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
             let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
             let (input_tx, mut input_rx) = mpsc::channel(4);
             for event in inputs {
