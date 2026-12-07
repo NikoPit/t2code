@@ -262,17 +262,19 @@ impl ConversationView {
             }
             *previous_area = Some(editor_area);
             drop(previous_area);
+            let marker_style = Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD);
+            let marker_lines = (0..editor_area.height)
+                .map(|_| Line::from(Span::styled("▎ ", marker_style)))
+                .collect::<Vec<_>>();
             frame.render_widget(
-                Paragraph::new("›").style(
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Paragraph::new(Text::from(marker_lines)),
                 Rect::new(
                     input_area.x,
                     input_area.y,
                     2.min(input_area.width),
-                    input_area.height,
+                    editor_area.height,
                 ),
             );
             frame.render_widget(&*input, editor_area);
@@ -1790,8 +1792,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        assert!(rows.iter().any(|row| row == "› 123456789012345678"));
-        assert!(rows.iter().any(|row| row == "  9012345"));
+        assert!(rows.iter().any(|row| row == "▎ 123456789012345678"));
+        assert!(rows.iter().any(|row| row == "▎ 9012345"));
         assert_eq!(ui.conversation.input.borrow().lines(), &[prompt]);
     }
 
@@ -1873,7 +1875,7 @@ mod tests {
         };
         assert!(row_text(16).is_empty(), "row 16: {:?}", row_text(16));
         assert!(
-            row_text(17).starts_with("›"),
+            row_text(17).starts_with("▎"),
             "row 17: {:?}, row 18: {:?}, row 19: {:?}",
             row_text(17),
             row_text(18),
