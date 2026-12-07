@@ -26,6 +26,6 @@ t2code
 
 ## Configuration
 
-t2code reads an optional TOML configuration file from `$XDG_CONFIG_HOME/t2code/config.toml`. When `XDG_CONFIG_HOME` is not set, it reads `~/.config/t2code/config.toml`. See [the configuration reference](docs/configuration.md) for available options.
+t2code reads an optional TOML configuration file from the platform's standard configuration directory. See [the configuration reference](docs/configuration.md) for its location and available options.
 
 <!--TODO: mentioning how it needs you to have the harness already installed on your system depending on which harness your using in t2code-->

@@ -1,6 +1,12 @@
 # Configuration
 
-t2code reads its optional TOML configuration from `$XDG_CONFIG_HOME/t2code/config.toml`. If `XDG_CONFIG_HOME` is not set, the path is `~/.config/t2code/config.toml`. t2code uses defaults when the file does not exist.
+t2code reads an optional TOML file named `config.toml` from its platform-specific configuration directory. The path follows the operating system's standard conventions:
+
+- Linux: `$XDG_CONFIG_HOME/t2code/config.toml`, or `~/.config/t2code/config.toml` when `XDG_CONFIG_HOME` is unset.
+- macOS: `~/Library/Application Support/com.NikoPit.t2code/config.toml`.
+- Windows: `%APPDATA%\NikoPit\t2code\config.toml`.
+
+t2code uses defaults when the file does not exist.
 
 Create the directory and file, then add the options you want to change. For example:
 

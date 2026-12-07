@@ -1,6 +1,7 @@
-use std::{env, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result};
+use directories::ProjectDirs;
 use serde::Deserialize;
 
 #[derive(Debug, Default, Deserialize)]
@@ -26,12 +27,9 @@ impl Config {
 }
 
 fn config_path() -> Result<PathBuf> {
-    if let Some(config_home) = env::var_os("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(config_home).join("t2code/config.toml"));
-    }
-
-    let home = env::var_os("HOME").context("could not determine the home directory")?;
-    Ok(PathBuf::from(home).join(".config/t2code/config.toml"))
+    let project_dirs = ProjectDirs::from("com", "NikoPit", "t2code")
+        .context("could not determine the configuration directory")?;
+    Ok(project_dirs.config_dir().join("config.toml"))
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ clipboard-rs = "0.3.5"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 codex-codes = { version = "0.169.14", default-features = false, features = ["async-client"] }
+directories = "6"
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
