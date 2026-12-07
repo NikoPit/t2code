@@ -13,11 +13,12 @@ pub(super) struct ApprovalPrompt {
 
 impl ApprovalPrompt {
     pub(super) fn new(description: &str, width: u16) -> Self {
+        let text_width = width.saturating_sub(2);
         let mut lines = vec![Line::default()];
         lines.extend(
             wrap_with_indent(
                 "Allow this action?",
-                width,
+                text_width,
                 ACTIVITY_INDENT,
                 ACTIVITY_INDENT,
             )
@@ -28,7 +29,7 @@ impl ApprovalPrompt {
         let description = strip_ansi_escapes::strip_str(description);
         for line in description.lines() {
             lines.extend(
-                wrap_with_indent(line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+                wrap_with_indent(line, text_width, ACTIVITY_INDENT, ACTIVITY_INDENT)
                     .into_iter()
                     .map(Line::raw),
             );
@@ -55,9 +56,26 @@ impl ApprovalPrompt {
         if lines.len() > body_height && body_height > 0 {
             lines.truncate(body_height);
             let last_line = lines.last_mut().expect("body has at least one row");
-            *last_line = Line::raw(ellipsis_line(&last_line.to_string(), area.width));
+            *last_line = Line::raw(ellipsis_line(
+                &last_line.to_string(),
+                area.width.saturating_sub(2),
+            ));
         }
-        frame.render_widget(Paragraph::new(lines), body_area);
+        let marker_style = Style::default().fg(Color::Yellow);
+        let marker_lines = (0..body_area.height)
+            .map(|_| Line::from(Span::styled("▎ ", marker_style)))
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            Paragraph::new(marker_lines),
+            Rect::new(area.x, area.y, 2.min(area.width), body_area.height),
+        );
+        let text_area = Rect::new(
+            body_area.x.saturating_add(2),
+            body_area.y,
+            body_area.width.saturating_sub(2),
+            body_area.height,
+        );
+        frame.render_widget(Paragraph::new(lines), text_area);
 
         let action_style = Style::default().fg(Color::Gray);
         let actions = Line::from(vec![

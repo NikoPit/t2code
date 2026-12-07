@@ -1704,11 +1704,13 @@ mod tests {
             let buffer = terminal.backend().buffer();
             let rows = (0..height)
                 .map(|y| {
-                    (0..40)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                        .trim_end()
-                        .to_owned()
+                    let row = (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+                    let row = row.trim_end();
+                    if let Some(row) = row.strip_prefix("▎") {
+                        row.strip_prefix(' ').unwrap_or(row).to_owned()
+                    } else {
+                        row.to_owned()
+                    }
                 })
                 .collect::<Vec<_>>();
             assert_eq!(rows[usize::from(height - 3)], "  allow y · deny n");
