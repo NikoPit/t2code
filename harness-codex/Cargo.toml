@@ -7,6 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 codex-codes.workspace = true
+pulldown-cmark.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 t2code-harness.workspace = true

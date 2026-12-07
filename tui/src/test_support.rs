@@ -5,9 +5,14 @@ use t2code_harness::{AgentActivityKind, Harness, RunEvent, test_support::test_th
 
 pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
     match &entry.content {
-        TranscriptContent::User { text }
-        | TranscriptContent::Assistant { text }
-        | TranscriptContent::System { text } => text,
+        TranscriptContent::User { text } | TranscriptContent::System { text } => text,
+        TranscriptContent::Assistant { blocks } => blocks
+            .iter()
+            .find_map(|block| match block {
+                t2code_harness::AssistantContentBlock::Markdown(text) => Some(text.as_str()),
+                t2code_harness::AssistantContentBlock::Image { .. } => None,
+            })
+            .unwrap_or_default(),
         TranscriptContent::Activity(activity) => match &activity.kind {
             AgentActivityKind::CommandExecution { command, .. } => command,
             AgentActivityKind::FileChange { change } => &change.path,

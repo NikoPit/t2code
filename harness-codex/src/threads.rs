@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 use t2code_harness::{HarnessThread, ModelSettings, ThreadMessage};
 
-use super::items::normalize_history_item;
+use super::items::normalize_history_items;
 use super::session::{STARTUP_TIMEOUT, connect, thread_params};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -167,16 +167,12 @@ pub(super) async fn load(working_dir: &Path, thread_id: &str) -> Result<Vec<Thre
         .await
         .context("Codex thread loading timed out")??;
 
-        let mut messages = Vec::new();
+        let mut items = Vec::new();
         let mut cursor = None;
         let mut seen_cursors = HashSet::new();
         loop {
             let page = list_items(&mut client, thread_id, cursor.take()).await?;
-            messages.extend(
-                page.data
-                    .into_iter()
-                    .flat_map(|entry| normalize_history_item(entry.item)),
-            );
+            items.extend(page.data.into_iter().map(|entry| entry.item));
             match page.next_cursor {
                 Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
                     cursor = Some(next_cursor);
@@ -185,7 +181,7 @@ pub(super) async fn load(working_dir: &Path, thread_id: &str) -> Result<Vec<Thre
                 None => break,
             }
         }
-        Ok(messages)
+        Ok(normalize_history_items(items))
     }
     .await;
     let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
@@ -236,6 +232,7 @@ fn to_summary(thread: Thread, fallback_working_dir: Option<&Path>) -> HarnessThr
 
 #[cfg(test)]
 mod tests {
+    use super::super::items::normalize_history_item;
     use super::*;
     use codex_codes::{
         CommandExecutionStatus, PatchApplyStatus, PatchChangeKind, ReasoningEffort, Thread,
@@ -332,7 +329,57 @@ mod tests {
         assert_eq!(
             assistant.content,
             ThreadMessageContent::Assistant {
-                text: "answer".to_owned()
+                blocks: vec![t2code_harness::AssistantContentBlock::Markdown(
+                    "answer".to_owned()
+                )]
+            }
+        );
+    }
+
+    #[test]
+    fn combines_codex_image_items_into_ordered_assistant_content() {
+        let assistant = ThreadItem::from(ThreadItemPayload::AgentMessage {
+            delivery: None,
+            id: "assistant-1".to_owned(),
+            memory_citation: None,
+            moderation: None,
+            phase: None,
+            questions: None,
+            text: "Before ![first](first.png), between ![second](second.png), after.".to_owned(),
+        });
+        let first_image = serde_json::from_value::<ThreadItem>(serde_json::json!({
+            "id": "image-1",
+            "type": "imageGeneration",
+            "status": "completed",
+            "result": "aGVsbG8="
+        }))
+        .unwrap();
+        let second_image = serde_json::from_value::<ThreadItem>(serde_json::json!({
+            "id": "image-2",
+            "type": "imageGeneration",
+            "status": "completed",
+            "result": "d29ybGQ="
+        }))
+        .unwrap();
+
+        let messages = normalize_history_items([assistant, first_image, second_image]);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].content,
+            ThreadMessageContent::Assistant {
+                blocks: vec![
+                    t2code_harness::AssistantContentBlock::Markdown("Before ".to_owned()),
+                    t2code_harness::AssistantContentBlock::Image {
+                        source: t2code_harness::ImageSource::Base64("aGVsbG8=".to_owned()),
+                        alt_text: "first".to_owned(),
+                    },
+                    t2code_harness::AssistantContentBlock::Markdown(", between ".to_owned()),
+                    t2code_harness::AssistantContentBlock::Image {
+                        source: t2code_harness::ImageSource::Base64("d29ybGQ=".to_owned()),
+                        alt_text: "second".to_owned(),
+                    },
+                    t2code_harness::AssistantContentBlock::Markdown(", after.".to_owned()),
+                ]
             }
         );
     }

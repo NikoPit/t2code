@@ -31,19 +31,30 @@ pub struct PendingFollowUp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptContent {
-    User { text: String },
-    Assistant { text: String },
+    User {
+        text: String,
+    },
+    Assistant {
+        blocks: Vec<t2code_harness::AssistantContentBlock>,
+    },
     Activity(AgentActivity),
-    System { text: String },
+    System {
+        text: String,
+    },
 }
 
 impl TranscriptEntry {
     #[cfg(test)]
     pub(crate) fn primary_text(&self) -> &str {
         match &self.content {
-            TranscriptContent::User { text }
-            | TranscriptContent::Assistant { text }
-            | TranscriptContent::System { text } => text,
+            TranscriptContent::User { text } | TranscriptContent::System { text } => text,
+            TranscriptContent::Assistant { blocks } => blocks
+                .iter()
+                .find_map(|block| match block {
+                    t2code_harness::AssistantContentBlock::Markdown(text) => Some(text.as_str()),
+                    t2code_harness::AssistantContentBlock::Image { .. } => None,
+                })
+                .unwrap_or_default(),
             TranscriptContent::Activity(activity) => match &activity.kind {
                 AgentActivityKind::CommandExecution { command, .. } => command,
                 AgentActivityKind::FileChange { change } => &change.path,
@@ -220,7 +231,8 @@ mod tests {
     use crate::App;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use t2code_harness::{
-        AgentStatus, ApprovalRequest, HarnessError, RunHandle, RunOutcome, ThreadMessageContent,
+        AgentStatus, ApprovalRequest, AssistantContentBlock, HarnessError, RunHandle, RunOutcome,
+        ThreadMessageContent,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -296,7 +308,7 @@ mod tests {
             vec![ThreadMessage {
                 id: "message-1".to_owned(),
                 content: ThreadMessageContent::Assistant {
-                    text: "Saved answer".to_owned(),
+                    blocks: vec![AssistantContentBlock::Markdown("Saved answer".to_owned())],
                 },
             }],
         );
@@ -332,7 +344,7 @@ mod tests {
         assert!(app.submit_prompt("first prompt".to_owned(), &harness).await);
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-0".to_owned(),
-            text: "first answer".to_owned(),
+            blocks: vec![AssistantContentBlock::Markdown("first answer".to_owned())],
         });
         app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
         assert!(
@@ -349,7 +361,7 @@ mod tests {
         );
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-1".to_owned(),
-            text: "second answer".to_owned(),
+            blocks: vec![AssistantContentBlock::Markdown("second answer".to_owned())],
         });
         assert_eq!(
             app.conversation
@@ -675,7 +687,9 @@ mod tests {
         events_a
             .send(RunEvent::AssistantMessage {
                 item_id: "message-a".to_owned(),
-                text: "background answer".to_owned(),
+                blocks: vec![AssistantContentBlock::Markdown(
+                    "background answer".to_owned(),
+                )],
             })
             .await
             .unwrap();
@@ -711,7 +725,7 @@ mod tests {
         events_b
             .send(RunEvent::AssistantMessage {
                 item_id: "message-b".to_owned(),
-                text: "second answer".to_owned(),
+                blocks: vec![AssistantContentBlock::Markdown("second answer".to_owned())],
             })
             .await
             .unwrap();
@@ -837,7 +851,9 @@ mod tests {
 
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-1".to_owned(),
-            text: "complete response".to_owned(),
+            blocks: vec![AssistantContentBlock::Markdown(
+                "complete response".to_owned(),
+            )],
         });
         assert_eq!(
             app.conversation

@@ -1,8 +1,13 @@
 use codex_codes::{Notification, ServerRequest};
 
-use t2code_harness::{AgentStatus, RunEvent, ThreadMessageContent};
+use t2code_harness::{
+    AgentStatus, AssistantContentBlock, ImageSource, RunEvent, ThreadMessageContent,
+};
 
-use super::{activity::display_command, items::normalize_item as normalize_thread_item};
+use super::{
+    activity::display_command,
+    items::{assistant_blocks, generated_image_source, normalize_item as normalize_thread_item},
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum ApprovalKind {
@@ -10,32 +15,139 @@ pub(super) enum ApprovalKind {
     FileChange,
 }
 
-pub(super) fn normalize_notification(notification: Notification) -> Vec<RunEvent> {
-    match notification {
-        Notification::TurnStarted(_) => vec![RunEvent::Status(AgentStatus::Working)],
-        Notification::AgentMessageDelta(delta) => vec![RunEvent::AssistantTextDelta {
-            item_id: delta.item_id,
-            delta: delta.delta,
-        }],
-        Notification::ItemStarted(event) => normalize_item(event.item, false),
-        Notification::ItemCompleted(event) => normalize_item(event.item, true),
-        Notification::Error(error) if error.will_retry => {
-            vec![RunEvent::Status(AgentStatus::Custom {
-                text: error.error.message,
-                show_spinner: true,
-            })]
+#[derive(Default)]
+pub(super) struct CodexEventNormalizer {
+    pending_images: Option<PendingAssistantImages>,
+}
+
+struct PendingAssistantImages {
+    item_id: String,
+    text: String,
+    sources: Vec<ImageSource>,
+}
+
+impl CodexEventNormalizer {
+    pub(super) fn normalize_notification(&mut self, notification: Notification) -> Vec<RunEvent> {
+        match notification {
+            Notification::TurnStarted(_) => vec![RunEvent::Status(AgentStatus::Working)],
+            Notification::AgentMessageDelta(delta) => vec![RunEvent::AssistantTextDelta {
+                item_id: delta.item_id,
+                delta: delta.delta,
+            }],
+            Notification::ItemStarted(event) => self.normalize_item(event.item, false),
+            Notification::ItemCompleted(event) => self.normalize_item(event.item, true),
+            Notification::Error(error) if error.will_retry => {
+                vec![RunEvent::Status(AgentStatus::Custom {
+                    text: error.error.message,
+                    show_spinner: true,
+                })]
+            }
+            Notification::Error(error) => vec![RunEvent::Diagnostic(error.error.message)],
+            _ => Vec::new(),
         }
-        Notification::Error(error) => vec![RunEvent::Diagnostic(error.error.message)],
-        _ => Vec::new(),
+    }
+
+    fn normalize_item(&mut self, item: codex_codes::ThreadItem, completed: bool) -> Vec<RunEvent> {
+        let is_image = matches!(
+            item.payload,
+            codex_codes::ThreadItemPayload::ImageGeneration { .. }
+                | codex_codes::ThreadItemPayload::ImageView { .. }
+        );
+        if !is_image {
+            self.pending_images = None;
+        }
+        if !completed && is_image {
+            return Vec::new();
+        }
+        if completed {
+            match &item.payload {
+                codex_codes::ThreadItemPayload::ImageGeneration {
+                    image, saved_path, ..
+                } => {
+                    let source = generated_image_source(image, saved_path.as_ref());
+                    if let Some(pending) = self.pending_images.as_mut().filter(|pending| {
+                        pending.sources.len() < super::items::markdown_image_count(&pending.text)
+                    }) {
+                        pending.sources.push(source);
+                        return vec![RunEvent::AssistantContent {
+                            item_id: pending.item_id.clone(),
+                            blocks: assistant_blocks(&pending.text, &pending.sources),
+                        }];
+                    }
+                }
+                codex_codes::ThreadItemPayload::ImageView { path, .. } => {
+                    let source = ImageSource::Path(path.0.clone());
+                    if let Some(pending) = self.pending_images.as_mut().filter(|pending| {
+                        pending.sources.len() < super::items::markdown_image_count(&pending.text)
+                    }) {
+                        pending.sources.push(source);
+                        return vec![RunEvent::AssistantContent {
+                            item_id: pending.item_id.clone(),
+                            blocks: assistant_blocks(&pending.text, &pending.sources),
+                        }];
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        normalize_thread_item(item)
+            .into_iter()
+            .filter_map(|message| match message.content {
+                ThreadMessageContent::Assistant { blocks } if completed => {
+                    let text = blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            AssistantContentBlock::Markdown(text) => Some(text.as_str()),
+                            AssistantContentBlock::Image { .. } => None,
+                        })
+                        .collect::<String>();
+                    if super::items::markdown_image_count(&text) > 0 {
+                        self.pending_images = Some(PendingAssistantImages {
+                            item_id: message.id.clone(),
+                            text,
+                            sources: Vec::new(),
+                        });
+                    }
+                    Some(RunEvent::AssistantMessage {
+                        item_id: message.id,
+                        blocks,
+                    })
+                }
+                ThreadMessageContent::Activity(activity) => Some(RunEvent::Activity {
+                    item_id: message.id,
+                    activity,
+                }),
+                ThreadMessageContent::User { .. } | ThreadMessageContent::Assistant { .. } => None,
+            })
+            .collect::<Vec<_>>()
     }
 }
 
+#[cfg(test)]
+pub(super) fn normalize_notification(notification: Notification) -> Vec<RunEvent> {
+    CodexEventNormalizer::default().normalize_notification(notification)
+}
+
+#[cfg(test)]
 pub(super) fn normalize_run_notification(
     notification: Notification,
     reconnecting: &mut bool,
 ) -> Vec<RunEvent> {
+    normalize_run_notification_with_state(
+        notification,
+        reconnecting,
+        &mut CodexEventNormalizer::default(),
+    )
+}
+
+pub(super) fn normalize_run_notification_with_state(
+    notification: Notification,
+    reconnecting: &mut bool,
+    normalizer: &mut CodexEventNormalizer,
+) -> Vec<RunEvent> {
     let retrying = matches!(&notification, Notification::Error(error) if error.will_retry);
-    let mut events = normalize_notification(notification);
+    let mut events = normalizer.normalize_notification(notification);
     if retrying {
         *reconnecting = true;
     } else if std::mem::replace(reconnecting, false) {
@@ -53,25 +165,6 @@ pub(super) fn belongs_to_turn(notification: &Notification, turn_id: &str) -> boo
         _ => None,
     };
     notification_turn_id.is_none_or(|notification_turn_id| notification_turn_id == turn_id)
-}
-
-fn normalize_item(item: codex_codes::ThreadItem, completed: bool) -> Vec<RunEvent> {
-    normalize_thread_item(item)
-        .into_iter()
-        .filter_map(|message| match message.content {
-            ThreadMessageContent::Assistant { text } if completed => {
-                Some(RunEvent::AssistantMessage {
-                    item_id: message.id,
-                    text,
-                })
-            }
-            ThreadMessageContent::Activity(activity) => Some(RunEvent::Activity {
-                item_id: message.id,
-                activity,
-            }),
-            ThreadMessageContent::User { .. } | ThreadMessageContent::Assistant { .. } => None,
-        })
-        .collect()
 }
 
 pub(super) fn normalize_approval(request: &ServerRequest) -> Option<(ApprovalKind, String)> {
@@ -123,6 +216,10 @@ mod tests {
         Notification::from_envelope(method, Some(params)).unwrap()
     }
 
+    fn normalize_item(item: codex_codes::ThreadItem, completed: bool) -> Vec<RunEvent> {
+        CodexEventNormalizer::default().normalize_item(item, completed)
+    }
+
     #[test]
     fn normalizes_incremental_and_final_assistant_text_separately() {
         let delta = normalize_notification(notification(
@@ -141,8 +238,9 @@ mod tests {
         ))
         .pop();
         assert!(
-            matches!(message, Some(RunEvent::AssistantMessage { item_id, text })
-            if item_id == "1" && text == "hello!")
+            matches!(message, Some(RunEvent::AssistantMessage { item_id, blocks })
+            if item_id == "1"
+                && blocks == [AssistantContentBlock::Markdown("hello!".to_owned())])
         );
     }
 
@@ -200,6 +298,50 @@ mod tests {
                 }
             }) if item_id == "image-2"
                 && source == ImageSource::Base64("aGVsbG8=".to_owned())
+        ));
+    }
+
+    #[test]
+    fn live_image_items_update_their_assistant_content_in_the_adapter() {
+        let mut normalizer = CodexEventNormalizer::default();
+        let assistant = serde_json::from_value::<codex_codes::ThreadItem>(json!({
+            "id": "assistant-1",
+            "type": "agentMessage",
+            "text": "Before ![chart](chart.png) after."
+        }))
+        .unwrap();
+        let initial = normalizer
+            .normalize_notification(notification("item/completed", json!({"item": assistant})));
+        assert!(matches!(
+            initial.as_slice(),
+            [RunEvent::AssistantMessage { item_id, blocks }]
+                if item_id == "assistant-1"
+                    && blocks.as_slice() == [AssistantContentBlock::Markdown(
+                        "Before ![chart](chart.png) after.".to_owned()
+                    )]
+        ));
+
+        let image = serde_json::from_value::<codex_codes::ThreadItem>(json!({
+            "id": "image-1",
+            "type": "imageGeneration",
+            "status": "completed",
+            "result": "aGVsbG8="
+        }))
+        .unwrap();
+        let update = normalizer
+            .normalize_notification(notification("item/completed", json!({"item": image})));
+        assert!(matches!(
+            update.as_slice(),
+            [RunEvent::AssistantContent { item_id, blocks }]
+                if item_id == "assistant-1"
+                    && blocks.as_slice() == [
+                        AssistantContentBlock::Markdown("Before ".to_owned()),
+                        AssistantContentBlock::Image {
+                            source: ImageSource::Base64("aGVsbG8=".to_owned()),
+                            alt_text: "chart".to_owned(),
+                        },
+                        AssistantContentBlock::Markdown(" after.".to_owned()),
+                    ]
         ));
     }
 

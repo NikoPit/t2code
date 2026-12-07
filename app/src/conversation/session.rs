@@ -4,8 +4,9 @@ use std::{
 };
 
 use t2code_harness::{
-    AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, ModelSettings,
-    RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
+    AgentStatus, ApprovalDecision, ApprovalRequest, AssistantContentBlock, Harness, HarnessThread,
+    ModelSettings, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage,
+    ThreadMessageContent,
 };
 
 use super::{PendingFollowUp, TranscriptContent, TranscriptEntry};
@@ -47,8 +48,8 @@ impl ThreadSession {
             .map(|message| {
                 let content = match message.content {
                     ThreadMessageContent::User { text } => TranscriptContent::User { text },
-                    ThreadMessageContent::Assistant { text } => {
-                        TranscriptContent::Assistant { text }
+                    ThreadMessageContent::Assistant { blocks } => {
+                        TranscriptContent::Assistant { blocks }
                     }
                     ThreadMessageContent::Activity(activity) => {
                         TranscriptContent::Activity(activity)
@@ -86,15 +87,22 @@ impl ThreadSession {
     fn append_assistant_delta(&mut self, item_id: String, delta: String) {
         if let Some(entry) = self.transcript.iter_mut().find(|entry| entry.id == item_id) {
             match &mut entry.content {
-                TranscriptContent::Assistant { text } => text.push_str(&delta),
+                TranscriptContent::Assistant { blocks } => match blocks.last_mut() {
+                    Some(AssistantContentBlock::Markdown(text)) => text.push_str(&delta),
+                    _ => blocks.push(AssistantContentBlock::Markdown(delta)),
+                },
                 _ => {
-                    entry.content = TranscriptContent::Assistant { text: delta };
+                    entry.content = TranscriptContent::Assistant {
+                        blocks: vec![AssistantContentBlock::Markdown(delta)],
+                    };
                 }
             }
         } else {
             self.transcript.push(TranscriptEntry {
                 id: item_id,
-                content: TranscriptContent::Assistant { text: delta },
+                content: TranscriptContent::Assistant {
+                    blocks: vec![AssistantContentBlock::Markdown(delta)],
+                },
             });
         }
     }
@@ -114,10 +122,11 @@ impl ThreadSession {
             RunEvent::AssistantTextDelta { item_id, delta } => {
                 self.append_assistant_delta(item_id, delta);
             }
-            RunEvent::AssistantMessage { item_id, text } => {
+            RunEvent::AssistantMessage { item_id, blocks }
+            | RunEvent::AssistantContent { item_id, blocks } => {
                 self.push_entry(TranscriptEntry {
                     id: item_id,
-                    content: TranscriptContent::Assistant { text },
+                    content: TranscriptContent::Assistant { blocks },
                 });
             }
             RunEvent::Activity { item_id, activity } => {

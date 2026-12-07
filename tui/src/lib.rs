@@ -200,6 +200,7 @@ impl Tui {
                 Some(
                     RunEvent::AssistantTextDelta { .. }
                         | RunEvent::AssistantMessage { .. }
+                        | RunEvent::AssistantContent { .. }
                         | RunEvent::Activity { .. }
                         | RunEvent::FollowUpAccepted { .. }
                 )
@@ -280,6 +281,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             let location = ConversationLocation {
                 working_dir: worktree_source.as_deref().unwrap_or(working_dir),
                 in_worktree: worktree_source.is_some(),
+                image_picker: &ui.image_picker,
             };
             ui.conversation.draw(
                 frame,
@@ -288,7 +290,6 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
                 ui.harness_name,
-                &ui.image_picker,
             )
         }
     }
@@ -499,13 +500,13 @@ mod tests {
     }
 
     #[test]
-    fn image_replaces_an_adjacent_assistant_image_placeholder() {
+    fn assistant_content_renders_images_in_their_block_position() {
         use std::io::Cursor;
 
         use base64::{Engine, prelude::BASE64_STANDARD};
         use ratatui::{Terminal, backend::TestBackend};
         use t2code_app::conversation::{TranscriptContent, TranscriptEntry};
-        use t2code_harness::{AgentActivity, AgentActivityKind, ImageSource};
+        use t2code_harness::{AssistantContentBlock, ImageSource};
 
         let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
             4,
@@ -520,25 +521,21 @@ mod tests {
         focused_session_mut(&mut ui.app)
             .unwrap()
             .transcript
-            .extend([
-                TranscriptEntry {
-                    id: "image-placeholder".to_owned(),
-                    content: TranscriptContent::Assistant {
-                        text: "![generated image](generated.png)".to_owned(),
-                    },
-                },
-                TranscriptEntry {
-                    id: "image".to_owned(),
-                    content: TranscriptContent::Activity(AgentActivity {
-                        status: None,
-                        kind: AgentActivityKind::Image {
+            .extend([TranscriptEntry {
+                id: "assistant".to_owned(),
+                content: TranscriptContent::Assistant {
+                    blocks: vec![
+                        AssistantContentBlock::Markdown("Before image".to_owned()),
+                        AssistantContentBlock::Image {
                             source: ImageSource::Base64(
                                 BASE64_STANDARD.encode(encoded.into_inner()),
                             ),
+                            alt_text: "generated image".to_owned(),
                         },
-                    }),
+                        AssistantContentBlock::Markdown("After image".to_owned()),
+                    ],
                 },
-            ]);
+            }]);
         let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
         terminal.draw(|frame| draw(frame, &ui)).unwrap();
 
@@ -550,6 +547,8 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(!rendered_text.contains("[img]"));
+        assert!(rendered_text.contains("Before image"));
+        assert!(rendered_text.contains("After image"));
         assert!(
             terminal
                 .backend()
@@ -697,7 +696,9 @@ mod tests {
         events
             .send(RunEvent::AssistantMessage {
                 item_id: "message-1".to_owned(),
-                text: "still running".to_owned(),
+                blocks: vec![t2code_harness::AssistantContentBlock::Markdown(
+                    "still running".to_owned(),
+                )],
             })
             .await
             .unwrap();

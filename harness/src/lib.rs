@@ -66,8 +66,17 @@ pub struct ThreadMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadMessageContent {
     User { text: String },
-    Assistant { text: String },
+    Assistant { blocks: Vec<AssistantContentBlock> },
     Activity(AgentActivity),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssistantContentBlock {
+    Markdown(String),
+    Image {
+        source: ImageSource,
+        alt_text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,7 +220,12 @@ pub enum RunEvent {
     /// Complete assistant text for an item, replacing any streamed text for that item.
     AssistantMessage {
         item_id: String,
-        text: String,
+        blocks: Vec<AssistantContentBlock>,
+    },
+    /// Replaces the current assistant content after the adapter resolves image attachments.
+    AssistantContent {
+        item_id: String,
+        blocks: Vec<AssistantContentBlock>,
     },
     Activity {
         item_id: String,

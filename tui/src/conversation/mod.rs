@@ -9,7 +9,7 @@ use ratatui::{
 use ratatui_image::{Image, picker::Picker, protocol::Protocol};
 use ratatui_textarea::TextArea;
 use t2code_app::conversation::{ThreadSession, TranscriptContent};
-use t2code_harness::{AgentStatus, HarnessThread};
+use t2code_harness::{AgentStatus, AssistantContentBlock, HarnessThread};
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
@@ -24,7 +24,21 @@ use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 pub(super) struct ConversationLocation<'a> {
     pub working_dir: &'a Path,
     pub in_worktree: bool,
+    pub image_picker: &'a Picker,
 }
+
+type CachedTranscriptEntry = (
+    t2code_app::conversation::TranscriptEntry,
+    Vec<Line<'static>>,
+    Vec<usize>,
+);
+
+type RenderedTranscript = (
+    Vec<Line<'static>>,
+    Vec<usize>,
+    Vec<CachedTranscriptEntry>,
+    Vec<(usize, Protocol)>,
+);
 
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
@@ -44,11 +58,7 @@ struct TranscriptRenderCache {
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
     images: Vec<(usize, Protocol)>,
-    entries: Vec<(
-        t2code_app::conversation::TranscriptEntry,
-        Vec<Line<'static>>,
-        Vec<usize>,
-    )>,
+    entries: Vec<CachedTranscriptEntry>,
 }
 
 impl Default for ConversationView {
@@ -79,8 +89,8 @@ impl ConversationView {
         spinner_frame: usize,
         quit_pending: bool,
         harness_name: &str,
-        image_picker: &Picker,
     ) {
+        let image_picker = location.image_picker;
         let approval = conversation
             .approvals
             .front()
@@ -250,21 +260,8 @@ fn render_transcript(
     width: u16,
     full_activity_details: bool,
     image_picker: &Picker,
-    cached: &[(
-        t2code_app::conversation::TranscriptEntry,
-        Vec<Line<'static>>,
-        Vec<usize>,
-    )],
-) -> (
-    Vec<Line<'static>>,
-    Vec<usize>,
-    Vec<(
-        t2code_app::conversation::TranscriptEntry,
-        Vec<Line<'static>>,
-        Vec<usize>,
-    )>,
-    Vec<(usize, Protocol)>,
-) {
+    cached: &[CachedTranscriptEntry],
+) -> RenderedTranscript {
     let mut lines = Vec::new();
     let mut content_starts = Vec::new();
     let mut rendered_entries = Vec::with_capacity(conversation.transcript.len());
@@ -272,14 +269,12 @@ fn render_transcript(
     let mut entry_index = 0;
     while entry_index < conversation.transcript.len() {
         let entry = &conversation.transcript[entry_index];
-        let paired_image = paired_image_protocol(conversation, entry_index, image_picker, width);
         let is_image = matches!(
             &entry.content,
             TranscriptContent::Activity(activity)
                 if matches!(activity.kind, t2code_harness::AgentActivityKind::Image { .. })
         );
         if !is_image
-            && paired_image.is_none()
             && let Some((_, cached_lines, cached_starts)) =
                 cached.iter().find(|(old, _, _)| old == entry)
         {
@@ -301,28 +296,44 @@ fn render_transcript(
                 )),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
-            TranscriptContent::Assistant { text } => {
-                let mut message_lines =
-                    super::markdown::render(text, width, Style::default().fg(Color::White));
-                let mut consumed_image = false;
-                if let Some(image) = paired_image
-                    && let Some((placeholder_line, line_is_placeholder)) =
-                        super::markdown::remove_first_image_fallback(&mut message_lines)
-                {
-                    let image_line = if line_is_placeholder {
-                        message_lines.remove(placeholder_line);
-                        placeholder_line
-                    } else {
-                        placeholder_line + 1
-                    };
-                    let height = usize::from(image.size().height);
-                    message_lines
-                        .splice(image_line..image_line, (0..height).map(|_| Line::default()));
-                    images.push((start + image_line, image));
-                    consumed_image = true;
+            TranscriptContent::Assistant { blocks } => {
+                for block in blocks {
+                    match block {
+                        AssistantContentBlock::Markdown(text) => {
+                            let message_lines = super::markdown::render(
+                                text,
+                                width,
+                                Style::default().fg(Color::White),
+                            );
+                            content_starts.resize(lines.len() + message_lines.len(), 2);
+                            lines.extend(message_lines);
+                        }
+                        AssistantContentBlock::Image { source, alt_text } => {
+                            if let Some(image) =
+                                activity::image_protocol(source, image_picker, width)
+                            {
+                                let line = lines.len();
+                                let height = usize::from(image.size().height);
+                                lines.extend((0..height).map(|_| Line::default()));
+                                content_starts.resize(lines.len(), 2);
+                                images.push((line, image));
+                            } else {
+                                let fallback = if alt_text.is_empty() {
+                                    "[img]".to_owned()
+                                } else {
+                                    format!("[img] {alt_text}")
+                                };
+                                let fallback = super::markdown::render(
+                                    &fallback,
+                                    width,
+                                    Style::default().fg(Color::White),
+                                );
+                                content_starts.resize(lines.len() + fallback.len(), 2);
+                                lines.extend(fallback);
+                            }
+                        }
+                    }
                 }
-                lines.extend(message_lines);
-                content_starts.resize(lines.len(), 2);
                 lines.push(Line::default());
                 content_starts.push(0);
                 rendered_entries.push((
@@ -330,34 +341,28 @@ fn render_transcript(
                     lines[start..].to_vec(),
                     content_starts[start..].to_vec(),
                 ));
-                if consumed_image {
-                    let image_entry = &conversation.transcript[entry_index + 1];
-                    rendered_entries.push((image_entry.clone(), Vec::new(), Vec::new()));
-                    entry_index += 2;
-                } else {
-                    entry_index += 1;
-                }
+                entry_index += 1;
                 continue;
             }
             TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
             TranscriptContent::Activity(activity) => {
-                if let t2code_harness::AgentActivityKind::Image { source } = &activity.kind {
-                    if let Some(image) = activity::image_protocol(source, image_picker, width) {
-                        let line = lines.len();
-                        let height = usize::from(image.size().height);
-                        lines.extend((0..height).map(|_| Line::default()));
-                        content_starts.resize(lines.len(), 0);
-                        lines.push(Line::default());
-                        content_starts.push(0);
-                        images.push((line, image));
-                        rendered_entries.push((
-                            entry.clone(),
-                            lines[start..].to_vec(),
-                            content_starts[start..].to_vec(),
-                        ));
-                        entry_index += 1;
-                        continue;
-                    }
+                if let t2code_harness::AgentActivityKind::Image { source } = &activity.kind
+                    && let Some(image) = activity::image_protocol(source, image_picker, width)
+                {
+                    let line = lines.len();
+                    let height = usize::from(image.size().height);
+                    lines.extend((0..height).map(|_| Line::default()));
+                    content_starts.resize(lines.len(), 0);
+                    lines.push(Line::default());
+                    content_starts.push(0);
+                    images.push((line, image));
+                    rendered_entries.push((
+                        entry.clone(),
+                        lines[start..].to_vec(),
+                        content_starts[start..].to_vec(),
+                    ));
+                    entry_index += 1;
+                    continue;
                 }
                 lines.extend(render_activity(activity, width, full_activity_details));
                 content_starts.resize(lines.len(), 0);
@@ -397,27 +402,6 @@ fn render_transcript(
         entry_index += 1;
     }
     (lines, content_starts, rendered_entries, images)
-}
-
-fn paired_image_protocol(
-    conversation: &ThreadSession,
-    entry_index: usize,
-    image_picker: &Picker,
-    width: u16,
-) -> Option<Protocol> {
-    let TranscriptContent::Assistant { .. } = &conversation.transcript.get(entry_index)?.content
-    else {
-        return None;
-    };
-    let TranscriptContent::Activity(activity) =
-        &conversation.transcript.get(entry_index + 1)?.content
-    else {
-        return None;
-    };
-    let t2code_harness::AgentActivityKind::Image { source } = &activity.kind else {
-        return None;
-    };
-    activity::image_protocol(source, image_picker, width)
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
@@ -916,7 +900,9 @@ mod tests {
             .push(TranscriptEntry {
                 id: "message-1".to_owned(),
                 content: TranscriptContent::Assistant {
-                    text: "I traced Ghostty. named".to_owned(),
+                    blocks: vec![AssistantContentBlock::Markdown(
+                        "I traced Ghostty. named".to_owned(),
+                    )],
                 },
             });
         let mut terminal = Terminal::new(TestBackend::new(13, 12)).unwrap();
@@ -1435,7 +1421,9 @@ mod tests {
             TranscriptEntry {
                 id: "assistant".to_owned(),
                 content: TranscriptContent::Assistant {
-                    text: "I will inspect it.".to_owned(),
+                    blocks: vec![AssistantContentBlock::Markdown(
+                        "I will inspect it.".to_owned(),
+                    )],
                 },
             },
         ];
