@@ -265,7 +265,7 @@ impl ConversationView {
             let marker_style = Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD);
-            let marker_lines = (0..editor_area.height)
+            let marker_lines = (0..input_area.height)
                 .map(|_| Line::from(Span::styled("▎ ", marker_style)))
                 .collect::<Vec<_>>();
             frame.render_widget(
@@ -274,7 +274,7 @@ impl ConversationView {
                     input_area.x,
                     input_area.y,
                     2.min(input_area.width),
-                    editor_area.height,
+                    input_area.height,
                 ),
             );
             frame.render_widget(&*input, editor_area);
