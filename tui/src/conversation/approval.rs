@@ -5,7 +5,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use crate::wrapping::{ACTIVITY_INDENT, ellipsis_line, wrap_with_indent};
+use crate::wrapping::{ellipsis_line, wrap_with_indent};
 
 pub(super) struct ApprovalPrompt {
     lines: Vec<Line<'static>>,
@@ -16,20 +16,15 @@ impl ApprovalPrompt {
         let text_width = width.saturating_sub(2);
         let mut lines = vec![Line::default()];
         lines.extend(
-            wrap_with_indent(
-                "Allow this action?",
-                text_width,
-                ACTIVITY_INDENT,
-                ACTIVITY_INDENT,
-            )
-            .into_iter()
-            .map(|line| Line::styled(line, Style::default().add_modifier(Modifier::BOLD))),
+            wrap_with_indent("Allow this action?", text_width, "", "")
+                .into_iter()
+                .map(|line| Line::styled(line, Style::default().add_modifier(Modifier::BOLD))),
         );
         lines.push(Line::default());
         let description = strip_ansi_escapes::strip_str(description);
         for line in description.lines() {
             lines.extend(
-                wrap_with_indent(line, text_width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+                wrap_with_indent(line, text_width, "", "")
                     .into_iter()
                     .map(Line::raw),
             );
@@ -62,12 +57,12 @@ impl ApprovalPrompt {
             ));
         }
         let marker_style = Style::default().fg(Color::Yellow);
-        let marker_lines = (0..body_area.height)
+        let marker_lines = (0..area.height)
             .map(|_| Line::from(Span::styled("▎ ", marker_style)))
             .collect::<Vec<_>>();
         frame.render_widget(
             Paragraph::new(marker_lines),
-            Rect::new(area.x, area.y, 2.min(area.width), body_area.height),
+            Rect::new(area.x, area.y, 2.min(area.width), area.height),
         );
         let text_area = Rect::new(
             body_area.x.saturating_add(2),
@@ -79,7 +74,6 @@ impl ApprovalPrompt {
 
         let action_style = Style::default().fg(Color::Gray);
         let actions = Line::from(vec![
-            Span::raw(ACTIVITY_INDENT),
             Span::styled("allow ", action_style),
             Span::styled("y", action_style.add_modifier(Modifier::BOLD)),
             Span::styled(" · ", Style::default().fg(Color::DarkGray)),
@@ -88,7 +82,12 @@ impl ApprovalPrompt {
         ]);
         frame.render_widget(
             Paragraph::new(actions),
-            Rect::new(area.x, actions_y, area.width, 1),
+            Rect::new(
+                area.x.saturating_add(2),
+                actions_y,
+                area.width.saturating_sub(2),
+                1,
+            ),
         );
     }
 }

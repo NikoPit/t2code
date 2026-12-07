@@ -1702,6 +1702,9 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
             terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
             let buffer = terminal.backend().buffer();
+            let actions_y = height - 3;
+            assert_eq!(buffer[(0, actions_y)].symbol(), "▎");
+            assert_eq!(buffer[(0, actions_y)].fg, Color::Yellow);
             let rows = (0..height)
                 .map(|y| {
                     let row = (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>();
@@ -1713,20 +1716,20 @@ mod tests {
                     }
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(rows[usize::from(height - 3)], "  allow y · deny n");
+            assert_eq!(rows[usize::from(height - 3)], "allow y · deny n");
             if height == 28 {
                 let title_y = rows
                     .iter()
-                    .position(|row| row == "  Allow this action?")
+                    .position(|row| row == "Allow this action?")
                     .unwrap();
                 assert_eq!(rows[title_y + 1], "");
-                assert_eq!(rows[title_y + 2], "  $ cargo test --workspace");
+                assert_eq!(rows[title_y + 2], "$ cargo test --workspace");
                 assert_eq!(rows[title_y + 3], "");
-                assert_eq!(rows[title_y + 4], "  Download dependencies with network");
-                assert_eq!(rows[title_y + 5], "  access before running the full test");
-                assert_eq!(rows[title_y + 6], "  suite.");
-                assert_eq!(rows[title_y + 7], "  Requested write access: /tmp/t2code-");
-                assert_eq!(rows[title_y + 8], "  tests");
+                assert_eq!(rows[title_y + 4], "Download dependencies with network");
+                assert_eq!(rows[title_y + 5], "access before running the full test");
+                assert_eq!(rows[title_y + 6], "suite.");
+                assert_eq!(rows[title_y + 7], "Requested write access: /tmp/t2code-");
+                assert_eq!(rows[title_y + 8], "tests");
             } else {
                 assert!(rows.iter().any(|row| row.ends_with("...")));
             }
