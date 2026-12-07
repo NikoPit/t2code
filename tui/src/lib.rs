@@ -46,7 +46,6 @@ struct Tui {
     harness_name: &'static str,
     threads: ThreadListView,
     conversation: ConversationView,
-    image_picker: Picker,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -59,7 +58,6 @@ impl Tui {
             harness_name,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
-            image_picker: Picker::halfblocks(),
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -281,7 +279,6 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             let location = ConversationLocation {
                 working_dir: worktree_source.as_deref().unwrap_or(working_dir),
                 in_worktree: worktree_source.is_some(),
-                image_picker: &ui.image_picker,
             };
             ui.conversation.draw(
                 frame,
@@ -328,7 +325,7 @@ async fn run_terminal(
     image_picker: Picker,
 ) -> Result<()> {
     let mut ui = Tui::new(working_dir, harness.display_name());
-    ui.image_picker = image_picker;
+    ui.conversation.set_image_picker(image_picker);
     ui.app.load_state(&harness)?;
     ui.threads.models.request_refresh();
     terminal.draw(|frame| draw(frame, &ui))?;

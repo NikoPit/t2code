@@ -24,26 +24,31 @@ use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 pub(super) struct ConversationLocation<'a> {
     pub working_dir: &'a Path,
     pub in_worktree: bool,
-    pub image_picker: &'a Picker,
 }
 
-type CachedTranscriptEntry = (
-    t2code_app::conversation::TranscriptEntry,
-    Vec<Line<'static>>,
-    Vec<usize>,
-);
+struct CachedTranscriptEntry {
+    entry: t2code_app::conversation::TranscriptEntry,
+    lines: Vec<Line<'static>>,
+    content_starts: Vec<usize>,
+}
 
-type RenderedTranscript = (
-    Vec<Line<'static>>,
-    Vec<usize>,
-    Vec<CachedTranscriptEntry>,
-    Vec<(usize, Protocol)>,
-);
+struct CachedImage {
+    line: usize,
+    protocol: Protocol,
+}
+
+struct RenderedTranscript {
+    lines: Vec<Line<'static>>,
+    content_starts: Vec<usize>,
+    entries: Vec<CachedTranscriptEntry>,
+    images: Vec<CachedImage>,
+}
 
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
     pub(super) history_scroll: u16,
     pub(super) full_activity_details: bool,
+    pub(super) image_picker: Picker,
     pub(super) selection: RefCell<super::selection::Selection>,
     transcript_cache: RefCell<TranscriptRenderCache>,
     pub(super) prompt_history: Vec<String>,
@@ -57,7 +62,7 @@ struct TranscriptRenderCache {
     dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
-    images: Vec<(usize, Protocol)>,
+    images: Vec<CachedImage>,
     entries: Vec<CachedTranscriptEntry>,
 }
 
@@ -67,6 +72,7 @@ impl Default for ConversationView {
             input: prompt_editor(),
             history_scroll: 0,
             full_activity_details: false,
+            image_picker: Picker::halfblocks(),
             selection: RefCell::default(),
             transcript_cache: RefCell::default(),
             prompt_history: Vec::new(),
@@ -81,6 +87,11 @@ impl ConversationView {
         self.transcript_cache.borrow_mut().dirty = true;
     }
 
+    pub(super) fn set_image_picker(&mut self, image_picker: Picker) {
+        self.image_picker = image_picker;
+        self.invalidate_transcript_cache();
+    }
+
     pub(super) fn draw(
         &self,
         frame: &mut ratatui::Frame<'_>,
@@ -90,7 +101,6 @@ impl ConversationView {
         quit_pending: bool,
         harness_name: &str,
     ) {
-        let image_picker = location.image_picker;
         let approval = conversation
             .approvals
             .front()
@@ -126,7 +136,7 @@ impl ConversationView {
             ])
             .split(frame.area());
 
-        self.draw_transcript(frame, areas[0], conversation, image_picker);
+        self.draw_transcript(frame, areas[0], conversation);
         if quit_pending {
             super::status::draw_quit_confirmation(frame, areas[1]);
         } else if let Some(status) = status {
@@ -183,7 +193,6 @@ impl ConversationView {
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
         conversation: &ThreadSession,
-        image_picker: &Picker,
     ) {
         let key = (area.width, self.full_activity_details);
         let mut cache = self.transcript_cache.borrow_mut();
@@ -191,21 +200,21 @@ impl ConversationView {
             || cache.dirty
             || cache.entries.len() != conversation.transcript.len()
         {
-            let (lines, content_starts, entries, images) = render_transcript(
+            let rendered = render_transcript(
                 conversation,
                 area.width,
                 self.full_activity_details,
-                image_picker,
+                &self.image_picker,
                 if cache.key == Some(key) {
                     &cache.entries
                 } else {
                     &[]
                 },
             );
-            cache.lines = Rc::from(lines);
-            cache.content_starts = Rc::from(content_starts);
-            cache.entries = entries;
-            cache.images = images;
+            cache.lines = Rc::from(rendered.lines);
+            cache.content_starts = Rc::from(rendered.content_starts);
+            cache.entries = rendered.entries;
+            cache.images = rendered.images;
             cache.key = Some(key);
             cache.dirty = false;
         }
@@ -227,13 +236,17 @@ impl ConversationView {
         let images = cache
             .images
             .iter()
-            .map(|(line, image)| (*line, image.clone()))
+            .map(|image| CachedImage {
+                line: image.line,
+                protocol: image.protocol.clone(),
+            })
             .collect::<Vec<_>>();
         drop(cache);
 
         frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
-        for (line, image) in images {
-            let Some(visible_line) = line
+        for image in images {
+            let Some(visible_line) = image
+                .line
                 .checked_sub(usize::from(scroll))
                 .and_then(|line| u16::try_from(line).ok())
             else {
@@ -246,10 +259,14 @@ impl ConversationView {
             let image_area = Rect::new(
                 area.x,
                 y,
-                image.size().width.min(area.width),
-                image.size().height.min(area.bottom().saturating_sub(y)),
+                image.protocol.size().width.min(area.width),
+                image
+                    .protocol
+                    .size()
+                    .height
+                    .min(area.bottom().saturating_sub(y)),
             );
-            frame.render_widget(Image::new(&image), image_area);
+            frame.render_widget(Image::new(&image.protocol), image_area);
         }
         selection.highlight(frame);
     }
@@ -274,13 +291,15 @@ fn render_transcript(
             TranscriptContent::Activity(activity)
                 if matches!(activity.kind, t2code_harness::AgentActivityKind::Image { .. })
         );
-        if !is_image
-            && let Some((_, cached_lines, cached_starts)) =
-                cached.iter().find(|(old, _, _)| old == entry)
+        if !is_image && let Some(cached_entry) = cached.iter().find(|cached| cached.entry == *entry)
         {
-            lines.extend(cached_lines.iter().cloned());
-            content_starts.extend(cached_starts.iter().copied());
-            rendered_entries.push((entry.clone(), cached_lines.clone(), cached_starts.clone()));
+            lines.extend(cached_entry.lines.iter().cloned());
+            content_starts.extend(cached_entry.content_starts.iter().copied());
+            rendered_entries.push(CachedTranscriptEntry {
+                entry: entry.clone(),
+                lines: cached_entry.lines.clone(),
+                content_starts: cached_entry.content_starts.clone(),
+            });
             entry_index += 1;
             continue;
         }
@@ -316,7 +335,10 @@ fn render_transcript(
                                 let height = usize::from(image.size().height);
                                 lines.extend((0..height).map(|_| Line::default()));
                                 content_starts.resize(lines.len(), 2);
-                                images.push((line, image));
+                                images.push(CachedImage {
+                                    line,
+                                    protocol: image,
+                                });
                             } else {
                                 let fallback = if alt_text.is_empty() {
                                     "[img]".to_owned()
@@ -336,11 +358,11 @@ fn render_transcript(
                 }
                 lines.push(Line::default());
                 content_starts.push(0);
-                rendered_entries.push((
-                    entry.clone(),
-                    lines[start..].to_vec(),
-                    content_starts[start..].to_vec(),
-                ));
+                rendered_entries.push(CachedTranscriptEntry {
+                    entry: entry.clone(),
+                    lines: lines[start..].to_vec(),
+                    content_starts: content_starts[start..].to_vec(),
+                });
                 entry_index += 1;
                 continue;
             }
@@ -355,12 +377,15 @@ fn render_transcript(
                     content_starts.resize(lines.len(), 0);
                     lines.push(Line::default());
                     content_starts.push(0);
-                    images.push((line, image));
-                    rendered_entries.push((
-                        entry.clone(),
-                        lines[start..].to_vec(),
-                        content_starts[start..].to_vec(),
-                    ));
+                    images.push(CachedImage {
+                        line,
+                        protocol: image,
+                    });
+                    rendered_entries.push(CachedTranscriptEntry {
+                        entry: entry.clone(),
+                        lines: lines[start..].to_vec(),
+                        content_starts: content_starts[start..].to_vec(),
+                    });
                     entry_index += 1;
                     continue;
                 }
@@ -368,11 +393,11 @@ fn render_transcript(
                 content_starts.resize(lines.len(), 0);
                 lines.push(Line::default());
                 content_starts.push(0);
-                rendered_entries.push((
-                    entry.clone(),
-                    lines[start..].to_vec(),
-                    content_starts[start..].to_vec(),
-                ));
+                rendered_entries.push(CachedTranscriptEntry {
+                    entry: entry.clone(),
+                    lines: lines[start..].to_vec(),
+                    content_starts: content_starts[start..].to_vec(),
+                });
                 entry_index += 1;
                 continue;
             }
@@ -394,14 +419,19 @@ fn render_transcript(
         }
         lines.push(Line::default());
         content_starts.push(0);
-        rendered_entries.push((
-            entry.clone(),
-            lines[start..].to_vec(),
-            content_starts[start..].to_vec(),
-        ));
+        rendered_entries.push(CachedTranscriptEntry {
+            entry: entry.clone(),
+            lines: lines[start..].to_vec(),
+            content_starts: content_starts[start..].to_vec(),
+        });
         entry_index += 1;
     }
-    (lines, content_starts, rendered_entries, images)
+    RenderedTranscript {
+        lines,
+        content_starts,
+        entries: rendered_entries,
+        images,
+    }
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
