@@ -2,10 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, ensure};
 use clap::Parser;
-use t2code_app::AppSettings;
+use t2code_config::Config;
 use t2code_harness_codex::CodexHarness;
-
-mod config;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -25,13 +23,5 @@ async fn main() -> anyhow::Result<()> {
         "{} is not a directory",
         directory.display()
     );
-    let config = config::Config::load()?;
-    t2code_tui::run(
-        directory,
-        CodexHarness,
-        AppSettings {
-            auto_approve_requests: config.auto_approve_requests,
-        },
-    )
-    .await
+    t2code_tui::run(directory, CodexHarness, Config::load()?).await
 }

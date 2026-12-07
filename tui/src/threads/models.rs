@@ -550,7 +550,7 @@ mod tests {
     use t2code_harness::{Harness, test_support::TestHarness};
 
     async fn ui_with_models(harness: &TestHarness) -> Tui {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
         let mut catalog = harness.list_models(ui.app.working_dir()).await.unwrap();
         catalog.models.push(HarnessModel {
             id: "other-model".to_owned(),
@@ -719,7 +719,7 @@ mod tests {
     #[tokio::test]
     async fn loading_and_failed_catalogs_can_be_cancelled_and_retried() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
         ui.threads.models.request_refresh();
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert!(harness.created_settings.lock().unwrap().is_empty());

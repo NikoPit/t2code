@@ -12,6 +12,7 @@ futures-util.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 t2code-harness.workspace = true
+t2code-config.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

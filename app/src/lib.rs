@@ -3,12 +3,8 @@ pub mod threads;
 mod unread_thread_store;
 mod worktrees;
 
+pub use t2code_config::Config;
 pub use worktrees::WorktreeMode;
-
-#[derive(Debug, Clone, Default)]
-pub struct AppSettings {
-    pub auto_approve_requests: bool,
-}
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -23,22 +19,22 @@ pub struct App {
     conversation: conversation::Conversation,
     worktree_settings: worktrees::WorktreeSettings,
     new_thread_settings: ModelSettings,
-    settings: AppSettings,
+    config: Config,
 }
 
 impl App {
     pub fn new(working_dir: PathBuf) -> Self {
-        Self::with_settings(working_dir, AppSettings::default())
+        Self::with_config(working_dir, Config::default())
     }
 
-    pub fn with_settings(working_dir: PathBuf, settings: AppSettings) -> Self {
+    pub fn with_config(working_dir: PathBuf, config: Config) -> Self {
         Self {
             worktree_settings: worktrees::WorktreeSettings::new(&working_dir),
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
             new_thread_settings: ModelSettings::default(),
-            settings,
+            config,
         }
     }
 

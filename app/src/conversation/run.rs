@@ -22,7 +22,7 @@ impl App {
             };
             drop(runs);
             let update = RunUpdate { session_id, event };
-            if self.settings.auto_approve_requests
+            if self.config.auto_approve_requests
                 && let Some(RunEvent::ApprovalRequired(request)) = &update.event
                 && let Some(session) = self.conversation.session_mut(session_id)
                 && let Some(run) = &session.active_run

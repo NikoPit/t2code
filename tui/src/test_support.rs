@@ -18,7 +18,7 @@ pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
 }
 
 pub(super) fn conversation_ui() -> Tui {
-    let mut ui = Tui::new(std::env::temp_dir(), "Test");
+    let mut ui = Tui::with_config(std::env::temp_dir(), "Test", t2code_app::Config::default());
     ui.app.apply_thread_refresh_result(Ok(vec![test_thread()]));
     ui.app.open_loaded_thread(test_thread(), Vec::new());
     ui.screen = Screen::Conversation;

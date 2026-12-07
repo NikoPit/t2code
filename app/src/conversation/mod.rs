@@ -658,9 +658,9 @@ mod tests {
 
     #[tokio::test]
     async fn app_auto_approves_requests_without_forwarding_them_to_the_tui() {
-        let mut app = App::with_settings(
+        let mut app = App::with_config(
             std::env::temp_dir(),
-            crate::AppSettings {
+            crate::Config {
                 auto_approve_requests: true,
             },
         );

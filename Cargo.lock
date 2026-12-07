@@ -1939,13 +1939,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "directories",
- "serde",
  "t2code-app",
+ "t2code-config",
  "t2code-harness-codex",
  "t2code-tui",
  "tokio",
- "toml",
 ]
 
 [[package]]
@@ -1956,10 +1954,21 @@ dependencies = [
  "async-trait",
  "futures-util",
  "serde_json",
+ "t2code-config",
  "t2code-harness",
  "tempfile",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "t2code-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "serde",
+ "toml",
 ]
 
 [[package]]
