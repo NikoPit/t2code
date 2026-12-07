@@ -1722,9 +1722,14 @@ mod tests {
                     .iter()
                     .position(|row| row == "Allow this action?")
                     .unwrap();
+                let actions_y = rows
+                    .iter()
+                    .position(|row| row == "allow y · deny n")
+                    .unwrap();
                 assert_ne!(buffer[(0, title_y as u16 - 1)].symbol(), "▎");
                 assert_eq!(buffer[(0, title_y as u16 + 1)].symbol(), "▎");
-                assert_ne!(buffer[(0, title_y as u16 + 9)].symbol(), "▎");
+                assert_eq!(buffer[(0, actions_y as u16 - 1)].symbol(), "▎");
+                assert_ne!(buffer[(0, actions_y as u16 + 1)].symbol(), "▎");
                 assert_eq!(rows[title_y + 1], "");
                 assert_eq!(rows[title_y + 2], "$ cargo test --workspace");
                 assert_eq!(rows[title_y + 3], "");
