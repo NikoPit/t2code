@@ -19,7 +19,9 @@ use t2code_harness::{
 };
 
 #[derive(Default)]
-pub struct CodexHarness;
+pub struct CodexHarness {
+    pub auto_approve_requests: bool,
+}
 
 #[async_trait]
 impl Harness for CodexHarness {
@@ -71,8 +73,17 @@ impl Harness for CodexHarness {
         let (follow_up_tx, follow_up_rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
+        let auto_approve_requests = self.auto_approve_requests;
         tokio::spawn(async move {
-            let result = run::run(request, &event_tx, approval_rx, follow_up_rx, &run_cancel).await;
+            let result = run::run(
+                request,
+                &event_tx,
+                approval_rx,
+                follow_up_rx,
+                &run_cancel,
+                auto_approve_requests,
+            )
+            .await;
             let outcome = match result {
                 Ok(()) => RunOutcome::Succeeded,
                 Err(_) if run_cancel.is_cancelled() => RunOutcome::Cancelled,
