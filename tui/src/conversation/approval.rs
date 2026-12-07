@@ -14,7 +14,7 @@ pub(super) struct ApprovalPrompt {
 impl ApprovalPrompt {
     pub(super) fn new(description: &str, width: u16) -> Self {
         let text_width = width.saturating_sub(2);
-        let mut lines = vec![Line::default()];
+        let mut lines = Vec::new();
         lines.extend(
             wrap_with_indent("Allow this action?", text_width, "", "")
                 .into_iter()
@@ -29,7 +29,6 @@ impl ApprovalPrompt {
                     .map(Line::raw),
             );
         }
-        lines.push(Line::default());
         Self { lines }
     }
 
