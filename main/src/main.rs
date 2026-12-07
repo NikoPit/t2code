@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, ensure};
 use clap::Parser;
+use t2code_app::AppSettings;
 use t2code_harness_codex::CodexHarness;
 
 mod config;
@@ -27,7 +28,8 @@ async fn main() -> anyhow::Result<()> {
     let config = config::Config::load()?;
     t2code_tui::run(
         directory,
-        CodexHarness {
+        CodexHarness,
+        AppSettings {
             auto_approve_requests: config.auto_approve_requests,
         },
     )

@@ -657,6 +657,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn app_auto_approves_requests_without_forwarding_them_to_the_tui() {
+        let mut app = App::with_settings(
+            std::env::temp_dir(),
+            crate::AppSettings {
+                auto_approve_requests: true,
+            },
+        );
+        app.conversation.open(test_thread(), Vec::new());
+        let (event_tx, event_rx) = mpsc::channel(2);
+        let (approval_tx, mut approval_rx) = mpsc::channel(1);
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
+        app.conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
+            event_rx,
+            CancellationToken::new(),
+            approval_tx,
+            follow_ups,
+        ));
+        event_tx
+            .send(RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-1".to_owned(),
+                description: "cargo test".to_owned(),
+            }))
+            .await
+            .unwrap();
+        event_tx
+            .send(RunEvent::Status(AgentStatus::Working))
+            .await
+            .unwrap();
+
+        let update = app.next_run_event().await.unwrap();
+        assert!(matches!(
+            update.event,
+            Some(RunEvent::Status(AgentStatus::Working))
+        ));
+        let response = approval_rx.recv().await.unwrap();
+        assert_eq!(response.id, "approval-1");
+        assert!(matches!(
+            response.decision,
+            t2code_harness::ApprovalDecision::Allow
+        ));
+    }
+
+    #[tokio::test]
     async fn concurrent_sessions_keep_their_runs_and_route_background_events() {
         let thread_a = test_thread();
         let thread_b = HarnessThread {

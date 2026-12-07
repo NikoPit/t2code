@@ -23,7 +23,6 @@ pub(super) async fn run(
     approvals: mpsc::Receiver<ApprovalResponse>,
     follow_ups: mpsc::Receiver<FollowUpRequest>,
     cancel: &CancellationToken,
-    auto_approve_requests: bool,
 ) -> Result<()> {
     events.send(RunEvent::Status(AgentStatus::Starting)).await?;
     let mut client = tokio::select! {
@@ -38,7 +37,6 @@ pub(super) async fn run(
         approvals,
         follow_ups,
         cancel,
-        auto_approve_requests,
     )
     .await;
     let _ = timeout(SHUTDOWN_TIMEOUT, client.shutdown()).await;
@@ -52,11 +50,10 @@ async fn run_with_session<C: CodexSession + ?Sized>(
     approvals: mpsc::Receiver<ApprovalResponse>,
     follow_ups: mpsc::Receiver<FollowUpRequest>,
     cancel: &CancellationToken,
-    auto_approve_requests: bool,
 ) -> Result<()> {
     let mut active_turn = None;
     let result = tokio::select! {
-        result = drive(client, request, events, approvals, follow_ups, &mut active_turn, auto_approve_requests) => result,
+        result = drive(client, request, events, approvals, follow_ups, &mut active_turn) => result,
         _ = cancel.cancelled() => Err(anyhow!("Cancelled")),
         _ = events.closed() => Err(anyhow!("Run closed")),
     };
@@ -80,7 +77,6 @@ async fn drive<C: CodexSession + ?Sized>(
     mut approvals: mpsc::Receiver<ApprovalResponse>,
     mut follow_ups: mpsc::Receiver<FollowUpRequest>,
     active_turn: &mut Option<TurnInterruptParams>,
-    auto_approve_requests: bool,
 ) -> Result<()> {
     let requested_thread_id = request.thread_id;
     let thread_id = match timeout(
@@ -178,14 +174,10 @@ async fn drive<C: CodexSession + ?Sized>(
                     ServerMessage::Notification(_) => {}
                     ServerMessage::Request { id, request } => {
                         if let Some((kind, description)) = normalize_approval(&request) {
-                            if auto_approve_requests {
-                                client.approve(id, kind, t2code_harness::ApprovalDecision::Allow).await?;
-                            } else {
-                                next_approval += 1;
-                                let key = next_approval.to_string();
-                                pending.insert(key.clone(), PendingApproval { id, kind });
-                                events.send(RunEvent::ApprovalRequired(ApprovalRequest { id: key, description })).await?;
-                            }
+                            next_approval += 1;
+                            let key = next_approval.to_string();
+                            pending.insert(key.clone(), PendingApproval { id, kind });
+                            events.send(RunEvent::ApprovalRequired(ApprovalRequest { id: key, description })).await?;
                         } else {
                             client.reject_request(id, -32601, "t2code does not support this request yet").await?;
                             events.send(RunEvent::Diagnostic(format!("Unsupported Codex request: {}", request.method()))).await?;
@@ -358,7 +350,6 @@ mod tests {
                 approvals,
                 follow_ups,
                 &CancellationToken::new(),
-                false,
             )
             .await
             .unwrap_err();
@@ -479,7 +470,6 @@ mod tests {
             approval_rx,
             follow_up_rx,
             &mut active_turn,
-            false,
         ));
 
         tokio::select! {
@@ -546,82 +536,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatically_allows_supported_approval_requests_when_configured() {
-        let directory = tempfile::tempdir().unwrap();
-        let (wire_tx, wire_rx) = mpsc::unbounded_channel();
-        wire_tx
-            .send(ServerMessage::Request {
-                id: RequestId::String("server-approval".to_owned()),
-                request: ServerRequest::from_envelope(
-                    "item/commandExecution/requestApproval",
-                    Some(json!({"command": "cargo test", "reason": "Run the tests"})),
-                )
-                .unwrap(),
-            })
-            .unwrap();
-        wire_tx
-            .send(ServerMessage::Notification(
-                Notification::from_envelope(
-                    "turn/completed",
-                    Some(json!({
-                        "threadId": "thread-1",
-                        "turn": {"id": "turn-1", "status": "completed", "items": []}
-                    })),
-                )
-                .unwrap(),
-            ))
-            .unwrap();
-
-        let mut client = FakeSession {
-            messages: wire_rx,
-            approval_recorded: None,
-            steer_recorded: None,
-            resume_error: None,
-            resume_without_rollout: false,
-            resumed_thread: None,
-            started_thread: None,
-            started_settings: Vec::new(),
-            started_turn: None,
-            started_prompts: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            begin_turn_barrier: None,
-            approvals: Vec::new(),
-            steers: Vec::new(),
-        };
-        let (events, mut received_events) = mpsc::channel(8);
-        let (_approval_tx, approval_rx) = mpsc::channel(1);
-        let (_follow_up_tx, follow_up_rx) = mpsc::channel(1);
-        let mut active_turn = None;
-
-        drive(
-            &mut client,
-            RunRequest {
-                model_settings: Default::default(),
-                working_dir: directory.path().to_owned(),
-                thread_id: "thread-1".to_owned(),
-                prompt: "Run the tests".to_owned(),
-                images: Vec::new(),
-            },
-            &events,
-            approval_rx,
-            follow_up_rx,
-            &mut active_turn,
-            true,
-        )
-        .await
-        .unwrap();
-
-        assert!(matches!(
-            client.approvals.as_slice(),
-            [(RequestId::String(id), ApprovalKind::Command, ApprovalDecision::Allow)]
-                if id == "server-approval"
-        ));
-        assert!(
-            std::iter::from_fn(|| received_events.try_recv().ok())
-                .all(|event| !matches!(event, RunEvent::ApprovalRequired(_)))
-        );
-    }
-
-    #[tokio::test]
     async fn starts_a_new_thread_when_a_turnless_thread_has_no_saved_rollout() {
         let directory = tempfile::tempdir().unwrap();
         let (wire_tx, wire_rx) = mpsc::unbounded_channel();
@@ -674,7 +588,6 @@ mod tests {
             approval_rx,
             follow_up_rx,
             &mut active_turn,
-            false,
         )
         .await
         .unwrap();
@@ -762,7 +675,6 @@ mod tests {
                 first_approvals,
                 first_follow_ups,
                 &first_cancel,
-                false,
             ),
             run_with_session(
                 &mut second_client,
@@ -777,7 +689,6 @@ mod tests {
                 second_approvals,
                 second_follow_ups,
                 &second_cancel,
-                false,
             )
         );
         first_result.unwrap();
@@ -846,7 +757,6 @@ mod tests {
             approval_rx,
             follow_up_rx,
             &mut active_turn,
-            false,
         ));
 
         tokio::select! {

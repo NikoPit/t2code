@@ -27,7 +27,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
-use t2code_app::App;
+use t2code_app::{App, AppSettings};
 use t2code_harness::{Harness, HarnessThread, ModelCatalog, RunEvent};
 use threads::ThreadListView;
 
@@ -53,9 +53,18 @@ struct Tui {
 }
 
 impl Tui {
+    #[cfg(test)]
     fn new(working_dir: PathBuf, harness_name: &'static str) -> Self {
+        Self::with_settings(working_dir, harness_name, AppSettings::default())
+    }
+
+    fn with_settings(
+        working_dir: PathBuf,
+        harness_name: &'static str,
+        app_settings: AppSettings,
+    ) -> Self {
         Self {
-            app: App::new(working_dir),
+            app: App::with_settings(working_dir, app_settings),
             screen: Screen::Threads,
             harness_name,
             threads: ThreadListView::default(),
@@ -323,7 +332,11 @@ enum RuntimeInput {
     QuitConfirmationExpired,
 }
 
-pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
+pub async fn run(
+    working_dir: PathBuf,
+    harness: impl Harness,
+    app_settings: AppSettings,
+) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     let keyboard_enhancement_enabled = matches!(
         crossterm::terminal::supports_keyboard_enhancement(),
@@ -344,7 +357,7 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
                 crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
             )
         )?;
-        run_terminal(&mut terminal, working_dir, harness).await
+        run_terminal(&mut terminal, working_dir, harness, app_settings).await
     }
     .await;
     if keyboard_enhancement_enabled {
@@ -368,8 +381,9 @@ async fn run_terminal(
     terminal: &mut DefaultTerminal,
     working_dir: PathBuf,
     harness: impl Harness,
+    app_settings: AppSettings,
 ) -> Result<()> {
-    let mut ui = Tui::new(working_dir, harness.display_name());
+    let mut ui = Tui::with_settings(working_dir, harness.display_name(), app_settings);
     ui.image_picker = Picker::from_query_stdio()
         .ok()
         .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);

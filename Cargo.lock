@@ -1941,6 +1941,7 @@ dependencies = [
  "clap",
  "directories",
  "serde",
+ "t2code-app",
  "t2code-harness-codex",
  "t2code-tui",
  "tokio",

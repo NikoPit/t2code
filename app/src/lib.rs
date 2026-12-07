@@ -5,6 +5,11 @@ mod worktrees;
 
 pub use worktrees::WorktreeMode;
 
+#[derive(Debug, Clone, Default)]
+pub struct AppSettings {
+    pub auto_approve_requests: bool,
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
@@ -18,16 +23,22 @@ pub struct App {
     conversation: conversation::Conversation,
     worktree_settings: worktrees::WorktreeSettings,
     new_thread_settings: ModelSettings,
+    settings: AppSettings,
 }
 
 impl App {
     pub fn new(working_dir: PathBuf) -> Self {
+        Self::with_settings(working_dir, AppSettings::default())
+    }
+
+    pub fn with_settings(working_dir: PathBuf, settings: AppSettings) -> Self {
         Self {
             worktree_settings: worktrees::WorktreeSettings::new(&working_dir),
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
             new_thread_settings: ModelSettings::default(),
+            settings,
         }
     }
 
