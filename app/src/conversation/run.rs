@@ -6,18 +6,35 @@ use crate::App;
 
 impl App {
     pub async fn next_run_event(&mut self) -> Option<RunUpdate> {
-        let mut runs = FuturesUnordered::new();
-        for (session_id, session) in &mut self.conversation.sessions {
-            if let Some(run) = session.active_run.as_mut() {
-                let session_id = *session_id;
-                runs.push(async move { (session_id, run.next_event().await) });
+        loop {
+            let mut runs = FuturesUnordered::new();
+            for (session_id, session) in &mut self.conversation.sessions {
+                if let Some(run) = session.active_run.as_mut() {
+                    let session_id = *session_id;
+                    runs.push(async move { (session_id, run.next_event().await) });
+                }
             }
+            if runs.is_empty() {
+                return pending().await;
+            }
+            let Some((session_id, event)) = runs.next().await else {
+                return None;
+            };
+            drop(runs);
+            let update = RunUpdate { session_id, event };
+            if self.config.auto_approve_requests
+                && let Some(RunEvent::ApprovalRequired(request)) = &update.event
+                && let Some(session) = self.conversation.session_mut(session_id)
+                && let Some(run) = &session.active_run
+                && run
+                    .respond(request.id.clone(), ApprovalDecision::Allow)
+                    .await
+                    .is_ok()
+            {
+                continue;
+            }
+            return Some(update);
         }
-        if runs.is_empty() {
-            return pending().await;
-        }
-        let (session_id, event) = runs.next().await?;
-        Some(RunUpdate { session_id, event })
     }
 
     pub fn apply_run_update(&mut self, event: Option<RunEvent>) {

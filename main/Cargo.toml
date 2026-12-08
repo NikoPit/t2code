@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+t2code-app.workspace = true
+t2code-config.workspace = true
 t2code-harness-codex.workspace = true
 t2code-tui.workspace = true
 tokio.workspace = true

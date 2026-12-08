@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, ensure};
 use clap::Parser;
+use t2code_config::Config;
 use t2code_harness_codex::CodexHarness;
 
 #[derive(Debug, Parser)]
@@ -22,5 +23,5 @@ async fn main() -> anyhow::Result<()> {
         "{} is not a directory",
         directory.display()
     );
-    t2code_tui::run(directory, CodexHarness).await
+    t2code_tui::run(directory, CodexHarness, Config::load()?).await
 }

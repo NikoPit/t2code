@@ -24,4 +24,14 @@ To run `t2code`, just execute the `t2code` binary:
 t2code
 ```
 
+## Configuration
+
+The configuration file for t2code is stored at:
+
+- Linux: `$XDG_CONFIG_HOME/t2code/config.toml`, or `~/.config/t2code/config.toml` when `XDG_CONFIG_HOME` is unset.
+- macOS: `~/Library/Application Support/com.NikoPit.t2code/config.toml`.
+- Windows: `%APPDATA%\NikoPit\t2code\config.toml`.
+
+For all of the configuration options, see [the configuration reference](docs/configuration.md).
+
 <!--TODO: mentioning how it needs you to have the harness already installed on your system depending on which harness your using in t2code-->

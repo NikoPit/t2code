@@ -27,7 +27,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
-use t2code_app::App;
+use t2code_app::{App, Config};
 use t2code_harness::{Harness, HarnessThread, ModelCatalog, RunEvent};
 use threads::ThreadListView;
 
@@ -53,9 +53,9 @@ struct Tui {
 }
 
 impl Tui {
-    fn new(working_dir: PathBuf, harness_name: &'static str) -> Self {
+    fn new(working_dir: PathBuf, harness_name: &'static str, config: Config) -> Self {
         Self {
-            app: App::new(working_dir),
+            app: App::new(working_dir, config),
             screen: Screen::Threads,
             harness_name,
             threads: ThreadListView::default(),
@@ -323,7 +323,7 @@ enum RuntimeInput {
     QuitConfirmationExpired,
 }
 
-pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
+pub async fn run(working_dir: PathBuf, harness: impl Harness, config: Config) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     let keyboard_enhancement_enabled = matches!(
         crossterm::terminal::supports_keyboard_enhancement(),
@@ -344,7 +344,7 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness) -> Result<()> {
                 crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
             )
         )?;
-        run_terminal(&mut terminal, working_dir, harness).await
+        run_terminal(&mut terminal, working_dir, harness, config).await
     }
     .await;
     if keyboard_enhancement_enabled {
@@ -368,8 +368,9 @@ async fn run_terminal(
     terminal: &mut DefaultTerminal,
     working_dir: PathBuf,
     harness: impl Harness,
+    config: Config,
 ) -> Result<()> {
-    let mut ui = Tui::new(working_dir, harness.display_name());
+    let mut ui = Tui::new(working_dir, harness.display_name(), config);
     ui.image_picker = Picker::from_query_stdio()
         .ok()
         .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
@@ -608,7 +609,7 @@ mod tests {
     #[tokio::test]
     async fn thread_menu_is_the_default_and_opening_a_thread_loads_its_history() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
         assert_eq!(ui.screen, Screen::Threads);
         ui.refresh_threads(&harness).await;
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
@@ -808,7 +809,7 @@ mod tests {
             listed_threads: Some(vec![first, second, first_again]),
             ..TestHarness::default()
         };
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
         ui.refresh_threads(&harness).await;
         assert_eq!(ui.app.threads().items[0].id, "first-1");
         assert_eq!(ui.app.threads().items[1].id, "first-2");
@@ -838,7 +839,7 @@ mod tests {
 
     #[tokio::test]
     async fn creating_a_thread_opens_a_new_empty_conversation() {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
         let harness = TestHarness::default();
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
 
@@ -875,7 +876,7 @@ mod tests {
         let repository = git_repository();
         let repository_dir = repository.path().canonicalize().unwrap();
         let working_dir = repository_dir.join("src");
-        let mut ui = Tui::new(working_dir.clone(), "Test");
+        let mut ui = Tui::new(working_dir.clone(), "Test", Config::default());
         let harness = TestHarness::default();
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
@@ -940,7 +941,7 @@ mod tests {
             list_gate: Some(list_gate.clone()),
             ..TestHarness::default()
         };
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
         ui.apply_thread_refresh_result(Ok(vec![test_thread()]));
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         ui.execute_thread_action(
@@ -1034,7 +1035,7 @@ mod tests {
     #[tokio::test]
     async fn quit_is_global_and_shutdown_cancels_the_active_run() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(
             ui.handle_terminal_event(quit.clone(), &harness)
@@ -1165,7 +1166,7 @@ mod tests {
     #[tokio::test]
     async fn q_quits_from_the_threads_menu_only() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test");
+        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()));
 
         assert!(

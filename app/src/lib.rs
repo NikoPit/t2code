@@ -3,6 +3,7 @@ pub mod threads;
 mod unread_thread_store;
 mod worktrees;
 
+pub use t2code_config::Config;
 pub use worktrees::WorktreeMode;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -18,16 +19,18 @@ pub struct App {
     conversation: conversation::Conversation,
     worktree_settings: worktrees::WorktreeSettings,
     new_thread_settings: ModelSettings,
+    config: Config,
 }
 
 impl App {
-    pub fn new(working_dir: PathBuf) -> Self {
+    pub fn new(working_dir: PathBuf, config: Config) -> Self {
         Self {
             worktree_settings: worktrees::WorktreeSettings::new(&working_dir),
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
             new_thread_settings: ModelSettings::default(),
+            config,
         }
     }
 
@@ -150,7 +153,7 @@ mod tests {
     #[tokio::test]
     async fn thread_operations_load_history_without_terminal_state() {
         let harness = TestHarness::default();
-        let mut app = App::new(std::env::temp_dir());
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.initialize(&harness).await;
         assert_eq!(app.threads.items, vec![test_thread()]);
 

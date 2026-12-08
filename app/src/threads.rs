@@ -417,7 +417,7 @@ mod tests {
         for use_worktree in [false, true] {
             let repository = crate::test_support::git_repository();
             let harness = TestHarness::default();
-            let mut app = App::new(repository.path().to_owned());
+            let mut app = App::new(repository.path().to_owned(), crate::Config::default());
             if use_worktree {
                 app.toggle_worktrees().unwrap();
             }
@@ -444,7 +444,7 @@ mod tests {
     async fn created_threads_run_in_their_worktrees_and_keep_them_after_deletion() {
         let repository = crate::test_support::git_repository();
         let harness = TestHarness::default();
-        let mut app = App::new(repository.path().to_owned());
+        let mut app = App::new(repository.path().to_owned(), crate::Config::default());
         app.toggle_worktrees().unwrap();
         app.create_thread(&harness).await.unwrap();
         let thread = app.threads.items[0].clone();
@@ -479,7 +479,7 @@ mod tests {
         let repository = crate::test_support::git_repository();
         std::fs::write(repository.path().join(".git/t2code"), "blocked").unwrap();
         let harness = TestHarness::default();
-        let mut app = App::new(repository.path().to_owned());
+        let mut app = App::new(repository.path().to_owned(), crate::Config::default());
         app.toggle_worktrees().unwrap();
         assert!(app.create_thread(&harness).await.is_err());
         assert!(harness.created_working_dirs.lock().unwrap().is_empty());
@@ -499,7 +499,7 @@ mod tests {
         let repository = tempfile::tempdir().unwrap();
         crate::test_support::git(repository.path(), &["init", "--quiet"]);
         let harness = TestHarness::default();
-        let mut app = App::new(repository.path().to_owned());
+        let mut app = App::new(repository.path().to_owned(), crate::Config::default());
         app.toggle_worktrees().unwrap();
         assert!(app.create_thread(&harness).await.is_err());
         assert!(harness.created_working_dirs.lock().unwrap().is_empty());
@@ -520,7 +520,7 @@ mod tests {
             failure: Failure::Create,
             inner: TestHarness::default(),
         };
-        let mut app = App::new(repository.path().to_owned());
+        let mut app = App::new(repository.path().to_owned(), crate::Config::default());
         app.toggle_worktrees().unwrap();
         assert!(app.create_thread(&harness).await.is_err());
         assert!(app.conversation.focused_id().is_none());
@@ -558,7 +558,7 @@ mod tests {
             listed_threads: Some(Vec::new()),
             ..TestHarness::default()
         };
-        let mut app = App::new(PathBuf::from("workspace"));
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         let created = thread("new-thread", "workspace");
         app.open_created_thread(created.clone());
         assert_eq!(app.threads.items, [created]);
@@ -602,7 +602,7 @@ mod tests {
     fn replacement_ids_remove_aliases_and_wait_for_the_current_id_to_be_listed() {
         use t2code_harness::RunEvent;
 
-        let mut app = App::new(PathBuf::from("workspace"));
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         let original = thread("turnless-thread", "workspace");
         let other_directory = thread("turnless-thread", "other-workspace");
         app.open_created_thread(original.clone());
@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn pending_threads_keep_a_stable_order_and_survive_listing_errors() {
-        let mut app = App::new(PathBuf::from("workspace"));
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         let first = thread("first", "workspace");
         let second = thread("second", "other-workspace");
         let third = thread("third", "workspace");
@@ -676,7 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn thread_operation_failures_set_error_status_and_preserve_existing_state() {
-        let mut app = App::new(PathBuf::from("workspace"));
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         app.initialize(&TestHarness::default()).await;
         app.conversation.open(
             test_thread(),
@@ -770,7 +770,7 @@ mod tests {
             listed_threads: Some(vec![thread.clone()]),
             ..TestHarness::default()
         };
-        let mut app = App::new(PathBuf::from("workspace"));
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         assert!(app.refresh_threads(&harness).await);
 
         app.delete_thread(&thread, &harness).await.unwrap();
@@ -791,7 +791,7 @@ mod tests {
             listed_threads: Some(vec![thread.clone()]),
             ..TestHarness::default()
         };
-        let mut app = App::new(PathBuf::from("workspace"));
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         app.refresh_threads(&harness).await;
         app.open_thread(thread.clone(), &harness).await.unwrap();
 
@@ -815,7 +815,7 @@ mod tests {
                 ..TestHarness::default()
             },
         };
-        let mut app = App::new(PathBuf::from("workspace"));
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         assert!(app.refresh_threads(&harness).await);
 
         assert!(app.delete_thread(&thread, &harness).await.is_err());

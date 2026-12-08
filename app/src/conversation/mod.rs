@@ -231,7 +231,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     fn conversation_app() -> App {
-        let mut app = App::new(std::env::temp_dir());
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation.open(test_thread(), Vec::new());
         app
     }
@@ -249,7 +249,7 @@ mod tests {
         assert!(app.conversation.take_unread_thread_store_error().is_none());
         drop(app);
 
-        let mut reopened = App::new(std::env::temp_dir());
+        let mut reopened = App::new(std::env::temp_dir(), crate::Config::default());
         reopened
             .conversation
             .load_unread_thread_store(path.clone())
@@ -274,7 +274,7 @@ mod tests {
         );
         drop(reopened);
 
-        let mut reopened_again = App::new(std::env::temp_dir());
+        let mut reopened_again = App::new(std::env::temp_dir(), crate::Config::default());
         reopened_again
             .conversation
             .load_unread_thread_store(path)
@@ -412,7 +412,7 @@ mod tests {
         let harness = TestHarness::default();
         let app_working_dir = std::path::PathBuf::from("workspace/startup");
         let thread_working_dir = std::path::PathBuf::from("workspace/thread");
-        let mut app = App::new(app_working_dir);
+        let mut app = App::new(app_working_dir, crate::Config::default());
         let mut thread = test_thread();
         thread.working_dir = Some(thread_working_dir.clone());
         app.conversation.open(thread, Vec::new());
@@ -657,6 +657,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn app_auto_approves_requests_without_forwarding_them_to_the_tui() {
+        let mut app = App::new(
+            std::env::temp_dir(),
+            crate::Config {
+                auto_approve_requests: true,
+            },
+        );
+        app.conversation.open(test_thread(), Vec::new());
+        let (event_tx, event_rx) = mpsc::channel(2);
+        let (approval_tx, mut approval_rx) = mpsc::channel(1);
+        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
+        app.conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(RunHandle::new(
+            event_rx,
+            CancellationToken::new(),
+            approval_tx,
+            follow_ups,
+        ));
+        event_tx
+            .send(RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-1".to_owned(),
+                description: "cargo test".to_owned(),
+            }))
+            .await
+            .unwrap();
+        event_tx
+            .send(RunEvent::Status(AgentStatus::Working))
+            .await
+            .unwrap();
+
+        let update = app.next_run_event().await.unwrap();
+        assert!(matches!(
+            update.event,
+            Some(RunEvent::Status(AgentStatus::Working))
+        ));
+        let response = approval_rx.recv().await.unwrap();
+        assert_eq!(response.id, "approval-1");
+        assert!(matches!(
+            response.decision,
+            t2code_harness::ApprovalDecision::Allow
+        ));
+    }
+
+    #[tokio::test]
     async fn concurrent_sessions_keep_their_runs_and_route_background_events() {
         let thread_a = test_thread();
         let thread_b = HarnessThread {
@@ -667,7 +713,7 @@ mod tests {
             model: "unknown".to_owned(),
             reasoning_effort: "default".to_owned(),
         };
-        let mut app = App::new(std::env::temp_dir());
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation.open(thread_a.clone(), Vec::new());
         let session_a = app.conversation.focused_id().unwrap();
         let (events_a, receiver_a) = mpsc::channel(4);
@@ -905,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn prompt_submission_rejects_missing_threads_empty_text_and_overlapping_runs() {
         let harness = TestHarness::default();
-        let mut app = App::new(std::env::temp_dir());
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         assert!(
             !app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
