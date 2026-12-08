@@ -47,6 +47,8 @@ pub(super) struct ConversationView {
     pub(super) selection: RefCell<super::selection::Selection>,
     transcript_cache: RefCell<TranscriptRenderCache>,
     transcript_viewport: Cell<Option<(Rect, usize)>>,
+    hover_position: Cell<Option<(u16, u16)>>,
+    working_dir: RefCell<std::path::PathBuf>,
     pub(super) command_suggestion_selected: usize,
 }
 
@@ -85,6 +87,8 @@ impl Default for ConversationView {
             selection: RefCell::default(),
             transcript_cache: RefCell::default(),
             transcript_viewport: Cell::new(None),
+            hover_position: Cell::new(None),
+            working_dir: RefCell::new(std::path::PathBuf::from(".")),
             command_suggestion_selected: 0,
         }
     }
@@ -115,6 +119,7 @@ impl ConversationView {
         model_settings: &ModelSettings,
         model_display_name: Option<&str>,
     ) {
+        *self.working_dir.borrow_mut() = location.working_dir.to_path_buf();
         let approval = conversation
             .approvals
             .front()
@@ -393,7 +398,21 @@ impl ConversationView {
         let image_rows = transcript_image_rows(&cache.entries, image_previews);
         drop(cache);
 
-        frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
+        if let Some((hover_x, hover_y)) = self.hover_position.get()
+            && area.contains((hover_x, hover_y).into())
+        {
+            let line_index = scroll + usize::from(hover_y.saturating_sub(area.y));
+            let mut visible_lines = visible_lines;
+            if let Some(line) = visible_lines.get_mut(line_index.saturating_sub(scroll))
+                && self.link_at(hover_x, hover_y).is_some()
+            {
+                let column = usize::from(hover_x.saturating_sub(area.x));
+                bold_hovered_text(line, column);
+            }
+            frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
+        } else {
+            frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
+        }
         selection.highlight(frame);
         for (row, entry_id) in image_rows {
             if row < scroll || row >= scroll + usize::from(area.height) {
@@ -462,12 +481,71 @@ impl ConversationView {
                     text,
                     &lines[line_index - entry_start],
                     column.saturating_sub(area.x),
+                    &self.working_dir.borrow(),
                 );
             }
             entry_start = entry_end;
         }
         None
     }
+
+    pub(super) fn set_hover_position(&self, position: Option<(u16, u16)>) {
+        self.hover_position.set(position);
+    }
+}
+
+fn bold_hovered_text(line: &mut Line<'static>, column: usize) {
+    let mut span_start = 0;
+    let Some((span_index, span)) = line.spans.iter().enumerate().find(|(_, span)| {
+        let width = UnicodeWidthStr::width(span.content.as_ref());
+        let contains_column = column >= span_start && column < span_start + width;
+        if !contains_column {
+            span_start += width;
+        }
+        contains_column
+    }) else {
+        return;
+    };
+    if span.style.add_modifier.contains(Modifier::UNDERLINED) {
+        line.spans[span_index].style = span.style.add_modifier(Modifier::BOLD);
+        return;
+    }
+
+    let local_column = column - span_start;
+    let mut display_column = 0;
+    let mut hovered_index = None;
+    for (index, character) in span.content.char_indices() {
+        let width = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if local_column >= display_column && local_column < display_column + width {
+            hovered_index = Some(index);
+            break;
+        }
+        display_column += width;
+    }
+    let Some(index) = hovered_index else {
+        return;
+    };
+    let start = span.content[..index]
+        .rfind(char::is_whitespace)
+        .map_or(0, |space| {
+            space + span.content[space..].chars().next().unwrap().len_utf8()
+        });
+    let end = span.content[index..]
+        .find(char::is_whitespace)
+        .map_or(span.content.len(), |space| index + space);
+    let style = span.style;
+    let mut pieces = Vec::new();
+    if start > 0 {
+        pieces.push(Span::styled(span.content[..start].to_owned(), style));
+    }
+    pieces.push(Span::styled(
+        span.content[start..end].to_owned(),
+        style.add_modifier(Modifier::BOLD),
+    ));
+    if end < span.content.len() {
+        pieces.push(Span::styled(span.content[end..].to_owned(), style));
+    }
+    line.spans.splice(span_index..=span_index, pieces);
 }
 
 fn render_transcript(

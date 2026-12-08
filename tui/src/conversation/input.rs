@@ -135,6 +135,10 @@ impl Tui {
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.conversation.scroll_history_lines(3),
                 MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
+                MouseEventKind::Moved => {
+                    self.conversation
+                        .set_hover_position(Some((mouse.column, mouse.row)));
+                }
                 MouseEventKind::Down(MouseButton::Left) => {
                     if self
                         .conversation
