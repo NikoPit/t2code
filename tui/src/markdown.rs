@@ -5,6 +5,7 @@ use ratatui::{
     text::Line,
 };
 use std::ops::Range;
+use std::path::Path;
 use tui_markdown::{Options, StyleSheet};
 use unicode_width::UnicodeWidthChar;
 
@@ -84,7 +85,12 @@ pub(crate) fn render(
     (lines, source_ranges, logical_text)
 }
 
-pub(crate) fn link_at(text: &str, line: &Line<'_>, column: u16) -> Option<String> {
+pub(crate) fn link_at(
+    text: &str,
+    line: &Line<'_>,
+    column: u16,
+    working_dir: &Path,
+) -> Option<String> {
     let text = strip_ansi_escapes::strip_str(text);
     let mut links = Vec::new();
     let mut active_link: Option<(String, String)> = None;
@@ -108,7 +114,9 @@ pub(crate) fn link_at(text: &str, line: &Line<'_>, column: u16) -> Option<String
     }
 
     let mut span_start = 0;
+    let mut rendered_line = String::new();
     for span in &line.spans {
+        rendered_line.push_str(&span.content);
         let span_width = span
             .content
             .chars()
@@ -118,11 +126,45 @@ pub(crate) fn link_at(text: &str, line: &Line<'_>, column: u16) -> Option<String
             && usize::from(column) >= span_start
             && usize::from(column) < span_start + span_width
         {
-            return links.into_iter().find_map(|(label, url)| {
-                (span.content.contains(&label) || span.content.contains(&url)).then_some(url)
-            });
+            if let Some(url) = links.iter().find_map(|(label, url)| {
+                (span.content.contains(label.as_str()) || span.content.contains(url.as_str()))
+                    .then_some(url)
+            }) {
+                return Some(url.clone());
+            }
         }
         span_start += span_width;
+    }
+
+    let column = usize::from(column);
+    let prefix = rendered_line.chars().take(column).collect::<String>();
+    let start = prefix
+        .char_indices()
+        .rev()
+        .find_map(|(index, ch)| ch.is_whitespace().then_some(index + ch.len_utf8()))
+        .unwrap_or(0);
+    let suffix = rendered_line.chars().skip(column).collect::<String>();
+    let end = suffix
+        .char_indices()
+        .find_map(|(index, ch)| ch.is_whitespace().then_some(column + index))
+        .unwrap_or(rendered_line.len());
+    let candidate = rendered_line.get(start..end)?.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '`' | '*' | '_' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.'
+        )
+    });
+    let path_text = candidate.split(':').next().unwrap_or(candidate);
+    let path = Path::new(path_text);
+    if path.components().count() > 0 {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            working_dir.join(path)
+        };
+        if path.is_file() {
+            return Some(path.to_string_lossy().into_owned());
+        }
     }
     None
 }
@@ -133,6 +175,7 @@ mod tests {
         style::{Color, Modifier, Style},
         text::Line,
     };
+    use std::path::Path;
 
     #[test]
     fn renders_markdown_styles_lists_and_hanging_indentation() {
@@ -234,10 +277,30 @@ mod tests {
 
         for position in positions {
             assert_eq!(
-                super::link_at(source, line, position),
+                super::link_at(source, line, position, Path::new(".")),
                 Some("https://example.com".to_owned())
             );
         }
+    }
+
+    #[test]
+    fn link_at_resolves_existing_relative_file_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let source = "See src/main.rs:12 for details";
+        let line = Line::from(source);
+
+        assert_eq!(
+            super::link_at(source, &line, 8, directory.path()),
+            Some(
+                directory
+                    .path()
+                    .join("src/main.rs")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
     }
 
     #[test]
