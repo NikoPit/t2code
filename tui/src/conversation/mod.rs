@@ -178,8 +178,20 @@ impl ConversationView {
                 areas[2],
             );
         }
+        let footer_marker;
         if let Some(approval) = &approval {
             approval.draw(frame, areas[3]);
+            footer_marker = (
+                Rect::new(
+                    areas[3].x,
+                    areas[3].bottom().saturating_sub(1),
+                    2.min(areas[3].width),
+                    areas[4]
+                        .bottom()
+                        .saturating_sub(areas[3].bottom().saturating_sub(1)),
+                ),
+                Color::Yellow,
+            );
         } else {
             let visible_suggestions = suggestion_height.min(areas[3].height.saturating_sub(2));
             if visible_suggestions > 0 {
@@ -278,20 +290,14 @@ impl ConversationView {
             }
             *previous_area = Some(editor_area);
             drop(previous_area);
-            let marker_style = Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD);
-            let marker_lines = (0..input_area.height)
-                .map(|_| Line::from(Span::styled("▎ ", marker_style)))
-                .collect::<Vec<_>>();
-            frame.render_widget(
-                Paragraph::new(Text::from(marker_lines)),
+            footer_marker = (
                 Rect::new(
                     input_area.x,
                     input_area.y,
                     2.min(input_area.width),
-                    input_area.height,
+                    areas[4].bottom().saturating_sub(input_area.y),
                 ),
+                Color::Cyan,
             );
             frame.render_widget(&*input, editor_area);
         }
@@ -305,6 +311,12 @@ impl ConversationView {
             model_settings,
             model_display_name,
         );
+        let (area, color) = footer_marker;
+        let marker_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+        let marker_lines = (0..area.height)
+            .map(|_| Line::from(Span::styled("▎ ", marker_style)))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(Text::from(marker_lines)), area);
     }
 
     fn draw_transcript(
@@ -1829,6 +1841,8 @@ mod tests {
             let actions_y = height - 3;
             assert_eq!(buffer[(0, actions_y)].symbol(), "▎");
             assert_eq!(buffer[(0, actions_y)].fg, Color::Yellow);
+            assert_eq!(buffer[(0, height - 1)].symbol(), "▎");
+            assert_eq!(buffer[(0, height - 1)].fg, Color::Yellow);
             let rows = (0..height)
                 .map(|y| {
                     let row = (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>();
@@ -1853,7 +1867,7 @@ mod tests {
                 assert_ne!(buffer[(0, title_y as u16 - 1)].symbol(), "▎");
                 assert_eq!(buffer[(0, title_y as u16 + 1)].symbol(), "▎");
                 assert_eq!(buffer[(0, actions_y as u16 - 1)].symbol(), "▎");
-                assert_ne!(buffer[(0, actions_y as u16 + 1)].symbol(), "▎");
+                assert_eq!(buffer[(0, actions_y as u16 + 1)].symbol(), "▎");
                 assert_eq!(rows[title_y + 1], "");
                 assert_eq!(rows[title_y + 2], "$ cargo test --workspace");
                 assert_eq!(rows[title_y + 3], "");
@@ -2018,7 +2032,8 @@ mod tests {
             row_text(18),
             row_text(19)
         );
-        assert!(row_text(18).is_empty(), "row 18: {:?}", row_text(18));
+        assert!(row_text(18).starts_with("▎"), "row 18: {:?}", row_text(18));
+        assert!(row_text(19).starts_with("▎"), "row 19: {:?}", row_text(19));
     }
 
     #[test]
