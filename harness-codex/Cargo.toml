@@ -6,11 +6,8 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
-codex-codes.workspace = true
-serde_json.workspace = true
-shlex.workspace = true
 t2code-harness.workspace = true
+t2code-harness-acp.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 

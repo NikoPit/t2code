@@ -23,5 +23,5 @@ async fn main() -> anyhow::Result<()> {
         "{} is not a directory",
         directory.display()
     );
-    t2code_tui::run(directory, CodexHarness, Config::load()?).await
+    t2code_tui::run(directory, CodexHarness::default(), Config::load()?).await
 }
