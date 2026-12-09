@@ -21,9 +21,51 @@ pub(crate) fn tool_status(status: ToolCallStatus) -> ActivityStatus {
     }
 }
 
+/// Extra terminal output/exit metadata accumulated from ACP `_meta` fields.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct ToolCallTerminalMeta {
+    pub(crate) output: String,
+    pub(crate) exit_code: Option<i32>,
+}
+
+impl ToolCallTerminalMeta {
+    pub(crate) fn merge_meta(&mut self, meta: Option<&agent_client_protocol::v1::schema::Meta>) {
+        let Some(meta) = meta else {
+            return;
+        };
+
+        if let Some(delta) = meta
+            .get("terminal_output_delta")
+            .and_then(|value| value.get("data").or(Some(value)))
+            .and_then(Value::as_str)
+        {
+            self.output.push_str(delta);
+        } else if let Some(snapshot) = meta
+            .get("terminal_output")
+            .and_then(|value| value.get("data").or(Some(value)))
+            .and_then(Value::as_str)
+        {
+            self.output.clear();
+            self.output.push_str(snapshot);
+        }
+
+        if let Some(exit) = meta.get("terminal_exit").and_then(Value::as_object) {
+            for key in ["exit_code", "exitCode"] {
+                if let Some(code) = exit.get(key).and_then(Value::as_i64)
+                    && let Ok(code) = i32::try_from(code)
+                {
+                    self.exit_code = Some(code);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Converts a resolved ACP `ToolCall` into one or more `t2code` activities.
 pub(crate) fn tool_call_activities(
     tool_call: &ToolCall,
+    terminal_meta: &ToolCallTerminalMeta,
 ) -> Vec<(TranscriptMessageId, AgentActivity)> {
     let status = Some(tool_status(tool_call.status));
 
@@ -41,13 +83,7 @@ pub(crate) fn tool_call_activities(
             .map(|diff| {
                 let path = diff.path.display().to_string();
                 let id = format!("{}:file:{path}", tool_call.tool_call_id).into();
-                let kind = if diff.old_text.is_none() {
-                    FileChangeKind::Added
-                } else if tool_call.kind == ToolKind::Delete {
-                    FileChangeKind::Deleted
-                } else {
-                    FileChangeKind::Modified
-                };
+                let kind = diff_change_kind(diff, tool_call.kind);
                 let change = FileChange {
                     path,
                     kind,
@@ -64,7 +100,7 @@ pub(crate) fn tool_call_activities(
             .collect();
     }
 
-    let output = extract_output(tool_call);
+    let output = extract_output(tool_call, terminal_meta);
 
     if tool_call.kind == ToolKind::Execute {
         let command = extract_command(tool_call);
@@ -76,7 +112,10 @@ pub(crate) fn tool_call_activities(
                     display_command: display_command(&command),
                     command,
                     output,
-                    exit_code: extract_exit_code(tool_call.raw_output.as_ref()),
+                    exit_code: extract_exit_code(
+                        tool_call.raw_output.as_ref(),
+                        terminal_meta.exit_code,
+                    ),
                 },
             },
         )];
@@ -98,19 +137,19 @@ pub(crate) fn tool_call_activities(
         )];
     }
 
-    let name = tool_call
+    let title = (!tool_call.title.trim().is_empty()).then(|| tool_call.title.clone());
+    let tool_name = tool_call
         .name
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            if tool_call.title.trim().is_empty() {
-                "Tool".to_owned()
-            } else {
-                tool_call.title.clone()
-            }
-        });
+        .map(str::to_owned);
+    let name = if input.is_null() {
+        title.or(tool_name)
+    } else {
+        tool_name.or(title)
+    }
+    .unwrap_or_else(|| "Tool".to_owned());
 
     vec![(
         tool_call.tool_call_id.to_string().into(),
@@ -252,7 +291,31 @@ fn extract_command(tool_call: &ToolCall) -> String {
     tool_call.title.clone()
 }
 
-fn extract_output(tool_call: &ToolCall) -> Option<String> {
+fn diff_change_kind(diff: &Diff, tool_kind: ToolKind) -> FileChangeKind {
+    if let Some(kind) = diff
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("kind"))
+        .and_then(Value::as_str)
+    {
+        match kind.to_ascii_lowercase().as_str() {
+            "add" | "added" | "create" | "created" => return FileChangeKind::Added,
+            "delete" | "deleted" | "remove" | "removed" => return FileChangeKind::Deleted,
+            "update" | "updated" | "modify" | "modified" => return FileChangeKind::Modified,
+            _ => {}
+        }
+    }
+
+    if diff.old_text.is_none() {
+        FileChangeKind::Added
+    } else if tool_kind == ToolKind::Delete {
+        FileChangeKind::Deleted
+    } else {
+        FileChangeKind::Modified
+    }
+}
+
+fn extract_output(tool_call: &ToolCall, terminal_meta: &ToolCallTerminalMeta) -> Option<String> {
     let content_text = tool_call
         .content
         .iter()
@@ -265,6 +328,10 @@ fn extract_output(tool_call: &ToolCall) -> Option<String> {
         .join("\n");
     if !content_text.is_empty() {
         return Some(content_text);
+    }
+
+    if !terminal_meta.output.is_empty() {
+        return Some(terminal_meta.output.clone());
     }
 
     let raw = tool_call.raw_output.as_ref()?;
@@ -302,6 +369,13 @@ fn format_raw_output(raw: &Value) -> Option<String> {
                     {
                         return Some(message.to_owned());
                     }
+                    if map.is_empty()
+                        || map.keys().all(|key| {
+                            matches!(key.as_str(), "exit_code" | "exitCode" | "signal" | "status")
+                        })
+                    {
+                        return None;
+                    }
                     Some(raw.to_string())
                 }
             }
@@ -310,16 +384,17 @@ fn format_raw_output(raw: &Value) -> Option<String> {
     }
 }
 
-fn extract_exit_code(raw_output: Option<&Value>) -> Option<i32> {
-    let map = raw_output?.as_object()?;
-    for key in ["exit_code", "exitCode"] {
-        if let Some(code) = map.get(key).and_then(Value::as_i64)
-            && let Ok(code) = i32::try_from(code)
-        {
-            return Some(code);
+fn extract_exit_code(raw_output: Option<&Value>, terminal_exit_code: Option<i32>) -> Option<i32> {
+    if let Some(map) = raw_output.and_then(Value::as_object) {
+        for key in ["exit_code", "exitCode"] {
+            if let Some(code) = map.get(key).and_then(Value::as_i64)
+                && let Ok(code) = i32::try_from(code)
+            {
+                return Some(code);
+            }
         }
     }
-    None
+    terminal_exit_code
 }
 
 fn content_block_text(block: &ContentBlock) -> Option<String> {
@@ -401,7 +476,7 @@ mod tests {
             .raw_input(json!({"command": "/bin/zsh -lc 'cargo test --all'"}))
             .raw_output(json!({"stdout": "ok", "exit_code": 0}));
 
-        let activities = tool_call_activities(&tool_call);
+        let activities = tool_call_activities(&tool_call, &ToolCallTerminalMeta::default());
         assert_eq!(activities.len(), 1);
         assert_eq!(activities[0].0.as_str(), "call-1");
         assert_eq!(
@@ -419,7 +494,63 @@ mod tests {
     }
 
     #[test]
+    fn maps_terminal_meta_deltas_and_exit_code_and_ignores_metadata_only_raw_output() {
+        let mut terminal_meta = ToolCallTerminalMeta::default();
+        let meta1: agent_client_protocol::v1::schema::Meta = serde_json::from_value(json!({
+            "terminal_output_delta": {"data": "hello ", "terminal_id": "exec-1"}
+        }))
+        .unwrap();
+        let meta2: agent_client_protocol::v1::schema::Meta = serde_json::from_value(json!({
+            "terminal_output_delta": {"data": "world\n", "terminal_id": "exec-1"},
+            "terminal_exit": {"exit_code": 2, "signal": null, "terminal_id": "exec-1"}
+        }))
+        .unwrap();
+        terminal_meta.merge_meta(Some(&meta1));
+        terminal_meta.merge_meta(Some(&meta2));
+
+        let tool_call = ToolCall::new("exec-1", "echo hello world")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::Failed)
+            .raw_input(json!({"command": "echo hello world"}));
+
+        let activities = tool_call_activities(&tool_call, &terminal_meta);
+        assert_eq!(
+            activities[0].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Failed),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "echo hello world".to_owned(),
+                    display_command: None,
+                    output: Some("hello world\n".to_owned()),
+                    exit_code: Some(2),
+                },
+            }
+        );
+
+        let silent_cmd = ToolCall::new("exec-2", "true")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({"command": "true"}))
+            .raw_output(json!({"exit_code": 0}));
+        let silent = tool_call_activities(&silent_cmd, &ToolCallTerminalMeta::default());
+        assert_eq!(
+            silent[0].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "true".to_owned(),
+                    display_command: None,
+                    output: None,
+                    exit_code: Some(0),
+                },
+            }
+        );
+    }
+
+    #[test]
     fn maps_diff_tool_calls_to_file_change_activities() {
+        let deleted_meta: agent_client_protocol::v1::schema::Meta =
+            serde_json::from_value(json!({"kind": "delete"})).unwrap();
         let tool_call = ToolCall::new("edit-1", "Edit files")
             .kind(ToolKind::Edit)
             .status(ToolCallStatus::Completed)
@@ -429,10 +560,15 @@ mod tests {
                     Diff::new("src/lib.rs", "line 1\nnew line\nline 3\n")
                         .old_text("line 1\nold line\nline 3\n"),
                 ),
+                ToolCallContent::Diff(
+                    Diff::new("src/old.rs", "")
+                        .old_text("gone\n")
+                        .meta(deleted_meta),
+                ),
             ]);
 
-        let activities = tool_call_activities(&tool_call);
-        assert_eq!(activities.len(), 2);
+        let activities = tool_call_activities(&tool_call, &ToolCallTerminalMeta::default());
+        assert_eq!(activities.len(), 3);
         assert_eq!(activities[0].0.as_str(), "edit-1:file:src/new.rs");
         assert_eq!(
             activities[0].1,
@@ -461,17 +597,32 @@ mod tests {
                 },
             }
         );
+        assert_eq!(activities[2].0.as_str(), "edit-1:file:src/old.rs");
+        assert_eq!(
+            activities[2].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::FileChange {
+                    change: FileChange {
+                        path: "src/old.rs".to_owned(),
+                        kind: FileChangeKind::Deleted,
+                        diff: "-gone".to_owned(),
+                    },
+                },
+            }
+        );
     }
 
     #[test]
     fn maps_mcp_and_generic_tool_calls() {
+        let empty_meta = ToolCallTerminalMeta::default();
         let mcp = ToolCall::new("mcp-1", "Search docs")
             .name("mcp__docs__search")
             .status(ToolCallStatus::Completed)
             .raw_input(json!({"query": "acp"}))
             .raw_output(json!("found"));
         assert_eq!(
-            tool_call_activities(&mcp)[0].1,
+            tool_call_activities(&mcp, &empty_meta)[0].1,
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::McpCall {
@@ -489,13 +640,32 @@ mod tests {
             .status(ToolCallStatus::InProgress)
             .raw_input(json!({"path": "Cargo.toml"}));
         assert_eq!(
-            tool_call_activities(&generic)[0].1,
+            tool_call_activities(&generic, &empty_meta)[0].1,
             AgentActivity {
                 status: Some(ActivityStatus::Running),
                 kind: AgentActivityKind::ToolCall {
                     name: "read_file".to_owned(),
                     input: json!({"path": "Cargo.toml"}),
                     output: None,
+                },
+            }
+        );
+
+        let title_only_read = ToolCall::new("read-2", "Read file '/tmp/note.txt'")
+            .name("exec_command")
+            .kind(ToolKind::Read)
+            .status(ToolCallStatus::Completed)
+            .raw_output(json!({"exit_code": 0}));
+        let mut read_meta = ToolCallTerminalMeta::default();
+        read_meta.output.push_str("alpha\nbeta\n");
+        assert_eq!(
+            tool_call_activities(&title_only_read, &read_meta)[0].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::ToolCall {
+                    name: "Read file '/tmp/note.txt'".to_owned(),
+                    input: Value::Null,
+                    output: Some("alpha\nbeta\n".to_owned()),
                 },
             }
         );

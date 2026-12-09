@@ -9,12 +9,33 @@ use t2code_harness::{
     AgentStatus, PromptImage, RunEvent, ThreadMessage, ThreadMessageContent, TranscriptMessageId,
 };
 
-use crate::activity::tool_call_activities;
+use crate::activity::{ToolCallTerminalMeta, tool_call_activities};
+
+struct ToolCallState {
+    tool_call: ToolCall,
+    terminal_meta: ToolCallTerminalMeta,
+}
+
+impl ToolCallState {
+    fn from_tool_call(tool_call: ToolCall) -> Self {
+        let mut terminal_meta = ToolCallTerminalMeta::default();
+        terminal_meta.merge_meta(tool_call.meta.as_ref());
+        Self {
+            tool_call,
+            terminal_meta,
+        }
+    }
+
+    fn apply_update(&mut self, update: ToolCallUpdate) {
+        self.tool_call.update(update.fields);
+        self.terminal_meta.merge_meta(update.meta.as_ref());
+    }
+}
 
 /// Tracks stateful ACP session updates across both history replay and live turns.
 #[derive(Default)]
 pub(crate) struct UpdateReducer {
-    tool_calls: HashMap<ToolCallId, ToolCall>,
+    tool_calls: HashMap<ToolCallId, ToolCallState>,
     next_user_id: u64,
     next_assistant_id: u64,
     open_user_id: Option<TranscriptMessageId>,
@@ -24,7 +45,7 @@ pub(crate) struct UpdateReducer {
 
 impl UpdateReducer {
     pub(crate) fn tool_call(&self, id: &ToolCallId) -> Option<&ToolCall> {
-        self.tool_calls.get(id)
+        self.tool_calls.get(id).map(|state| &state.tool_call)
     }
 
     /// Applies an ACP `SessionUpdate` during live prompt execution and returns `RunEvent`s.
@@ -49,10 +70,11 @@ impl UpdateReducer {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
                 let id = tool_call.tool_call_id.clone();
-                self.tool_calls.insert(id.clone(), tool_call);
+                self.tool_calls
+                    .insert(id.clone(), ToolCallState::from_tool_call(tool_call));
                 if let Some(stored) = self.tool_calls.get(&id) {
                     events.extend(
-                        tool_call_activities(stored)
+                        tool_call_activities(&stored.tool_call, &stored.terminal_meta)
                             .into_iter()
                             .map(|(item_id, activity)| RunEvent::Activity { item_id, activity }),
                     );
@@ -63,7 +85,7 @@ impl UpdateReducer {
                 self.open_assistant_id = None;
                 let stored = self.upsert_tool_call_update(update);
                 events.extend(
-                    tool_call_activities(stored)
+                    tool_call_activities(&stored.tool_call, &stored.terminal_meta)
                         .into_iter()
                         .map(|(item_id, activity)| RunEvent::Activity { item_id, activity }),
                 );
@@ -112,9 +134,12 @@ impl UpdateReducer {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
                 let id = tool_call.tool_call_id.clone();
-                self.tool_calls.insert(id.clone(), tool_call);
+                self.tool_calls
+                    .insert(id.clone(), ToolCallState::from_tool_call(tool_call));
                 if let Some(stored) = self.tool_calls.get(&id) {
-                    for (item_id, activity) in tool_call_activities(stored) {
+                    for (item_id, activity) in
+                        tool_call_activities(&stored.tool_call, &stored.terminal_meta)
+                    {
                         upsert_message(
                             messages,
                             ThreadMessage {
@@ -129,7 +154,9 @@ impl UpdateReducer {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
                 let stored = self.upsert_tool_call_update(update);
-                for (item_id, activity) in tool_call_activities(stored) {
+                for (item_id, activity) in
+                    tool_call_activities(&stored.tool_call, &stored.terminal_meta)
+                {
                     upsert_message(
                         messages,
                         ThreadMessage {
@@ -179,7 +206,7 @@ impl UpdateReducer {
         item_id
     }
 
-    fn upsert_tool_call_update(&mut self, update: ToolCallUpdate) -> &ToolCall {
+    fn upsert_tool_call_update(&mut self, update: ToolCallUpdate) -> &ToolCallState {
         let id = update.tool_call_id.clone();
         let entry = self.tool_calls.entry(id.clone()).or_insert_with(|| {
             let title = update
@@ -188,9 +215,9 @@ impl UpdateReducer {
                 .clone()
                 .or_else(|| update.fields.name.clone())
                 .unwrap_or_else(|| "Tool".to_owned());
-            ToolCall::new(id, title)
+            ToolCallState::from_tool_call(ToolCall::new(id, title))
         });
-        entry.update(update.fields);
+        entry.apply_update(update);
         entry
     }
 }
@@ -397,6 +424,65 @@ mod tests {
                 RunEvent::Status(AgentStatus::Working),
                 RunEvent::AssistantTextDelta { item_id, delta }
             ] if item_id.as_str() == "m1" && delta == "ok"
+        ));
+    }
+
+    #[test]
+    fn accumulates_terminal_output_deltas_and_exit_code_from_tool_call_meta() {
+        let mut reducer = UpdateReducer::default();
+        let start = reducer.apply_live(SessionUpdate::ToolCall(
+            ToolCall::new("exec-1", "echo hi")
+                .kind(ToolKind::Execute)
+                .status(ToolCallStatus::InProgress)
+                .raw_input(json!({"command": "echo hi"})),
+        ));
+        assert_eq!(start.len(), 1);
+
+        let delta1: agent_client_protocol::v1::schema::Meta = serde_json::from_value(json!({
+            "terminal_output_delta": {"data": "line 1\n", "terminal_id": "exec-1"}
+        }))
+        .unwrap();
+        let mid = reducer.apply_live(SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new("exec-1", ToolCallUpdateFields::new()).meta(delta1),
+        ));
+        assert!(matches!(
+            mid.as_slice(),
+            [RunEvent::Activity { activity, .. }]
+                if matches!(
+                    &activity.kind,
+                    AgentActivityKind::CommandExecution {
+                        output: Some(output),
+                        exit_code: None,
+                        ..
+                    } if output == "line 1\n"
+                )
+        ));
+
+        let delta2: agent_client_protocol::v1::schema::Meta = serde_json::from_value(json!({
+            "terminal_output_delta": {"data": "line 2\n", "terminal_id": "exec-1"},
+            "terminal_exit": {"exit_code": 0, "signal": null, "terminal_id": "exec-1"}
+        }))
+        .unwrap();
+        let done = reducer.apply_live(SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(
+                "exec-1",
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            )
+            .meta(delta2),
+        ));
+        assert!(matches!(
+            done.as_slice(),
+            [RunEvent::Activity { activity, .. }]
+                if activity.status == Some(ActivityStatus::Completed)
+                    && matches!(
+                        &activity.kind,
+                        AgentActivityKind::CommandExecution {
+                            command,
+                            output: Some(output),
+                            exit_code: Some(0),
+                            ..
+                        } if command == "echo hi" && output == "line 1\nline 2\n"
+                    )
         ));
     }
 }
