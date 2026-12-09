@@ -1,7 +1,7 @@
 use super::{Screen, Tui};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use t2code_app::conversation::{TranscriptContent, TranscriptEntry};
-use t2code_harness::{AgentActivityKind, Harness, RunEvent, test_support::test_thread};
+use t2code_harness::{AgentActivityKind, HarnessSet, RunEvent, test_support::test_thread};
 
 pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
     match &entry.content {
@@ -38,8 +38,12 @@ pub(super) fn mouse_scroll(kind: MouseEventKind) -> Event {
     })
 }
 
-pub(super) async fn dispatch(ui: &mut Tui, event: Event, harness: &impl Harness) {
-    assert!(ui.handle_terminal_event(event, harness).await.is_continue());
+pub(super) async fn dispatch(ui: &mut Tui, event: Event, harnesses: &(impl HarnessSet + ?Sized)) {
+    assert!(
+        ui.handle_terminal_event(event, harnesses)
+            .await
+            .is_continue()
+    );
 }
 
 pub(super) fn apply_run_event(ui: &mut Tui, event: RunEvent) {

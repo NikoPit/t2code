@@ -309,6 +309,7 @@ impl Harness for AcpHarness {
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let harness_id = self.id;
         let display_name = self.display_name;
         let model_cache = Arc::clone(&self.model_cache);
 
@@ -413,6 +414,7 @@ impl Harness for AcpHarness {
                         cache.resolve_listed_session(&id, info.meta.as_ref());
                     HarnessThread {
                         id,
+                        harness_id: harness_id.to_owned(),
                         name: info.title.filter(|title| !title.trim().is_empty()),
                         preview: String::new(),
                         working_dir: (!info.cwd.as_os_str().is_empty()).then_some(info.cwd),
@@ -486,6 +488,7 @@ impl Harness for AcpHarness {
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let settings = settings.clone();
         let session_configs = self.session_configs.clone();
+        let harness_id = self.id;
         let display_name = self.display_name;
         let pending_first_turn = Arc::clone(&self.pending_first_turn);
         let model_cache = Arc::clone(&self.model_cache);
@@ -531,6 +534,7 @@ impl Harness for AcpHarness {
 
             Ok(HarnessThread {
                 id,
+                harness_id: harness_id.to_owned(),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(original_working_dir),

@@ -2522,6 +2522,8 @@ dependencies = [
  "clap",
  "t2code-app",
  "t2code-config",
+ "t2code-harness",
+ "t2code-harness-antigravity",
  "t2code-harness-codex",
  "t2code-tui",
  "tokio",
@@ -2577,6 +2579,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "t2code-harness-antigravity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "t2code-harness",
+ "t2code-harness-acp",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

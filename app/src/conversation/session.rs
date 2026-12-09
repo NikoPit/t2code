@@ -69,7 +69,9 @@ impl ThreadSession {
 
     pub(crate) fn matches_thread(&self, thread: &HarnessThread) -> bool {
         self.current_thread.as_ref().is_some_and(|current| {
-            current.working_dir == thread.working_dir && self.thread_id_aliases.contains(&thread.id)
+            current.harness_id == thread.harness_id
+                && current.working_dir == thread.working_dir
+                && self.thread_id_aliases.contains(&thread.id)
         })
     }
 
@@ -224,7 +226,7 @@ impl ThreadSession {
         working_dir: PathBuf,
         prompt: String,
         images: Vec<PromptImage>,
-        harness: &impl Harness,
+        harness: &dyn Harness,
     ) -> bool {
         if self.current_thread.is_none() {
             return false;

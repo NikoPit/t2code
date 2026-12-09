@@ -6,7 +6,10 @@ pub mod test_support;
 
 pub use error::HarnessError;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -57,6 +60,7 @@ pub struct ModelCatalog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessThread {
     pub id: String,
+    pub harness_id: String,
     pub name: Option<String>,
     pub preview: String,
     pub working_dir: Option<PathBuf>,
@@ -353,4 +357,82 @@ pub trait Harness: Send + Sync {
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>>;
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle>;
+}
+
+/// Ordered collection of harnesses available to the application.
+#[derive(Clone, Default)]
+pub struct HarnessRegistry {
+    harnesses: Vec<Arc<dyn Harness>>,
+}
+
+impl HarnessRegistry {
+    #[must_use]
+    pub fn new(harnesses: Vec<Arc<dyn Harness>>) -> Self {
+        Self { harnesses }
+    }
+
+    #[must_use]
+    pub fn with(mut self, harness: impl Harness + 'static) -> Self {
+        self.harnesses.push(Arc::new(harness));
+        self
+    }
+
+    #[must_use]
+    pub fn single(harness: impl Harness + 'static) -> Self {
+        Self::default().with(harness)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Harness>> {
+        self.harnesses.iter()
+    }
+
+    pub fn as_slice(&self) -> &[Arc<dyn Harness>] {
+        &self.harnesses
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.harnesses.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.harnesses.len()
+    }
+}
+
+/// One or more harnesses that can list threads/models and execute thread operations.
+pub trait HarnessSet: Send + Sync {
+    fn harnesses(&self) -> Vec<&dyn Harness>;
+
+    fn harness(&self, id: &str) -> Option<&dyn Harness> {
+        self.harnesses()
+            .into_iter()
+            .find(|harness| harness.id() == id)
+    }
+
+    fn default_harness(&self) -> Option<&dyn Harness> {
+        self.harnesses().into_iter().next()
+    }
+
+    fn resolve_harness(&self, id: Option<&str>) -> Result<&dyn Harness> {
+        match id.filter(|id| !id.is_empty()) {
+            Some(id) => self
+                .harness(id)
+                .ok_or_else(|| anyhow::anyhow!("Unknown harness '{id}'")),
+            None => self
+                .default_harness()
+                .ok_or_else(|| anyhow::anyhow!("No harnesses configured")),
+        }
+    }
+}
+
+impl<H: Harness> HarnessSet for H {
+    fn harnesses(&self) -> Vec<&dyn Harness> {
+        vec![self]
+    }
+}
+
+impl HarnessSet for HarnessRegistry {
+    fn harnesses(&self) -> Vec<&dyn Harness> {
+        self.harnesses.iter().map(Arc::as_ref).collect()
+    }
 }

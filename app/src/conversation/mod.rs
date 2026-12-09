@@ -158,8 +158,16 @@ impl Conversation {
         Ok(())
     }
 
+    pub fn load_unread_thread_store_for_harness(
+        &mut self,
+        harness_id: &str,
+        path: PathBuf,
+    ) -> anyhow::Result<()> {
+        self.unread_threads.load_for_harness(harness_id, path)
+    }
+
     pub fn take_unread_thread_store_error(&mut self) -> Option<anyhow::Error> {
-        self.unread_threads.pending_save_error.take()
+        self.unread_threads.take_pending_save_error()
     }
 
     pub(crate) fn take_failed_follow_up(&mut self) -> Option<PendingFollowUp> {
@@ -292,6 +300,7 @@ mod tests {
         screen.open(
             HarnessThread {
                 id: "thread-1".to_owned(),
+                harness_id: "test".to_owned(),
                 name: None,
                 preview: String::new(),
                 working_dir: None,
@@ -707,6 +716,7 @@ mod tests {
         let thread_a = test_thread();
         let thread_b = HarnessThread {
             id: "thread-2".to_owned(),
+            harness_id: "test".to_owned(),
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),

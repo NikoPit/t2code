@@ -41,6 +41,7 @@ pub(super) struct ThreadListView {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ThreadKey {
+    harness_id: String,
     id: String,
     working_dir: Option<PathBuf>,
 }
@@ -48,6 +49,7 @@ pub(super) struct ThreadKey {
 impl From<&HarnessThread> for ThreadKey {
     fn from(thread: &HarnessThread) -> Self {
         Self {
+            harness_id: thread.harness_id.clone(),
             id: thread.id.clone(),
             working_dir: thread.working_dir.clone(),
         }
@@ -71,7 +73,7 @@ impl ThreadListView {
         app: &App,
         spinner_frame: usize,
         quit_pending: bool,
-        harness_name: &str,
+        harnesses: &[(&'static str, &'static str)],
     ) {
         let threads = app.threads();
         let conversations = app.conversation();
@@ -220,7 +222,11 @@ impl ThreadListView {
             frame,
             areas[3],
             0,
-            [self.models.footer(app.new_thread_settings(), harness_name)],
+            [self.models.footer(
+                app.new_thread_harness_id(),
+                app.new_thread_settings(),
+                harnesses,
+            )],
             [
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
@@ -230,7 +236,7 @@ impl ThreadListView {
             let area = frame.area();
             draw_delete_confirmation(frame, area, thread);
         }
-        self.models.draw(frame, harness_name);
+        self.models.draw(frame);
     }
 }
 
@@ -541,6 +547,7 @@ mod tests {
         threads_mut(&mut ui.app).items = (0..6)
             .map(|index| HarnessThread {
                 id: format!("thread-{index}"),
+                harness_id: "test".to_owned(),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
@@ -1089,6 +1096,7 @@ mod tests {
         threads_mut(&mut ui.app).items = vec![
             HarnessThread {
                 id: "first-1".to_owned(),
+                harness_id: "test".to_owned(),
                 name: Some("First one".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
@@ -1097,6 +1105,7 @@ mod tests {
             },
             HarnessThread {
                 id: "second".to_owned(),
+                harness_id: "test".to_owned(),
                 name: Some("Second directory".to_owned()),
                 preview: String::new(),
                 working_dir: Some(second_directory.clone()),
@@ -1105,6 +1114,7 @@ mod tests {
             },
             HarnessThread {
                 id: "first-2".to_owned(),
+                harness_id: "test".to_owned(),
                 name: Some("First two".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
@@ -1142,6 +1152,7 @@ mod tests {
         let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
+            harness_id: "test".to_owned(),
             name: Some("Test thread".to_owned()),
             preview: String::new(),
             working_dir: Some(directory),
@@ -1165,6 +1176,7 @@ mod tests {
         let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
+            harness_id: "test".to_owned(),
             name: Some("I traced Ghostty. named".to_owned()),
             preview: String::new(),
             working_dir: Some(std::path::PathBuf::from("x")),

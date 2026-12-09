@@ -12,6 +12,8 @@ use super::{
 
 #[derive(Default)]
 pub struct TestHarness {
+    pub harness_id: Option<&'static str>,
+    pub harness_display_name: Option<&'static str>,
     pub started_threads: Mutex<Vec<String>>,
     pub started_prompts: Mutex<Vec<String>>,
     pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
@@ -26,9 +28,21 @@ pub struct TestHarness {
     pub list_gate: Option<Arc<Semaphore>>,
 }
 
+impl TestHarness {
+    #[must_use]
+    pub fn with_identity(id: &'static str, display_name: &'static str) -> Self {
+        Self {
+            harness_id: Some(id),
+            harness_display_name: Some(display_name),
+            ..Self::default()
+        }
+    }
+}
+
 pub fn test_thread() -> HarnessThread {
     HarnessThread {
         id: "thread-1".to_owned(),
+        harness_id: "test".to_owned(),
         name: Some("Test thread".to_owned()),
         preview: "First prompt".to_owned(),
         working_dir: Some(std::env::temp_dir()),
@@ -40,11 +54,11 @@ pub fn test_thread() -> HarnessThread {
 #[async_trait]
 impl Harness for TestHarness {
     fn id(&self) -> &'static str {
-        "test"
+        self.harness_id.unwrap_or("test")
     }
 
     fn display_name(&self) -> &'static str {
-        "Test"
+        self.harness_display_name.unwrap_or("Test")
     }
 
     async fn list_threads(&self, _: &std::path::Path) -> Result<Vec<HarnessThread>> {
@@ -52,11 +66,21 @@ impl Harness for TestHarness {
             gate.acquire().await?.forget();
         }
         let deleted = self.deleted_threads.lock().unwrap();
+        let default_thread = || HarnessThread {
+            harness_id: self.id().to_owned(),
+            ..test_thread()
+        };
         Ok(self
             .listed_threads
             .clone()
-            .unwrap_or_else(|| vec![test_thread()])
+            .unwrap_or_else(|| vec![default_thread()])
             .into_iter()
+            .map(|mut thread| {
+                if thread.harness_id.is_empty() {
+                    thread.harness_id = self.id().to_owned();
+                }
+                thread
+            })
             .filter(|thread| {
                 !deleted.iter().any(|(working_dir, thread_id)| {
                     thread.id == *thread_id && thread.working_dir.as_ref() == Some(working_dir)
@@ -96,7 +120,17 @@ impl Harness for TestHarness {
             .lock()
             .unwrap()
             .push(working_dir.to_owned());
-        Ok(self.created_thread.clone().unwrap_or_else(test_thread))
+        let mut thread = self
+            .created_thread
+            .clone()
+            .unwrap_or_else(|| HarnessThread {
+                harness_id: self.id().to_owned(),
+                ..test_thread()
+            });
+        if thread.harness_id.is_empty() {
+            thread.harness_id = self.id().to_owned();
+        }
+        Ok(thread)
     }
 
     async fn delete_thread(&self, working_dir: &std::path::Path, thread_id: &str) -> Result<()> {
