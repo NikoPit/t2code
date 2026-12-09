@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
-use t2code_harness::{ApprovalDecision, Harness, PromptImage, TranscriptMessageId};
+use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage, TranscriptMessageId};
 
 use super::super::{Screen, Tui};
 use super::ConversationView;
@@ -125,13 +125,17 @@ impl Tui {
         self.screen = Screen::Conversation;
     }
 
-    pub(crate) async fn handle_conversation_event(&mut self, event: Event, harness: &impl Harness) {
+    pub(crate) async fn handle_conversation_event(
+        &mut self,
+        event: Event,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) {
         if self.threads.models.is_open() {
             self.threads.models.handle_event(event, &mut self.app);
             return;
         }
         match event {
-            Event::Key(key) => self.handle_conversation_key(key, harness).await,
+            Event::Key(key) => self.handle_conversation_key(key, harnesses).await,
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollUp => self.conversation.scroll_history_lines(3),
                 MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
@@ -174,7 +178,11 @@ impl Tui {
         }
     }
 
-    async fn handle_conversation_key(&mut self, key: KeyEvent, harness: &impl Harness) {
+    async fn handle_conversation_key(
+        &mut self,
+        key: KeyEvent,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) {
         if key.code == KeyCode::Esc && self.conversation.selection.borrow().active() {
             self.conversation.selection.get_mut().clear();
             return;
@@ -273,7 +281,7 @@ impl Tui {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 self.conversation.input.get_mut().insert_newline();
             } else {
-                self.submit_prompt(harness).await;
+                self.submit_prompt(harnesses).await;
             }
             return;
         }
@@ -365,15 +373,30 @@ impl Tui {
         }
     }
 
-    async fn submit_prompt(&mut self, harness: &impl Harness) {
+    async fn submit_prompt(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
         let prompt = self.conversation.input.get_mut().lines().join("\n");
         if let Some(command) = super::commands::parse(&prompt) {
             match command {
                 super::commands::Command::Model => {
+                    let current_thread = self
+                        .app
+                        .conversation()
+                        .focused_session()
+                        .and_then(|session| session.current_thread.as_ref());
+                    let harness_id = current_thread
+                        .map(|thread| thread.harness_id.clone())
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| self.default_harness_id());
+                    let current_model = current_thread
+                        .map(|thread| thread.model.clone())
+                        .filter(|model| !model.is_empty() && model != "unknown");
                     self.threads.models.open(
+                        Some(&harness_id),
                         self.app.focused_model_settings(),
-                        self.harness_name,
-                        ModelPickerTarget::CurrentThread,
+                        ModelPickerTarget::CurrentThread {
+                            harness_id: harness_id.clone(),
+                            current_model,
+                        },
                     );
                     self.conversation.clear_prompt();
                 }
@@ -395,7 +418,7 @@ impl Tui {
         let transcript_len = session.transcript.len();
         if self
             .app
-            .submit_prompt(prompt, images.clone(), harness)
+            .submit_prompt(prompt, images.clone(), harnesses)
             .await
         {
             let image_entry_id = if is_follow_up {

@@ -3,7 +3,8 @@ use std::{collections::VecDeque, future::Future, time::Duration};
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
 use futures_util::{Stream, StreamExt};
 use ratatui::backend::Backend;
-use t2code_harness::{Harness, HarnessThread};
+use t2code_app::threads::HarnessThreadListResult;
+use t2code_harness::{HarnessSet, HarnessThread};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use super::super::{Screen, Tui};
@@ -70,7 +71,7 @@ impl Tui {
     pub(crate) async fn execute_thread_action_without_redraw(
         &mut self,
         action: ThreadAction,
-        harness: &impl Harness,
+        harnesses: &(impl HarnessSet + ?Sized),
     ) {
         match action {
             ThreadAction::ToggleWorktrees => {
@@ -85,12 +86,12 @@ impl Tui {
                 if self.threads.models.loading {
                     return;
                 }
-                if self.app.create_thread(harness).await.is_ok() {
+                if self.app.create_thread(harnesses).await.is_ok() {
                     self.open_conversation();
                 }
             }
             ThreadAction::Open(thread) => {
-                if self.app.open_thread(thread, harness).await.is_ok() {
+                if self.app.open_thread(thread, harnesses).await.is_ok() {
                     self.open_conversation();
                 }
             }
@@ -100,7 +101,7 @@ impl Tui {
             }
             ThreadAction::Delete(thread) => {
                 self.threads.pending_delete = None;
-                if self.app.delete_thread(&thread, harness).await.is_ok() {
+                if self.app.delete_thread(&thread, harnesses).await.is_ok() {
                     self.threads.selected = self
                         .threads
                         .selected
@@ -119,14 +120,14 @@ impl Tui {
     pub(crate) async fn execute_thread_action<B, H, S>(
         &mut self,
         action: ThreadAction,
-        harness: &H,
+        harnesses: &H,
         terminal: &mut ratatui::Terminal<B>,
         input_events: &mut S,
         pending_events: &mut VecDeque<Event>,
     ) -> anyhow::Result<bool>
     where
         B: Backend,
-        H: Harness,
+        H: HarnessSet + ?Sized,
         S: Stream<Item = std::io::Result<Event>> + Unpin,
     {
         match action {
@@ -134,7 +135,7 @@ impl Tui {
                 if self.threads.models.loading {
                     return Ok(true);
                 }
-                let future = self.app.prepare_thread_creation(harness);
+                let future = self.app.prepare_thread_creation(harnesses);
                 let Some(result) = self
                     .wait_for_future_with_redraw(terminal, future, input_events, pending_events)
                     .await?
@@ -158,10 +159,11 @@ impl Tui {
                     .working_dir
                     .clone()
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
+                let harness = harnesses.resolve_harness(Some(&thread.harness_id));
                 let result = self
                     .wait_for_future_with_redraw(
                         terminal,
-                        async { harness.load_thread(&working_dir, &thread.id).await },
+                        async { harness?.load_thread(&working_dir, &thread.id).await },
                         input_events,
                         pending_events,
                     )
@@ -176,7 +178,7 @@ impl Tui {
             ThreadAction::RequestDelete(thread) => {
                 self.execute_thread_action_without_redraw(
                     ThreadAction::RequestDelete(thread),
-                    harness,
+                    harnesses,
                 )
                 .await;
             }
@@ -188,10 +190,11 @@ impl Tui {
                     .clone()
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
                 let thread_id = thread.id.clone();
+                let harness = harnesses.resolve_harness(Some(&thread.harness_id));
                 let result = self
                     .wait_for_future_with_redraw(
                         terminal,
-                        async { harness.delete_thread(&working_dir, &thread_id).await },
+                        async { harness?.delete_thread(&working_dir, &thread_id).await },
                         input_events,
                         pending_events,
                     )
@@ -208,11 +211,11 @@ impl Tui {
                 }
             }
             ThreadAction::CancelDelete => {
-                self.execute_thread_action_without_redraw(ThreadAction::CancelDelete, harness)
+                self.execute_thread_action_without_redraw(ThreadAction::CancelDelete, harnesses)
                     .await;
             }
             ThreadAction::ToggleWorktrees => {
-                self.execute_thread_action_without_redraw(ThreadAction::ToggleWorktrees, harness)
+                self.execute_thread_action_without_redraw(ThreadAction::ToggleWorktrees, harnesses)
                     .await;
             }
         }
@@ -272,16 +275,17 @@ impl Tui {
     }
 
     #[cfg(test)]
-    pub(crate) async fn refresh_threads(&mut self, harness: &impl Harness) {
-        self.apply_thread_refresh_result(harness.list_threads(self.app.working_dir()).await);
+    pub(crate) async fn refresh_threads(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
+        let selected = self.selected_thread().cloned();
+        if self.app.refresh_threads(harnesses).await {
+            self.update_thread_order();
+            self.restore_thread_selection(selected.as_ref());
+        }
     }
 
-    pub(crate) fn apply_thread_refresh_result(
-        &mut self,
-        result: anyhow::Result<Vec<HarnessThread>>,
-    ) {
+    pub(crate) fn apply_thread_refresh_results(&mut self, results: Vec<HarnessThreadListResult>) {
         let selected = self.selected_thread().cloned();
-        if self.app.apply_thread_refresh_result(result) {
+        if self.app.apply_thread_refresh_results(results) {
             self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
         }
@@ -310,7 +314,9 @@ impl Tui {
         self.threads.selected = selected
             .and_then(|selected| {
                 displayed_threads(&self.app, self.threads.order.as_deref()).position(|thread| {
-                    thread.id == selected.id && thread.working_dir == selected.working_dir
+                    thread.harness_id == selected.harness_id
+                        && thread.id == selected.id
+                        && thread.working_dir == selected.working_dir
                 })
             })
             .unwrap_or_else(|| {
@@ -330,7 +336,9 @@ impl Tui {
             .and_then(|session| session.current_thread.as_ref())
             && let Some(index) = displayed_threads(&self.app, self.threads.order.as_deref())
                 .position(|thread| {
-                    thread.id == current.id && thread.working_dir == current.working_dir
+                    thread.harness_id == current.harness_id
+                        && thread.id == current.id
+                        && thread.working_dir == current.working_dir
                 })
         {
             self.threads.selected = index;
@@ -339,7 +347,11 @@ impl Tui {
         self.threads.refresh_requested = true;
     }
 
-    pub(crate) async fn handle_threads_event(&mut self, event: Event, harness: &impl Harness) {
+    pub(crate) async fn handle_threads_event(
+        &mut self,
+        event: Event,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) {
         if self.threads.models.is_open() {
             self.threads.models.handle_event(event, &mut self.app);
             return;
@@ -365,7 +377,7 @@ impl Tui {
         };
         if self.threads.pending_delete.is_some() {
             if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
-                self.execute_thread_action_without_redraw(action, harness)
+                self.execute_thread_action_without_redraw(action, harnesses)
                     .await;
             }
             return;
@@ -373,8 +385,8 @@ impl Tui {
         match key.code {
             KeyCode::Char('m') if key.modifiers.is_empty() => {
                 self.threads.models.open(
+                    self.app.new_thread_harness_id(),
                     self.app.new_thread_settings(),
-                    self.harness_name,
                     ModelPickerTarget::NewThread,
                 );
             }
@@ -388,7 +400,7 @@ impl Tui {
                 .move_selection_down(self.app.threads().items().len()),
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'n' | 'd' | 'w') => {
                 if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
-                    self.execute_thread_action_without_redraw(action, harness)
+                    self.execute_thread_action_without_redraw(action, harnesses)
                         .await;
                 }
             }

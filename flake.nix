@@ -33,6 +33,7 @@
                 ./config
                 ./harness
                 ./harness-acp
+                ./harness-antigravity
                 ./harness-codex
                 ./app
                 ./tui

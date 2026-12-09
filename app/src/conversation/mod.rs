@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::PathBuf};
 #[cfg(test)]
 use t2code_harness::AgentActivityKind;
 pub use t2code_harness::TranscriptMessageId;
-use t2code_harness::{AgentActivity, HarnessThread, RunEvent, ThreadMessage};
+use t2code_harness::{AgentActivity, HarnessId, HarnessThread, RunEvent, ThreadMessage};
 
 mod run;
 mod session;
@@ -152,14 +152,17 @@ impl Conversation {
         }
     }
 
-    /// Restores which ended runs still have unviewed results after an app restart.
-    pub fn load_unread_thread_store(&mut self, path: PathBuf) -> anyhow::Result<()> {
-        self.unread_threads = super::unread_thread_store::UnreadThreadStore::load(path)?;
-        Ok(())
+    /// Restores which ended runs for `harness_id` still have unviewed results after an app restart.
+    pub fn load_unread_thread_store(
+        &mut self,
+        harness_id: HarnessId,
+        path: PathBuf,
+    ) -> anyhow::Result<()> {
+        self.unread_threads.load(harness_id, path)
     }
 
     pub fn take_unread_thread_store_error(&mut self) -> Option<anyhow::Error> {
-        self.unread_threads.pending_save_error.take()
+        self.unread_threads.take_pending_save_error()
     }
 
     pub(crate) fn take_failed_follow_up(&mut self) -> Option<PendingFollowUp> {
@@ -243,7 +246,7 @@ mod tests {
         let thread = test_thread();
         let mut app = conversation_app();
         app.conversation
-            .load_unread_thread_store(path.clone())
+            .load_unread_thread_store(HarnessId::from("test"), path.clone())
             .unwrap();
         app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
         assert!(app.conversation.take_unread_thread_store_error().is_none());
@@ -252,7 +255,7 @@ mod tests {
         let mut reopened = App::new(std::env::temp_dir(), crate::Config::default());
         reopened
             .conversation
-            .load_unread_thread_store(path.clone())
+            .load_unread_thread_store(HarnessId::from("test"), path.clone())
             .unwrap();
         assert!(reopened.conversation.thread_has_unread_completion(&thread));
         let other_directory = HarnessThread {
@@ -277,7 +280,7 @@ mod tests {
         let mut reopened_again = App::new(std::env::temp_dir(), crate::Config::default());
         reopened_again
             .conversation
-            .load_unread_thread_store(path)
+            .load_unread_thread_store(HarnessId::from("test"), path)
             .unwrap();
         assert!(
             !reopened_again
@@ -292,6 +295,7 @@ mod tests {
         screen.open(
             HarnessThread {
                 id: "thread-1".to_owned(),
+                harness_id: HarnessId::from("test"),
                 name: None,
                 preview: String::new(),
                 working_dir: None,
@@ -707,6 +711,7 @@ mod tests {
         let thread_a = test_thread();
         let thread_b = HarnessThread {
             id: "thread-2".to_owned(),
+            harness_id: HarnessId::from("test"),
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),

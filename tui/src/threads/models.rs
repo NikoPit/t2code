@@ -8,19 +8,37 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use t2code_app::App;
-use t2code_harness::{HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort};
+use t2code_harness::{HarnessId, HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort};
 use unicode_width::UnicodeWidthStr;
 
+use crate::HarnessDescriptor;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PickerModel {
+    pub(crate) harness_id: HarnessId,
+    pub(crate) harness_name: String,
+    pub(crate) model: HarnessModel,
+}
+
+pub(crate) struct HarnessCatalogResult {
+    pub(crate) harness_id: HarnessId,
+    pub(crate) harness_name: String,
+    pub(crate) result: anyhow::Result<ModelCatalog>,
+}
+
 enum Stage {
-    Models { selected: usize },
+    Models { selected: Option<usize> },
     Efforts { model: usize, selected: usize },
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ModelPickerTarget {
     #[default]
     NewThread,
-    CurrentThread,
+    CurrentThread {
+        harness_id: HarnessId,
+        current_model: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -31,24 +49,34 @@ struct Search {
 
 #[derive(Default)]
 pub(crate) struct ModelPickerView {
-    models: Vec<HarnessModel>,
-    harness_name: String,
+    models: Vec<PickerModel>,
     stage: Option<Stage>,
     model_search: Search,
     effort_search: Search,
     visible_rows: Cell<usize>,
     pub(crate) loading: bool,
     error: Option<String>,
+    harness_errors: Vec<String>,
     pub(crate) refresh_requested: bool,
     target: ModelPickerTarget,
 }
 
 impl ModelPickerView {
-    pub(crate) fn display_name(&self, id: &str) -> Option<&str> {
-        self.models
-            .iter()
-            .find(|model| model.id == id)
-            .map(|model| model.display_name.as_str())
+    fn find_model(&self, harness_id: Option<&HarnessId>, model_id: &str) -> Option<&PickerModel> {
+        if let Some(harness_id) = harness_id.filter(|id| !id.is_empty())
+            && let Some(entry) = self
+                .models
+                .iter()
+                .find(|entry| entry.harness_id == *harness_id && entry.model.id == model_id)
+        {
+            return Some(entry);
+        }
+        self.models.iter().find(|entry| entry.model.id == model_id)
+    }
+
+    pub(crate) fn display_name(&self, harness_id: Option<&HarnessId>, id: &str) -> Option<&str> {
+        self.find_model(harness_id, id)
+            .map(|entry| entry.model.display_name.as_str())
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -58,63 +86,176 @@ impl ModelPickerView {
     pub(crate) fn request_refresh(&mut self) {
         self.loading = true;
         self.error = None;
+        self.harness_errors.clear();
         self.refresh_requested = true;
     }
 
     pub(crate) fn open(
         &mut self,
+        harness_id: Option<&HarnessId>,
         settings: &ModelSettings,
-        harness_name: &str,
         target: ModelPickerTarget,
     ) {
-        harness_name.clone_into(&mut self.harness_name);
         self.target = target;
         self.model_search = Search::default();
         self.effort_search = Search::default();
-        self.stage = Some(Stage::Models {
-            selected: self.model_index(settings),
-        });
+        let selected = self.initial_model_index(harness_id, settings);
+        self.stage = Some(Stage::Models { selected });
         if self.models.is_empty() && !self.loading {
             self.request_refresh();
         }
     }
 
-    pub(crate) fn apply_catalog(&mut self, result: anyhow::Result<ModelCatalog>, app: &mut App) {
+    /// Merges per-harness model catalog results into the picker.
+    ///
+    /// If at least one harness returns models, those models are displayed and any per-harness
+    /// failures are recorded as non-blocking notices. When `app.new_thread_settings()` has no
+    /// model yet, the first non-empty catalog initializes both the default harness and settings.
+    pub(crate) fn apply_catalogs(&mut self, results: Vec<HarnessCatalogResult>, app: &mut App) {
         self.loading = false;
-        match result {
-            Ok(catalog) if !catalog.models.is_empty() => {
-                self.models = catalog.models;
-                self.error = None;
-                if matches!(self.target, ModelPickerTarget::NewThread)
-                    && app.new_thread_settings().model.is_none()
-                {
-                    app.set_new_thread_settings(catalog.default_settings);
+        let total = results.len();
+        let mut models = Vec::new();
+        let mut errors = Vec::new();
+        let mut single_error = None;
+        let mut default_selection = None;
+
+        for entry in results {
+            match entry.result {
+                Ok(catalog) if !catalog.models.is_empty() => {
+                    if default_selection.is_none() {
+                        default_selection =
+                            Some((entry.harness_id.clone(), catalog.default_settings));
+                    }
+                    for model in catalog.models {
+                        models.push(PickerModel {
+                            harness_id: entry.harness_id.clone(),
+                            harness_name: entry.harness_name.clone(),
+                            model,
+                        });
+                    }
                 }
-                if self.is_open() {
-                    let settings = match self.target {
-                        ModelPickerTarget::NewThread => app.new_thread_settings(),
-                        ModelPickerTarget::CurrentThread => app.focused_model_settings(),
-                    };
-                    self.stage = Some(Stage::Models {
-                        selected: self.model_index(settings),
-                    });
-                    self.reconcile_selection();
+                Ok(_) => {}
+                Err(error) => {
+                    if total == 1 {
+                        single_error = Some(format!("{error:#}"));
+                    }
+                    errors.push(format!("{}: {error:#}", entry.harness_name));
                 }
             }
-            Ok(_) => self.error = Some("No models available".to_owned()),
-            Err(error) => self.error = Some(format!("Could not load models: {error:#}")),
+        }
+
+        if !models.is_empty() {
+            self.models = models;
+            self.error = None;
+            self.harness_errors = errors;
+            if app.new_thread_settings().model.is_none()
+                && let Some((harness_id, default_settings)) = default_selection
+            {
+                app.set_new_thread_harness(Some(harness_id));
+                app.set_new_thread_settings(default_settings);
+            }
+            if self.is_open() {
+                let (harness_id, settings) = match &self.target {
+                    ModelPickerTarget::NewThread => {
+                        (app.new_thread_harness_id(), app.new_thread_settings())
+                    }
+                    ModelPickerTarget::CurrentThread { harness_id, .. } => {
+                        (Some(harness_id), app.focused_model_settings())
+                    }
+                };
+                self.stage = Some(Stage::Models {
+                    selected: self.initial_model_index(harness_id, settings),
+                });
+                self.reconcile_selection();
+            }
+        } else {
+            self.harness_errors.clear();
+            self.error = if let Some(error) = single_error {
+                Some(format!("Could not load models: {error}"))
+            } else if !errors.is_empty() {
+                Some(format!("Could not load models: {}", errors.join("; ")))
+            } else {
+                Some("No models available".to_owned())
+            };
         }
     }
 
-    fn model_index(&self, settings: &ModelSettings) -> usize {
-        self.models
-            .iter()
-            .position(|model| Some(&model.id) == settings.model.as_ref())
-            .unwrap_or(0)
+    /// Returns `true` if the model at `index` can be selected for the current picker target.
+    ///
+    /// All models are selectable for new threads; for an existing thread, only models belonging
+    /// to that thread's harness are enabled.
+    fn is_model_enabled(&self, index: usize) -> bool {
+        match &self.target {
+            ModelPickerTarget::NewThread => index < self.models.len(),
+            ModelPickerTarget::CurrentThread { harness_id, .. } => self
+                .models
+                .get(index)
+                .is_some_and(|entry| entry.harness_id == *harness_id),
+        }
+    }
+
+    fn initial_model_index(
+        &self,
+        harness_id: Option<&HarnessId>,
+        settings: &ModelSettings,
+    ) -> Option<usize> {
+        match &self.target {
+            ModelPickerTarget::NewThread => {
+                if let Some(model_id) = settings.model.as_deref() {
+                    if let Some(harness_id) = harness_id.filter(|id| !id.is_empty())
+                        && let Some(index) = self.models.iter().position(|entry| {
+                            entry.harness_id == *harness_id && entry.model.id == model_id
+                        })
+                    {
+                        return Some(index);
+                    }
+                    if let Some(index) = self
+                        .models
+                        .iter()
+                        .position(|entry| entry.model.id == model_id)
+                    {
+                        return Some(index);
+                    }
+                }
+                if let Some(harness_id) = harness_id.filter(|id| !id.is_empty())
+                    && let Some(index) = self
+                        .models
+                        .iter()
+                        .position(|entry| entry.harness_id == *harness_id)
+                {
+                    return Some(index);
+                }
+                (!self.models.is_empty()).then_some(0)
+            }
+            ModelPickerTarget::CurrentThread {
+                harness_id,
+                current_model,
+            } => {
+                if let Some(model_id) = settings.model.as_deref()
+                    && let Some(index) = self.models.iter().position(|entry| {
+                        entry.harness_id == *harness_id && entry.model.id == model_id
+                    })
+                {
+                    return Some(index);
+                }
+                if let Some(current_model) = current_model.as_deref()
+                    && let Some(index) = self.models.iter().position(|entry| {
+                        entry.harness_id == *harness_id
+                            && (entry.model.id == current_model
+                                || entry.model.display_name == current_model)
+                    })
+                {
+                    return Some(index);
+                }
+                self.models
+                    .iter()
+                    .position(|entry| entry.harness_id == *harness_id)
+            }
+        }
     }
 
     fn efforts(&self, model: usize) -> Vec<ReasoningEffort> {
-        let model = &self.models[model];
+        let model = &self.models[model].model;
         if model.reasoning_efforts.is_empty() {
             vec![ReasoningEffort {
                 effort: model.default_reasoning_effort.clone(),
@@ -146,11 +287,11 @@ impl ModelPickerView {
                 .models
                 .iter()
                 .enumerate()
-                .filter_map(|(index, model)| {
-                    (format!("{} {}", self.harness_name, model.display_name)
+                .filter_map(|(index, entry)| {
+                    (format!("{} {}", entry.harness_name, entry.model.display_name)
                         .to_lowercase()
                         .contains(&query)
-                        || format!("{} {}", self.harness_name, model.id)
+                        || format!("{} {}", entry.harness_name, entry.model.id)
                             .to_lowercase()
                             .contains(&query))
                     .then_some(index)
@@ -172,18 +313,30 @@ impl ModelPickerView {
         }
     }
 
-    fn selected_mut(&mut self) -> Option<&mut usize> {
-        match self.stage.as_mut()? {
-            Stage::Models { selected } | Stage::Efforts { selected, .. } => Some(selected),
+    fn selectable_indices(&self) -> Vec<usize> {
+        match self.stage {
+            Some(Stage::Models { .. }) => self
+                .visible_indices()
+                .into_iter()
+                .filter(|&index| self.is_model_enabled(index))
+                .collect(),
+            Some(Stage::Efforts { .. }) => self.visible_indices(),
+            None => Vec::new(),
         }
     }
 
     fn reconcile_selection(&mut self) {
-        let visible = self.visible_indices();
-        if let Some(selected) = self.selected_mut()
-            && !visible.contains(selected)
-        {
-            *selected = visible.first().copied().unwrap_or(0);
+        let selectable = self.selectable_indices();
+        match self.stage.as_mut() {
+            Some(Stage::Models { selected })
+                if selected.is_none_or(|index| !selectable.contains(&index)) =>
+            {
+                *selected = selectable.first().copied();
+            }
+            Some(Stage::Efforts { selected, .. }) if !selectable.contains(selected) => {
+                *selected = selectable.first().copied().unwrap_or(0);
+            }
+            _ => {}
         }
     }
 
@@ -227,7 +380,9 @@ impl ModelPickerView {
 
     fn go_back(&mut self) {
         self.stage = match self.stage {
-            Some(Stage::Efforts { model, .. }) => Some(Stage::Models { selected: model }),
+            Some(Stage::Efforts { model, .. }) => Some(Stage::Models {
+                selected: Some(model),
+            }),
             _ => None,
         };
         self.reconcile_selection();
@@ -291,7 +446,7 @@ impl ModelPickerView {
             self.search_mut().active = true;
             return;
         }
-        if self.error.is_some() && code == KeyCode::Char('r') {
+        if (self.error.is_some() || !self.harness_errors.is_empty()) && code == KeyCode::Char('r') {
             self.request_refresh();
             return;
         }
@@ -304,39 +459,70 @@ impl ModelPickerView {
         }
         if let KeyCode::Char(ch @ '1'..='9') = code {
             let index = ch as usize - '1' as usize;
-            let count = match self.stage {
-                Some(Stage::Models { .. }) => self.models.len(),
-                Some(Stage::Efforts { model, .. }) => self.efforts(model).len(),
-                None => return,
-            };
-            if index < count {
-                *self.selected_mut().unwrap() = index;
-                self.accept(app);
+            match self.stage {
+                Some(Stage::Models { .. })
+                    if index < self.models.len() && self.is_model_enabled(index) =>
+                {
+                    self.stage = Some(Stage::Models {
+                        selected: Some(index),
+                    });
+                    self.accept(app);
+                }
+                Some(Stage::Efforts { model, .. }) if index < self.efforts(model).len() => {
+                    self.stage = Some(Stage::Efforts {
+                        model,
+                        selected: index,
+                    });
+                    self.accept(app);
+                }
+                _ => {}
             }
             return;
         }
-        let visible = self.visible_indices();
-        if visible.is_empty() {
+        let selectable = self.selectable_indices();
+        if selectable.is_empty() {
             return;
         }
         let page_size = self.visible_rows.get().max(1);
-        let Some(selected) = self.selected_mut() else {
-            return;
-        };
-        let position = visible
-            .iter()
-            .position(|index| index == selected)
-            .unwrap_or(0);
-        match code {
-            KeyCode::Up => *selected = visible[(position + visible.len() - 1) % visible.len()],
-            KeyCode::Down => *selected = visible[(position + 1) % visible.len()],
-            KeyCode::PageUp => *selected = visible[position.saturating_sub(page_size)],
-            KeyCode::PageDown => {
-                *selected = visible[position.saturating_add(page_size).min(visible.len() - 1)]
+        match self.stage.as_mut() {
+            Some(Stage::Models { selected }) => {
+                let position = selected
+                    .and_then(|sel| selectable.iter().position(|&index| index == sel))
+                    .unwrap_or(0);
+                let next = match code {
+                    KeyCode::Up => selectable[(position + selectable.len() - 1) % selectable.len()],
+                    KeyCode::Down => selectable[(position + 1) % selectable.len()],
+                    KeyCode::PageUp => selectable[position.saturating_sub(page_size)],
+                    KeyCode::PageDown => {
+                        selectable[position.saturating_add(page_size).min(selectable.len() - 1)]
+                    }
+                    KeyCode::Home => selectable[0],
+                    KeyCode::End => *selectable.last().unwrap(),
+                    _ => return,
+                };
+                *selected = Some(next);
             }
-            KeyCode::Home => *selected = visible[0],
-            KeyCode::End => *selected = *visible.last().unwrap(),
-            _ => {}
+            Some(Stage::Efforts { selected, .. }) => {
+                let position = selectable
+                    .iter()
+                    .position(|index| index == selected)
+                    .unwrap_or(0);
+                match code {
+                    KeyCode::Up => {
+                        *selected = selectable[(position + selectable.len() - 1) % selectable.len()]
+                    }
+                    KeyCode::Down => *selected = selectable[(position + 1) % selectable.len()],
+                    KeyCode::PageUp => *selected = selectable[position.saturating_sub(page_size)],
+                    KeyCode::PageDown => {
+                        *selected =
+                            selectable[position.saturating_add(page_size).min(selectable.len() - 1)]
+                    }
+                    KeyCode::Home => *selected = selectable[0],
+                    KeyCode::End => *selected = *selectable.last().unwrap(),
+                    _ => {}
+                }
+            }
+            None => {}
         }
     }
 
@@ -349,30 +535,43 @@ impl ModelPickerView {
             return;
         }
         match self.stage {
-            Some(Stage::Models { selected: model }) => {
+            Some(Stage::Models { selected }) => {
+                let Some(model) = selected else {
+                    return;
+                };
+                if !self.is_model_enabled(model) {
+                    return;
+                }
                 let efforts = self.efforts(model);
                 if efforts.len() == 1 && !matches!(efforts[0].effort.as_str(), "max" | "ultra") {
                     self.apply_selection(model, &efforts[0].effort, app);
                     return;
                 }
-                let current = match self.target {
-                    ModelPickerTarget::NewThread => app.new_thread_settings(),
-                    ModelPickerTarget::CurrentThread => app.focused_model_settings(),
+                let (current_harness, current) = match &self.target {
+                    ModelPickerTarget::NewThread => {
+                        (app.new_thread_harness_id(), app.new_thread_settings())
+                    }
+                    ModelPickerTarget::CurrentThread { harness_id, .. } => {
+                        (Some(harness_id), app.focused_model_settings())
+                    }
                 };
-                let effort = if Some(&self.models[model].id) == current.model.as_ref() {
+                let entry = &self.models[model];
+                let same_model = Some(&entry.model.id) == current.model.as_ref()
+                    && current_harness.is_none_or(|id| *id == entry.harness_id);
+                let effort = if same_model {
                     current
                         .reasoning_effort
                         .as_deref()
-                        .unwrap_or(&self.models[model].default_reasoning_effort)
+                        .unwrap_or(&entry.model.default_reasoning_effort)
                 } else {
-                    &self.models[model].default_reasoning_effort
+                    &entry.model.default_reasoning_effort
                 };
                 let selected = efforts
                     .iter()
                     .position(|option| option.effort == effort)
                     .or_else(|| {
                         efforts.iter().position(|option| {
-                            option.effort == self.models[model].default_reasoning_effort
+                            option.effort == entry.model.default_reasoning_effort
                         })
                     })
                     .unwrap_or(0);
@@ -387,26 +586,52 @@ impl ModelPickerView {
     }
 
     fn apply_selection(&mut self, model: usize, effort: &str, app: &mut App) {
+        let entry = &self.models[model];
         let settings = ModelSettings {
-            model: Some(self.models[model].id.clone()),
+            model: Some(entry.model.id.clone()),
             reasoning_effort: (effort != "default").then(|| effort.to_owned()),
         };
-        match self.target {
-            ModelPickerTarget::NewThread => app.set_new_thread_settings(settings),
-            ModelPickerTarget::CurrentThread => app.set_focused_model_settings(settings),
+        match &self.target {
+            ModelPickerTarget::NewThread => {
+                app.set_new_thread_harness(Some(entry.harness_id.clone()));
+                app.set_new_thread_settings(settings);
+            }
+            ModelPickerTarget::CurrentThread { .. } => app.set_focused_model_settings(settings),
         }
         self.stage = None;
     }
 
-    pub(super) fn footer(&self, settings: &ModelSettings, harness_name: &str) -> Line<'static> {
+    pub(super) fn footer(
+        &self,
+        harness_id: Option<&HarnessId>,
+        settings: &ModelSettings,
+        harnesses: &[HarnessDescriptor],
+    ) -> Line<'static> {
+        let fallback_harness_name = harness_id
+            .and_then(|id| {
+                harnesses
+                    .iter()
+                    .find(|descriptor| descriptor.id == *id)
+                    .map(|descriptor| descriptor.display_name.as_str())
+            })
+            .or_else(|| {
+                harnesses
+                    .first()
+                    .map(|descriptor| descriptor.display_name.as_str())
+            })
+            .unwrap_or("Unknown");
         let label = if self.loading {
-            format!("{harness_name} loading models")
+            format!("{fallback_harness_name} loading models")
         } else {
-            let model = self
-                .models
-                .iter()
-                .find(|model| Some(&model.id) == settings.model.as_ref())
-                .map(|model| model.display_name.as_str())
+            let matched = settings
+                .model
+                .as_deref()
+                .and_then(|id| self.find_model(harness_id, id));
+            let harness_name = matched
+                .map(|entry| entry.harness_name.as_str())
+                .unwrap_or(fallback_harness_name);
+            let model = matched
+                .map(|entry| entry.model.display_name.as_str())
                 .or(settings.model.as_deref())
                 .unwrap_or("default");
             let effort = settings.reasoning_effort.as_deref().unwrap_or("default");
@@ -421,22 +646,28 @@ impl ModelPickerView {
         ])
     }
 
-    pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>, harness_name: &str) {
+    pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>) {
         let Some(stage) = &self.stage else { return };
         let visible = self.visible_indices();
         let (items, selected) = match *stage {
-            Stage::Models { selected } => (
-                visible
+            Stage::Models { selected } => {
+                let items = visible
                     .iter()
                     .map(|&index| {
-                        ListItem::new(format!(
-                            "{harness_name} {}",
-                            self.models[index].display_name
-                        ))
+                        let entry = &self.models[index];
+                        let label = format!("{} {}", entry.harness_name, entry.model.display_name);
+                        if self.is_model_enabled(index) {
+                            ListItem::new(label)
+                        } else {
+                            ListItem::new(Span::styled(label, Style::default().fg(Color::DarkGray)))
+                        }
                     })
-                    .collect::<Vec<_>>(),
-                visible.iter().position(|&index| index == selected),
-            ),
+                    .collect::<Vec<_>>();
+                let selected = selected
+                    .filter(|&index| self.is_model_enabled(index))
+                    .and_then(|sel| visible.iter().position(|&index| index == sel));
+                (items, selected)
+            }
             Stage::Efforts { model, selected } => {
                 let efforts = self.efforts(model);
                 let effort_width = efforts
@@ -464,9 +695,12 @@ impl ModelPickerView {
         let width = area.width.min(76);
         let search = self.search();
         let show_search = search.active;
-        let height = area
-            .height
-            .min((items.len().max(1) + 2 + usize::from(show_search)).min(u16::MAX as usize) as u16);
+        let show_harness_errors =
+            !self.loading && self.error.is_none() && !self.harness_errors.is_empty();
+        let height = area.height.min(
+            (items.len().max(1) + 2 + usize::from(show_harness_errors) + usize::from(show_search))
+                .min(u16::MAX as usize) as u16,
+        );
         let dialog = Rect {
             x: area.x + area.width.saturating_sub(width) / 2,
             y: area.y + area.height.saturating_sub(height) / 2,
@@ -481,24 +715,32 @@ impl ModelPickerView {
         frame.render_widget(block, dialog);
         let areas = Layout::vertical([
             Constraint::Min(0),
+            Constraint::Length(u16::from(show_harness_errors)),
             Constraint::Length(u16::from(show_search)),
         ])
         .split(inner);
         self.visible_rows.set(areas[0].height as usize);
+        if show_harness_errors {
+            let notice = self.harness_errors.join("; ");
+            frame.render_widget(
+                Paragraph::new(notice).style(Style::default().fg(Color::Red)),
+                areas[1],
+            );
+        }
         if show_search {
             let query = format!("/{}", search.query);
             let offset = query
                 .width()
-                .saturating_sub(areas[1].width.saturating_sub(1) as usize)
+                .saturating_sub(areas[2].width.saturating_sub(1) as usize)
                 .min(u16::MAX as usize) as u16;
-            frame.render_widget(Paragraph::new(query.as_str()).scroll((0, offset)), areas[1]);
-            if search.active && areas[1].width > 0 && areas[1].height > 0 {
+            frame.render_widget(Paragraph::new(query.as_str()).scroll((0, offset)), areas[2]);
+            if search.active && areas[2].width > 0 && areas[2].height > 0 {
                 let cursor = query
                     .width()
                     .saturating_sub(offset as usize)
-                    .min(areas[1].width.saturating_sub(1) as usize)
+                    .min(areas[2].width.saturating_sub(1) as usize)
                     as u16;
-                frame.set_cursor_position((areas[1].x + cursor, areas[1].y));
+                frame.set_cursor_position((areas[2].x + cursor, areas[2].y));
             }
         }
         if self.loading {
@@ -539,18 +781,23 @@ impl ModelPickerView {
 mod tests {
     use super::*;
     use crate::{
-        Screen, Tui,
-        test_support::{dispatch, key, mouse_scroll},
+        HarnessDescriptor, Screen, Tui,
+        test_support::{dispatch, key, mouse_scroll, test_harnesses, test_refresh_results},
     };
     use std::collections::VecDeque;
+    use std::sync::Arc;
 
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
     use futures_util::stream;
     use ratatui::{Terminal, backend::TestBackend};
-    use t2code_harness::{Harness, test_support::TestHarness};
+    use t2code_harness::{Harness, HarnessRegistry, HarnessThread, test_support::TestHarness};
 
     async fn ui_with_models(harness: &TestHarness) -> Tui {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         let mut catalog = harness.list_models(ui.app.working_dir()).await.unwrap();
         catalog.models.push(HarnessModel {
             id: "other-model".to_owned(),
@@ -564,8 +811,132 @@ mod tests {
                 .collect(),
             default_reasoning_effort: "medium".to_owned(),
         });
-        ui.threads.models.apply_catalog(Ok(catalog), &mut ui.app);
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: Ok(catalog),
+            }],
+            &mut ui.app,
+        );
         ui
+    }
+
+    fn multi_harness_setup() -> (Arc<TestHarness>, Arc<TestHarness>, HarnessRegistry, Tui) {
+        let codex = Arc::new(TestHarness {
+            harness_id: Some("codex"),
+            harness_display_name: Some("Codex"),
+            model_catalog: Some(ModelCatalog {
+                models: vec![
+                    HarnessModel {
+                        id: "gpt-5".to_owned(),
+                        display_name: "GPT-5".to_owned(),
+                        reasoning_efforts: ["low", "high"]
+                            .into_iter()
+                            .map(|effort| ReasoningEffort {
+                                effort: effort.to_owned(),
+                                description: format!("{effort} reasoning"),
+                            })
+                            .collect(),
+                        default_reasoning_effort: "low".to_owned(),
+                    },
+                    HarnessModel {
+                        id: "gpt-5-mini".to_owned(),
+                        display_name: "GPT-5 Mini".to_owned(),
+                        reasoning_efforts: ["medium", "high"]
+                            .into_iter()
+                            .map(|effort| ReasoningEffort {
+                                effort: effort.to_owned(),
+                                description: format!("{effort} reasoning"),
+                            })
+                            .collect(),
+                        default_reasoning_effort: "medium".to_owned(),
+                    },
+                ],
+                default_settings: ModelSettings {
+                    model: Some("gpt-5".to_owned()),
+                    reasoning_effort: Some("low".to_owned()),
+                },
+            }),
+            created_thread: Some(HarnessThread {
+                id: "codex-thread".to_owned(),
+                harness_id: HarnessId::from("codex"),
+                name: Some("Codex Thread".to_owned()),
+                preview: String::new(),
+                working_dir: Some(std::env::temp_dir()),
+                model: "GPT-5".to_owned(),
+                reasoning_effort: "low".to_owned(),
+            }),
+            ..TestHarness::default()
+        });
+        let antigravity = Arc::new(TestHarness {
+            harness_id: Some("antigravity"),
+            harness_display_name: Some("Antigravity"),
+            model_catalog: Some(ModelCatalog {
+                models: vec![
+                    HarnessModel {
+                        id: "gemini-3-pro".to_owned(),
+                        display_name: "Gemini 3 Pro".to_owned(),
+                        reasoning_efforts: ["low", "high"]
+                            .into_iter()
+                            .map(|effort| ReasoningEffort {
+                                effort: effort.to_owned(),
+                                description: format!("{effort} reasoning"),
+                            })
+                            .collect(),
+                        default_reasoning_effort: "high".to_owned(),
+                    },
+                    HarnessModel {
+                        id: "gemini-3-flash".to_owned(),
+                        display_name: "Gemini 3 Flash".to_owned(),
+                        reasoning_efforts: vec![ReasoningEffort {
+                            effort: "low".to_owned(),
+                            description: "fast".to_owned(),
+                        }],
+                        default_reasoning_effort: "low".to_owned(),
+                    },
+                ],
+                default_settings: ModelSettings {
+                    model: Some("gemini-3-pro".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                },
+            }),
+            created_thread: Some(HarnessThread {
+                id: "agy-thread".to_owned(),
+                harness_id: HarnessId::from("antigravity"),
+                name: Some("Antigravity Thread".to_owned()),
+                preview: String::new(),
+                working_dir: Some(std::env::temp_dir()),
+                model: "Gemini 3 Pro".to_owned(),
+                reasoning_effort: "high".to_owned(),
+            }),
+            ..TestHarness::default()
+        });
+        let registry = HarnessRegistry::new(vec![codex.clone(), antigravity.clone()]);
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            vec![
+                HarnessDescriptor::new("codex", "Codex"),
+                HarnessDescriptor::new("antigravity", "Antigravity"),
+            ],
+            t2code_app::Config::default(),
+        );
+        ui.threads.models.apply_catalogs(
+            vec![
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("codex"),
+                    harness_name: "Codex".to_owned(),
+                    result: Ok(codex.model_catalog.clone().unwrap()),
+                },
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("antigravity"),
+                    harness_name: "Antigravity".to_owned(),
+                    result: Ok(antigravity.model_catalog.clone().unwrap()),
+                },
+            ],
+            &mut ui.app,
+        );
+        (codex, antigravity, registry, ui)
     }
 
     #[tokio::test]
@@ -573,7 +944,9 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
         ui.app
-            .apply_thread_refresh_result(Ok(vec![t2code_harness::test_support::test_thread()]));
+            .apply_thread_refresh_results(test_refresh_results(Ok(vec![
+                t2code_harness::test_support::test_thread(),
+            ])));
         ui.app
             .open_loaded_thread(t2code_harness::test_support::test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
@@ -593,6 +966,219 @@ mod tests {
             Some("test-model")
         );
         assert!(render(&ui, 100, 14).contains("Test Test model low"));
+    }
+
+    #[tokio::test]
+    async fn new_thread_picker_allows_selecting_models_from_all_harnesses() {
+        let (codex, antigravity, harnesses, mut ui) = multi_harness_setup();
+        assert!(render(&ui, 100, 14).contains("Codex GPT-5 low [m]"));
+
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
+        let text = render(&ui, 100, 14);
+        assert!(text.contains("Codex GPT-5"));
+        assert!(text.contains("Codex GPT-5 Mini"));
+        assert!(text.contains("Antigravity Gemini 3 Pro"));
+        assert!(text.contains("Antigravity Gemini 3 Flash"));
+
+        // Select Antigravity Gemini 3 Pro -> high effort
+        dispatch(&mut ui, key(KeyCode::Down), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Down), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+        assert!(!ui.threads.models.is_open());
+        assert_eq!(
+            ui.app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("antigravity")
+        );
+        assert_eq!(
+            ui.app.new_thread_settings().model.as_deref(),
+            Some("gemini-3-pro")
+        );
+        assert!(render(&ui, 100, 14).contains("Antigravity Gemini 3 Pro high [m]"));
+
+        // Creating a new thread dispatches to Antigravity, not Codex
+        dispatch(&mut ui, key(KeyCode::Char('n')), &harnesses).await;
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert!(codex.created_settings.lock().unwrap().is_empty());
+        assert_eq!(antigravity.created_settings.lock().unwrap().len(), 1);
+        assert!(render(&ui, 100, 14).contains("Antigravity Gemini 3 Pro high"));
+    }
+
+    #[tokio::test]
+    async fn existing_thread_model_picker_greys_out_and_blocks_other_harness_models() {
+        let (_codex, _antigravity, harnesses, mut ui) = multi_harness_setup();
+
+        // Open an existing Antigravity thread
+        let agy_thread = HarnessThread {
+            id: "agy-existing".to_owned(),
+            harness_id: HarnessId::from("antigravity"),
+            name: Some("Existing AGY".to_owned()),
+            preview: String::new(),
+            working_dir: Some(std::env::temp_dir()),
+            model: "Gemini 3 Pro".to_owned(),
+            reasoning_effort: "high".to_owned(),
+        };
+        ui.app
+            .apply_thread_refresh_results(vec![t2code_app::threads::HarnessThreadListResult {
+                harness_id: HarnessId::from("antigravity"),
+                display_name: "Antigravity".to_owned(),
+                result: Ok(vec![agy_thread.clone()]),
+            }]);
+        ui.app.open_loaded_thread(agy_thread, Vec::new());
+        ui.screen = Screen::Conversation;
+
+        // Open /model
+        for character in "/model".chars() {
+            dispatch(&mut ui, key(KeyCode::Char(character)), &harnesses).await;
+        }
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+        assert!(ui.threads.models.is_open());
+
+        // Selection starts on Antigravity Gemini 3 Pro (index 2), NOT Codex (index 0)
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: Some(2) })
+        ));
+
+        // Render and verify Codex models are visible AND styled DarkGray (greyed out)
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..14)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let codex_row = rows
+            .iter()
+            .position(|row| row.contains("Codex GPT-5"))
+            .unwrap() as u16;
+        let codex_col = rows[codex_row as usize].find("Codex GPT-5").unwrap() as u16;
+        assert_eq!(buffer[(codex_col, codex_row)].fg, Color::DarkGray);
+
+        let agy_row = rows
+            .iter()
+            .position(|row| row.contains("Antigravity Gemini 3 Pro"))
+            .unwrap() as u16;
+        let agy_col = rows[agy_row as usize]
+            .find("Antigravity Gemini 3 Pro")
+            .unwrap() as u16;
+        assert_eq!(buffer[(agy_col, agy_row)].fg, Color::White);
+        assert!(buffer[(agy_col, agy_row)].modifier.contains(Modifier::BOLD));
+
+        // Pressing '1' (Codex GPT-5, greyed out) must do nothing
+        dispatch(&mut ui, key(KeyCode::Char('1')), &harnesses).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: Some(2) })
+        ));
+
+        // Down/Up wraps only among Antigravity models (indices 2 and 3), skipping Codex (0 and 1)
+        dispatch(&mut ui, key(KeyCode::Down), &harnesses).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: Some(3) })
+        ));
+        dispatch(&mut ui, key(KeyCode::Down), &harnesses).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: Some(2) })
+        ));
+        dispatch(&mut ui, key(KeyCode::Up), &harnesses).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: Some(3) })
+        ));
+
+        // Searching for "Codex" shows greyed-out Codex models with no selection, and Enter does nothing
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harnesses).await;
+        for ch in "Codex".chars() {
+            dispatch(&mut ui, key(KeyCode::Char(ch)), &harnesses).await;
+        }
+        assert_eq!(ui.threads.models.visible_indices(), [0, 1]);
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: None })
+        ));
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+        assert!(ui.threads.models.is_open());
+        assert_eq!(ui.app.focused_model_settings().model, None);
+
+        // Esc clears search and restores selection to an enabled Antigravity model
+        dispatch(&mut ui, key(KeyCode::Esc), &harnesses).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: Some(2) })
+        ));
+
+        // Selecting Antigravity Gemini 3 Flash (index 3, single effort) updates the focused thread
+        dispatch(&mut ui, key(KeyCode::Down), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+        assert!(!ui.threads.models.is_open());
+        assert_eq!(
+            ui.app.focused_model_settings().model.as_deref(),
+            Some("gemini-3-flash")
+        );
+        assert!(render(&ui, 100, 14).contains("Antigravity Gemini 3 Flash low"));
+
+        // Returning to Threads screen re-enables models from all harnesses for new threads
+        dispatch(&mut ui, key(KeyCode::Left), &harnesses).await;
+        assert_eq!(ui.screen, Screen::Threads);
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
+        assert!(ui.threads.models.is_model_enabled(0));
+        assert!(ui.threads.models.is_model_enabled(2));
+        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..14)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let agy_row = rows
+            .iter()
+            .position(|row| row.contains("Antigravity Gemini 3 Pro"))
+            .unwrap() as u16;
+        let agy_col = rows[agy_row as usize]
+            .find("Antigravity Gemini 3 Pro")
+            .unwrap() as u16;
+        assert_ne!(buffer[(agy_col, agy_row)].fg, Color::DarkGray);
+    }
+
+    #[tokio::test]
+    async fn partial_catalog_failure_still_shows_available_harness_models() {
+        let (codex, _antigravity, harnesses, mut ui) = multi_harness_setup();
+        ui.app.set_new_thread_harness(None);
+        ui.app.set_new_thread_settings(ModelSettings::default());
+        ui.threads.models.apply_catalogs(
+            vec![
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("codex"),
+                    harness_name: "Codex".to_owned(),
+                    result: Ok(codex.model_catalog.clone().unwrap()),
+                },
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("antigravity"),
+                    harness_name: "Antigravity".to_owned(),
+                    result: Err(anyhow::anyhow!("Authentication required")),
+                },
+            ],
+            &mut ui.app,
+        );
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
+        let text = render(&ui, 100, 14);
+        assert!(text.contains("Codex GPT-5"));
+        assert!(text.contains("Antigravity: Authentication required"));
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+        assert!(!ui.threads.models.is_open());
+        assert_eq!(
+            ui.app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("codex")
+        );
     }
 
     fn render(ui: &Tui, width: u16, height: u16) -> String {
@@ -719,16 +1305,25 @@ mod tests {
     #[tokio::test]
     async fn loading_and_failed_catalogs_can_be_cancelled_and_retried() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         ui.threads.models.request_refresh();
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert!(harness.created_settings.lock().unwrap().is_empty());
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         assert!(render(&ui, 100, 14).contains("Loading models..."));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        ui.threads
-            .models
-            .apply_catalog(Err(anyhow::anyhow!("catalog unavailable")), &mut ui.app);
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: Err(anyhow::anyhow!("catalog unavailable")),
+            }],
+            &mut ui.app,
+        );
         let text = render(&ui, 100, 14);
         assert!(text.contains("catalog unavailable"));
         assert!(!text.contains("r Retry"));
@@ -737,9 +1332,14 @@ mod tests {
         assert!(ui.threads.models.refresh_requested);
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(!ui.threads.models.is_open());
-        ui.threads
-            .models
-            .apply_catalog(harness.list_models(ui.app.working_dir()).await, &mut ui.app);
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: harness.list_models(ui.app.working_dir()).await,
+            }],
+            &mut ui.app,
+        );
         assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
     }
 
@@ -748,9 +1348,9 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
         for index in 0..100 {
-            let mut model = ui.threads.models.models[0].clone();
-            model.display_name = format!("Model {index:03}");
-            ui.threads.models.models.push(model);
+            let mut entry = ui.threads.models.models[0].clone();
+            entry.model.display_name = format!("Model {index:03}");
+            ui.threads.models.models.push(entry);
         }
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         dispatch(&mut ui, key(KeyCode::End), &harness).await;
@@ -826,12 +1426,12 @@ mod tests {
             dispatch(&mut ui, up, &harness).await;
             assert!(matches!(
                 ui.threads.models.stage,
-                Some(Stage::Models { selected: 1 })
+                Some(Stage::Models { selected: Some(1) })
             ));
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
             assert!(matches!(
                 ui.threads.models.stage,
-                Some(Stage::Models { selected: 0 })
+                Some(Stage::Models { selected: Some(0) })
             ));
         }
         for down in [
@@ -844,13 +1444,13 @@ mod tests {
             dispatch(&mut ui, down, &harness).await;
             assert!(matches!(
                 ui.threads.models.stage,
-                Some(Stage::Models { selected: 0 })
+                Some(Stage::Models { selected: Some(0) })
             ));
         }
         dispatch(&mut ui, key(KeyCode::Char('9')), &harness).await;
         assert!(matches!(
             ui.threads.models.stage,
-            Some(Stage::Models { selected: 0 })
+            Some(Stage::Models { selected: Some(0) })
         ));
         dispatch(&mut ui, key(KeyCode::Char('2')), &harness).await;
         assert!(matches!(
@@ -876,7 +1476,7 @@ mod tests {
         for custom in [false, true] {
             let harness = TestHarness::default();
             let mut ui = ui_with_models(&harness).await;
-            let model = &mut ui.threads.models.models[1];
+            let model = &mut ui.threads.models.models[1].model;
             model.reasoning_efforts = if custom {
                 Vec::new()
             } else {
@@ -904,9 +1504,9 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
         for index in 0..20 {
-            let mut model = ui.threads.models.models[0].clone();
-            model.id = format!("model-{index}");
-            ui.threads.models.models.push(model);
+            let mut entry = ui.threads.models.models[0].clone();
+            entry.model.id = format!("model-{index}");
+            ui.threads.models.models.push(entry);
         }
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         render(&ui, 100, 8);
@@ -915,25 +1515,25 @@ mod tests {
             dispatch(&mut ui, down, &harness).await;
             assert!(matches!(
                 ui.threads.models.stage,
-                Some(Stage::Models { selected: 6 })
+                Some(Stage::Models { selected: Some(6) })
             ));
         }
         dispatch(&mut ui, key(KeyCode::End), &harness).await;
         dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
         assert!(matches!(
             ui.threads.models.stage,
-            Some(Stage::Models { selected: 21 })
+            Some(Stage::Models { selected: Some(21) })
         ));
         dispatch(&mut ui, control_key('b'), &harness).await;
         assert!(matches!(
             ui.threads.models.stage,
-            Some(Stage::Models { selected: 15 })
+            Some(Stage::Models { selected: Some(15) })
         ));
         dispatch(&mut ui, key(KeyCode::Home), &harness).await;
         dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
         assert!(matches!(
             ui.threads.models.stage,
-            Some(Stage::Models { selected: 0 })
+            Some(Stage::Models { selected: Some(0) })
         ));
     }
 
@@ -946,9 +1546,12 @@ mod tests {
 
     #[tokio::test]
     async fn model_search_matches_harness_name_and_model_labels_or_ids() {
-        let harness = TestHarness::default();
+        let harness = TestHarness::with_identity("codex", "Codex");
         let mut ui = ui_with_models(&harness).await;
-        ui.harness_name = "Codex";
+        for entry in &mut ui.threads.models.models {
+            entry.harness_id = HarnessId::from("codex");
+            entry.harness_name = "Codex".to_owned();
+        }
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         for (query, expected) in [
             ("CODEX", vec![0, 1]),
@@ -984,7 +1587,7 @@ mod tests {
     async fn effort_search_matches_names_and_ignores_descriptions_and_harness() {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
-        ui.threads.models.models[1].reasoning_efforts[0].description =
+        ui.threads.models.models[1].model.reasoning_efforts[0].description =
             "High quality reasoning".to_owned();
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('2')), &harness).await;
@@ -1088,7 +1691,7 @@ mod tests {
             dispatch(&mut ui, navigate, &harness).await;
             assert!(matches!(
                 ui.threads.models.stage,
-                Some(Stage::Models { selected: 1 })
+                Some(Stage::Models { selected: Some(1) })
             ));
         }
         dispatch(&mut ui, key(KeyCode::Char('h')), &harness).await;

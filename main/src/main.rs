@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use anyhow::{Context, ensure};
 use clap::Parser;
 use t2code_config::Config;
+use t2code_harness::HarnessRegistry;
+use t2code_harness_antigravity::AntigravityHarness;
 use t2code_harness_codex::CodexHarness;
 
 #[derive(Debug, Parser)]
@@ -23,5 +25,8 @@ async fn main() -> anyhow::Result<()> {
         "{} is not a directory",
         directory.display()
     );
-    t2code_tui::run(directory, CodexHarness::default(), Config::load()?).await
+    let harnesses = HarnessRegistry::default()
+        .with(CodexHarness::default())
+        .with(AntigravityHarness::default());
+    t2code_tui::run(directory, harnesses, Config::load()?).await
 }

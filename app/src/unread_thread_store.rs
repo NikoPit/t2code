@@ -3,72 +3,27 @@
 //! t2code saves this viewed state across restarts. The harness reports when a run ends.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     path::PathBuf,
 };
 
 use anyhow::{Context, Result};
-use t2code_harness::HarnessThread;
+use t2code_harness::{HarnessId, HarnessThread};
 
 type ThreadKey = (String, Option<PathBuf>);
 
-/// Stores the unread result flags for all threads, together with file persistence.
-/// Membership in `unread` means the thread should display `(Unread)` when idle.
-/// Threads outside the set have no unread result, so no per-thread value is needed.
+/// Stores unread flags for a single harness, backed by an optional file on disk.
 #[derive(Default)]
-pub(crate) struct UnreadThreadStore {
-    // Each entry stays unread until its conversation is viewed or another prompt is sent.
+struct HarnessUnreadStore {
     unread: HashSet<ThreadKey>,
-    // File shared by this harness's threads. None keeps the store in memory for tests.
     storage_path: Option<PathBuf>,
-    // A save failure waiting for the UI to report it, separate from any agent run error.
-    pub(crate) pending_save_error: Option<anyhow::Error>,
+    pending_save_error: Option<anyhow::Error>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use t2code_harness::test_support::test_thread;
-
-    #[test]
-    fn separate_instances_preserve_each_others_changes() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("unread.json");
-        let mut first = UnreadThreadStore::load(path.clone()).unwrap();
-        let mut second = UnreadThreadStore::load(path.clone()).unwrap();
-        let one = test_thread();
-        let two = HarnessThread {
-            id: "second".to_owned(),
-            ..one.clone()
-        };
-        first.set(&one, true);
-        second.set(&two, true);
-        first.set(&one, false);
-        assert!(first.pending_save_error.is_none());
-        assert!(second.pending_save_error.is_none());
-        let saved = UnreadThreadStore::load(path).unwrap();
-        assert!(!saved.contains(&one));
-        assert!(saved.contains(&two));
-    }
-
-    #[test]
-    fn startup_reports_storage_failures_and_preserves_invalid_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let blocked = directory.path().join("blocked");
-        fs::write(&blocked, "not a directory").unwrap();
-        assert!(UnreadThreadStore::load(blocked.join("unread.json")).is_err());
-
-        let invalid = directory.path().join("invalid.json");
-        fs::write(&invalid, "invalid JSON").unwrap();
-        assert!(UnreadThreadStore::load(invalid.clone()).is_err());
-        assert_eq!(fs::read_to_string(invalid).unwrap(), "invalid JSON");
-    }
-}
-
-impl UnreadThreadStore {
-    pub(crate) fn load(path: PathBuf) -> Result<Self> {
+impl HarnessUnreadStore {
+    fn load(path: PathBuf) -> Result<Self> {
         let mut state = Self {
             unread: HashSet::new(),
             storage_path: Some(path.clone()),
@@ -94,12 +49,12 @@ impl UnreadThreadStore {
         }
     }
 
-    pub(crate) fn contains(&self, thread: &HarnessThread) -> bool {
+    fn contains(&self, thread: &HarnessThread) -> bool {
         self.unread
             .contains(&(thread.id.clone(), thread.working_dir.clone()))
     }
 
-    pub(crate) fn set(&mut self, thread: &HarnessThread, unread: bool) {
+    fn set(&mut self, thread: &HarnessThread, unread: bool) {
         let key = (thread.id.clone(), thread.working_dir.clone());
         let changed = if unread {
             self.unread.insert(key.clone())
@@ -140,5 +95,126 @@ impl UnreadThreadStore {
         file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(entries)
+    }
+}
+
+/// Stores the unread result flags for all threads across harnesses, together with file persistence.
+/// Membership in `unread` means the thread should display `(Unread)` when idle.
+/// Threads outside the set have no unread result, so no per-thread value is needed.
+#[derive(Default)]
+pub(crate) struct UnreadThreadStore {
+    // Per-harness stores persisted under `t2code/<harness_id>/unread-threads.json`.
+    per_harness: HashMap<HarnessId, HarnessUnreadStore>,
+}
+
+impl UnreadThreadStore {
+    /// Loads and registers the persistent unread store for `harness_id` at `path`.
+    pub(crate) fn load(&mut self, harness_id: HarnessId, path: PathBuf) -> Result<()> {
+        let store = HarnessUnreadStore::load(path)?;
+        self.per_harness.insert(harness_id, store);
+        Ok(())
+    }
+
+    pub(crate) fn take_pending_save_error(&mut self) -> Option<anyhow::Error> {
+        for store in self.per_harness.values_mut() {
+            if let Some(error) = store.pending_save_error.take() {
+                return Some(error);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn contains(&self, thread: &HarnessThread) -> bool {
+        self.per_harness
+            .get(&thread.harness_id)
+            .is_some_and(|store| store.contains(thread))
+    }
+
+    pub(crate) fn set(&mut self, thread: &HarnessThread, unread: bool) {
+        self.per_harness
+            .entry(thread.harness_id.clone())
+            .or_default()
+            .set(thread, unread);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use t2code_harness::test_support::test_thread;
+
+    #[test]
+    fn separate_instances_preserve_each_others_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("unread.json");
+        let mut first = UnreadThreadStore::default();
+        first.load(HarnessId::from("test"), path.clone()).unwrap();
+        let mut second = UnreadThreadStore::default();
+        second.load(HarnessId::from("test"), path.clone()).unwrap();
+        let one = test_thread();
+        let two = HarnessThread {
+            id: "second".to_owned(),
+            ..one.clone()
+        };
+        first.set(&one, true);
+        second.set(&two, true);
+        first.set(&one, false);
+        assert!(first.take_pending_save_error().is_none());
+        assert!(second.take_pending_save_error().is_none());
+        let mut saved = UnreadThreadStore::default();
+        saved.load(HarnessId::from("test"), path).unwrap();
+        assert!(!saved.contains(&one));
+        assert!(saved.contains(&two));
+    }
+
+    #[test]
+    fn per_harness_stores_isolate_colliding_thread_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = UnreadThreadStore::default();
+        store
+            .load(
+                HarnessId::from("codex"),
+                directory.path().join("codex/unread.json"),
+            )
+            .unwrap();
+        store
+            .load(
+                HarnessId::from("antigravity"),
+                directory.path().join("antigravity/unread.json"),
+            )
+            .unwrap();
+        let codex_thread = HarnessThread {
+            harness_id: HarnessId::from("codex"),
+            ..test_thread()
+        };
+        let antigravity_thread = HarnessThread {
+            harness_id: HarnessId::from("antigravity"),
+            ..test_thread()
+        };
+        store.set(&codex_thread, true);
+        assert!(store.contains(&codex_thread));
+        assert!(!store.contains(&antigravity_thread));
+    }
+
+    #[test]
+    fn startup_reports_storage_failures_and_preserves_invalid_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocked = directory.path().join("blocked");
+        fs::write(&blocked, "not a directory").unwrap();
+        let mut store = UnreadThreadStore::default();
+        assert!(
+            store
+                .load(HarnessId::from("test"), blocked.join("unread.json"))
+                .is_err()
+        );
+
+        let invalid = directory.path().join("invalid.json");
+        fs::write(&invalid, "invalid JSON").unwrap();
+        assert!(
+            store
+                .load(HarnessId::from("test"), invalid.clone())
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(invalid).unwrap(), "invalid JSON");
     }
 }

@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
 use t2code_app::{App, WorktreeMode};
-use t2code_harness::HarnessThread;
+use t2code_harness::{HarnessId, HarnessThread};
 
+use super::HarnessDescriptor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
 pub(super) enum ThreadAction {
@@ -41,6 +42,7 @@ pub(super) struct ThreadListView {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ThreadKey {
+    harness_id: HarnessId,
     id: String,
     working_dir: Option<PathBuf>,
 }
@@ -48,6 +50,7 @@ pub(super) struct ThreadKey {
 impl From<&HarnessThread> for ThreadKey {
     fn from(thread: &HarnessThread) -> Self {
         Self {
+            harness_id: thread.harness_id.clone(),
             id: thread.id.clone(),
             working_dir: thread.working_dir.clone(),
         }
@@ -71,7 +74,7 @@ impl ThreadListView {
         app: &App,
         spinner_frame: usize,
         quit_pending: bool,
-        harness_name: &str,
+        harnesses: &[HarnessDescriptor],
     ) {
         let threads = app.threads();
         let conversations = app.conversation();
@@ -220,7 +223,11 @@ impl ThreadListView {
             frame,
             areas[3],
             0,
-            [self.models.footer(app.new_thread_settings(), harness_name)],
+            [self.models.footer(
+                app.new_thread_harness_id(),
+                app.new_thread_settings(),
+                harnesses,
+            )],
             [
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
@@ -230,7 +237,7 @@ impl ThreadListView {
             let area = frame.area();
             draw_delete_confirmation(frame, area, thread);
         }
-        self.models.draw(frame, harness_name);
+        self.models.draw(frame);
     }
 }
 
@@ -331,7 +338,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
-    use crate::test_support::{dispatch, key, mouse_scroll};
+    use crate::test_support::{dispatch, key, mouse_scroll, test_harnesses, test_refresh_results};
     use crossterm::event::{Event, KeyEvent, KeyModifiers};
     use futures_util::stream;
     use ratatui::{Terminal, backend::TestBackend};
@@ -352,7 +359,7 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = Tui::new(
             repository.path().to_owned(),
-            "Test",
+            test_harnesses(),
             t2code_app::Config::default(),
         );
         let mut terminal = Terminal::new(TestBackend::new(100, 6)).unwrap();
@@ -420,7 +427,7 @@ mod tests {
             let harness = TestHarness::default();
             let mut ui = Tui::new(
                 repository.path().to_owned(),
-                "Test",
+                test_harnesses(),
                 t2code_app::Config::default(),
             );
             dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
@@ -463,7 +470,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut ui = Tui::new(
             directory.path().to_owned(),
-            "Test",
+            test_harnesses(),
             t2code_app::Config::default(),
         );
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
@@ -475,7 +482,7 @@ mod tests {
         let repository = git_repository();
         let mut ui = Tui::new(
             repository.path().to_owned(),
-            "Test",
+            test_harnesses(),
             t2code_app::Config::default(),
         );
         std::fs::write(repository.path().join(".git/t2code"), "blocked").unwrap();
@@ -527,7 +534,7 @@ mod tests {
                 assert_eq!(ui.screen, Screen::Conversation);
 
                 // A refresh completing after opening must preserve the screen.
-                ui.apply_thread_refresh_result(Ok(vec![test_thread()]));
+                ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![test_thread()])));
                 assert_eq!(ui.screen, Screen::Conversation);
             }
         }
@@ -537,10 +544,15 @@ mod tests {
     #[tokio::test]
     async fn mouse_wheel_moves_thread_selection() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items = (0..6)
             .map(|index| HarnessThread {
                 id: format!("thread-{index}"),
+                harness_id: HarnessId::from("test"),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
@@ -561,7 +573,11 @@ mod tests {
         let repository = git_repository();
         let source = repository.path().canonicalize().unwrap();
         let harness = TestHarness::default();
-        let mut ui = Tui::new(source.clone(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            source.clone(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         ui.app.toggle_worktrees().unwrap();
         let worktree = HarnessThread {
             id: "worktree".to_owned(),
@@ -580,11 +596,11 @@ mod tests {
             working_dir: Some(source.join("src")),
             ..test_thread()
         };
-        ui.apply_thread_refresh_result(Ok(vec![
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![
             source_thread.clone(),
             other.clone(),
             worktree.clone(),
-        ]));
+        ])));
         let mut terminal = Terminal::new(TestBackend::new(160, 14)).unwrap();
 
         for (event, expected, expected_row) in [
@@ -612,7 +628,11 @@ mod tests {
         );
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "worktree");
-        ui.apply_thread_refresh_result(Ok(vec![other, source_thread, worktree]));
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![
+            other,
+            source_thread,
+            worktree,
+        ])));
         assert_eq!(ui.selected_thread().unwrap().id, "worktree");
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "source");
@@ -634,7 +654,11 @@ mod tests {
     #[tokio::test]
     async fn thread_order_stays_fixed_until_the_menu_is_reopened() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         let first = HarnessThread {
             id: "first".to_owned(),
             ..test_thread()
@@ -644,15 +668,24 @@ mod tests {
             ..test_thread()
         };
 
-        ui.apply_thread_refresh_result(Ok(vec![first.clone(), second.clone()]));
-        ui.apply_thread_refresh_result(Ok(vec![second.clone(), first.clone()]));
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![
+            first.clone(),
+            second.clone(),
+        ])));
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![
+            second.clone(),
+            first.clone(),
+        ])));
         assert_eq!(ui.selected_thread().unwrap().id, "first");
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "second");
 
         ui.show_threads();
         ui.threads.selected = 0;
-        ui.apply_thread_refresh_result(Ok(vec![first.clone(), second.clone()]));
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![
+            first.clone(),
+            second.clone(),
+        ])));
         ui.threads.selected = 0;
         assert_eq!(ui.selected_thread().unwrap().id, "first");
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
@@ -664,7 +697,11 @@ mod tests {
         let thread = test_thread();
         let thread_id = thread.id.clone();
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items.push(thread.clone());
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-2".to_owned(),
@@ -797,7 +834,11 @@ mod tests {
         let thread = test_thread();
         let thread_id = thread.id.clone();
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items.push(thread.clone());
         ui.app.open_loaded_thread(thread.clone(), Vec::new());
 
@@ -816,7 +857,11 @@ mod tests {
 
     #[test]
     fn thread_screen_lists_threads_with_worktree_footer() {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items.push(test_thread());
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -844,7 +889,11 @@ mod tests {
         use t2code_harness::{AgentStatus, ApprovalRequest, RunEvent, RunOutcome};
 
         let thread = test_thread();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items.push(thread.clone());
         ui.app.open_loaded_thread(thread, Vec::new());
 
@@ -931,8 +980,14 @@ mod tests {
         let path = directory.path().join("state/unread-threads.json");
         let harness = TestHarness::default();
         let thread = test_thread();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
-        ui.app.load_unread_thread_store(path.clone()).unwrap();
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.app
+            .load_unread_thread_store(HarnessId::from("test"), path.clone())
+            .unwrap();
         ui.app.open_created_thread(thread.clone());
         ui.open_conversation();
         ui.app
@@ -967,8 +1022,15 @@ mod tests {
         ui.app.shutdown().await;
         drop(ui);
 
-        let mut reopened = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
-        reopened.app.load_unread_thread_store(path).unwrap();
+        let mut reopened = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        reopened
+            .app
+            .load_unread_thread_store(HarnessId::from("test"), path)
+            .unwrap();
         reopened.refresh_threads(&harness).await;
         assert!(
             reopened
@@ -996,7 +1058,11 @@ mod tests {
     async fn unread_completion_is_blue_and_clears_when_opened() {
         let thread = test_thread();
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         ui.app.open_created_thread(thread.clone());
         assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
         ui.app
@@ -1006,7 +1072,7 @@ mod tests {
             t2code_harness::RunOutcome::Succeeded,
         )));
         // The focused thread can finish while the threads menu is visible.
-        ui.apply_thread_refresh_result(Ok(vec![thread.clone()]));
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![thread.clone()])));
         assert!(ui.app.conversation().thread_has_unread_completion(&thread));
 
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
@@ -1043,7 +1109,11 @@ mod tests {
         let harness = TestHarness::default();
         for viewing_completed_thread in [true, false] {
             let thread = test_thread();
-            let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+            let mut ui = Tui::new(
+                std::env::temp_dir(),
+                test_harnesses(),
+                t2code_app::Config::default(),
+            );
             ui.app.open_created_thread(thread.clone());
             ui.open_conversation();
             ui.app
@@ -1085,10 +1155,15 @@ mod tests {
 
         let first_directory = PathBuf::from("work").join("first");
         let second_directory = PathBuf::from("work").join("second");
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items = vec![
             HarnessThread {
                 id: "first-1".to_owned(),
+                harness_id: HarnessId::from("test"),
                 name: Some("First one".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
@@ -1097,6 +1172,7 @@ mod tests {
             },
             HarnessThread {
                 id: "second".to_owned(),
+                harness_id: HarnessId::from("test"),
                 name: Some("Second directory".to_owned()),
                 preview: String::new(),
                 working_dir: Some(second_directory.clone()),
@@ -1105,6 +1181,7 @@ mod tests {
             },
             HarnessThread {
                 id: "first-2".to_owned(),
+                harness_id: HarnessId::from("test"),
                 name: Some("First two".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
@@ -1139,9 +1216,14 @@ mod tests {
             return;
         };
         let directory = std::path::PathBuf::from(home).join("projects/t2code");
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
+            harness_id: HarnessId::from("test"),
             name: Some("Test thread".to_owned()),
             preview: String::new(),
             working_dir: Some(directory),
@@ -1162,9 +1244,14 @@ mod tests {
 
     #[test]
     fn long_thread_titles_use_ellipsis_without_wrapping() {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
+            harness_id: HarnessId::from("test"),
             name: Some("I traced Ghostty. named".to_owned()),
             preview: String::new(),
             working_dir: Some(std::path::PathBuf::from("x")),
@@ -1189,7 +1276,11 @@ mod tests {
     fn thread_status_is_separate_from_the_list_and_errors_are_red() {
         use ratatui::style::Color;
 
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).status = Some(ThreadStatus::error("Could not load threads"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -1224,7 +1315,11 @@ mod tests {
     fn thread_loading_status_uses_the_conversation_spinner() {
         use ratatui::style::Color;
 
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
@@ -1237,7 +1332,11 @@ mod tests {
 
     #[tokio::test]
     async fn slow_thread_operation_redraws_the_list_with_a_spinner() {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         threads_mut(&mut ui.app).items.push(test_thread());
         threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
@@ -1287,7 +1386,11 @@ mod tests {
             ),
             (vec![quit.clone(), repeat.clone()], vec![repeat]),
         ] {
-            let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+            let mut ui = Tui::new(
+                std::env::temp_dir(),
+                test_harnesses(),
+                t2code_app::Config::default(),
+            );
             let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
             let (input_tx, mut input_rx) = mpsc::channel(4);
             for event in inputs {

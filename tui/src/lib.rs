@@ -21,15 +21,15 @@ use crossterm::{
     },
     execute,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::join_all};
 use ratatui::DefaultTerminal;
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
-use t2code_app::{App, Config};
-use t2code_harness::{Harness, HarnessThread, ModelCatalog, RunEvent};
-use threads::ThreadListView;
+use t2code_app::{App, Config, threads::HarnessThreadListResult};
+use t2code_harness::{HarnessId, HarnessSet, RunEvent};
+use threads::{ThreadListView, models::HarnessCatalogResult};
 
 const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -41,10 +41,26 @@ enum Screen {
     Conversation,
 }
 
+/// Display metadata for a registered harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HarnessDescriptor {
+    pub(crate) id: HarnessId,
+    pub(crate) display_name: String,
+}
+
+impl HarnessDescriptor {
+    pub(crate) fn new(id: impl Into<HarnessId>, display_name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            display_name: display_name.into(),
+        }
+    }
+}
+
 struct Tui {
     app: App,
     screen: Screen,
-    harness_name: &'static str,
+    harnesses: Vec<HarnessDescriptor>,
     threads: ThreadListView,
     conversation: ConversationView,
     image_picker: Option<Picker>,
@@ -53,17 +69,39 @@ struct Tui {
 }
 
 impl Tui {
-    fn new(working_dir: PathBuf, harness_name: &'static str, config: Config) -> Self {
+    fn new(working_dir: PathBuf, harnesses: Vec<HarnessDescriptor>, config: Config) -> Self {
         Self {
             app: App::new(working_dir, config),
             screen: Screen::Threads,
-            harness_name,
+            harnesses,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
             image_picker: None,
             spinner_frame: 0,
             quit_deadline: None,
         }
+    }
+
+    fn default_harness_id(&self) -> HarnessId {
+        self.harnesses
+            .first()
+            .map(|descriptor| descriptor.id.clone())
+            .unwrap_or_else(|| HarnessId::from("test"))
+    }
+
+    fn default_harness_name(&self) -> &str {
+        self.harnesses
+            .first()
+            .map(|descriptor| descriptor.display_name.as_str())
+            .unwrap_or("Unknown")
+    }
+
+    fn harness_display_name(&self, harness_id: &HarnessId) -> &str {
+        self.harnesses
+            .iter()
+            .find(|descriptor| descriptor.id == *harness_id)
+            .map(|descriptor| descriptor.display_name.as_str())
+            .unwrap_or_else(|| self.default_harness_name())
     }
 
     fn spinner_active(&self) -> bool {
@@ -112,7 +150,7 @@ impl Tui {
     async fn handle_terminal_event(
         &mut self,
         event: Event,
-        harness: &impl Harness,
+        harnesses: &(impl HarnessSet + ?Sized),
     ) -> ControlFlow<()> {
         self.reset_quit_on_input(&event);
         if let Event::Key(key) = &event {
@@ -164,8 +202,8 @@ impl Tui {
         }
 
         match self.screen {
-            Screen::Threads => self.handle_threads_event(event, harness).await,
-            Screen::Conversation => self.handle_conversation_event(event, harness).await,
+            Screen::Threads => self.handle_threads_event(event, harnesses).await,
+            Screen::Conversation => self.handle_conversation_event(event, harnesses).await,
         }
         ControlFlow::Continue(())
     }
@@ -189,6 +227,7 @@ impl Tui {
                     .conversation()
                     .session(update.session_id)
                     .and_then(|session| session.current_thread.as_ref())
+                && selected.harness_id == current.harness_id
                 && selected.id == current.id
                 && selected.working_dir == current.working_dir
             {
@@ -272,7 +311,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
             &ui.app,
             ui.spinner_frame,
             ui.quit_deadline.is_some(),
-            ui.harness_name,
+            &ui.harnesses,
         ),
         Screen::Conversation => {
             let conversation = ui
@@ -290,6 +329,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 .as_ref()
                 .and_then(|thread| thread.working_dir.as_deref())
                 .unwrap_or(ui.app.working_dir());
+            let harness_id = conversation
+                .current_thread
+                .as_ref()
+                .map(|thread| &thread.harness_id)
+                .filter(|id| !id.is_empty());
+            let harness_name = harness_id
+                .map(|id| ui.harness_display_name(id))
+                .unwrap_or_else(|| ui.default_harness_name());
             let location = ConversationLocation {
                 working_dir: worktree_source.as_deref().unwrap_or(working_dir),
                 in_worktree: worktree_source.is_some(),
@@ -301,29 +348,29 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 location,
                 ui.spinner_frame,
                 ui.quit_deadline.is_some(),
-                ui.harness_name,
+                harness_name,
                 ui.app.focused_model_settings(),
                 ui.app
                     .focused_model_settings()
                     .model
                     .as_deref()
-                    .and_then(|id| ui.threads.models.display_name(id)),
+                    .and_then(|id| ui.threads.models.display_name(harness_id, id)),
             );
-            ui.threads.models.draw(frame, ui.harness_name);
+            ui.threads.models.draw(frame);
         }
     }
 }
 
 enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
-    ThreadsLoaded(Result<Vec<HarnessThread>>),
-    ModelsLoaded(Result<ModelCatalog>),
+    ThreadsLoaded(Vec<HarnessThreadListResult>),
+    ModelsLoaded(Vec<HarnessCatalogResult>),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
     QuitConfirmationExpired,
 }
 
-pub async fn run(working_dir: PathBuf, harness: impl Harness, config: Config) -> Result<()> {
+pub async fn run(working_dir: PathBuf, harnesses: impl HarnessSet, config: Config) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
     let keyboard_enhancement_enabled = matches!(
         crossterm::terminal::supports_keyboard_enhancement(),
@@ -344,7 +391,7 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness, config: Config) ->
                 crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
             )
         )?;
-        run_terminal(&mut terminal, working_dir, harness, config).await
+        run_terminal(&mut terminal, working_dir, harnesses, config).await
     }
     .await;
     if keyboard_enhancement_enabled {
@@ -367,19 +414,24 @@ pub async fn run(working_dir: PathBuf, harness: impl Harness, config: Config) ->
 async fn run_terminal(
     terminal: &mut DefaultTerminal,
     working_dir: PathBuf,
-    harness: impl Harness,
+    harnesses: impl HarnessSet,
     config: Config,
 ) -> Result<()> {
-    let mut ui = Tui::new(working_dir, harness.display_name(), config);
+    let harness_labels = harnesses
+        .harnesses()
+        .into_iter()
+        .map(|harness| HarnessDescriptor::new(harness.id(), harness.display_name()))
+        .collect();
+    let mut ui = Tui::new(working_dir, harness_labels, config);
     ui.image_picker = Picker::from_query_stdio()
         .ok()
         .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
-    ui.app.load_state(&harness)?;
+    ui.app.load_state(&harnesses)?;
     ui.threads.models.request_refresh();
     terminal.draw(|frame| draw(frame, &ui))?;
     let mut thread_load = Some(Box::pin(load_threads(
         ui.app.working_dir().to_path_buf(),
-        &harness,
+        &harnesses,
     )));
     let mut initial_thread_load_pending = true;
     let mut model_load = None;
@@ -394,7 +446,7 @@ async fn run_terminal(
                 ui.threads.models.refresh_requested = false;
                 model_load = Some(Box::pin(load_models(
                     ui.app.working_dir().to_path_buf(),
-                    &harness,
+                    &harnesses,
                 )));
             }
             if let Some(error) = ui.app.take_unread_thread_store_error() {
@@ -408,7 +460,7 @@ async fn run_terminal(
                 ui.app.mark_threads_loading();
                 thread_load = Some(Box::pin(load_threads(
                     ui.app.working_dir().to_path_buf(),
-                    &harness,
+                    &harnesses,
                 )));
             }
             terminal.draw(|frame| draw(frame, &ui))?;
@@ -434,14 +486,14 @@ async fn run_terminal(
             };
 
             match event {
-                RuntimeInput::ModelsLoaded(result) => {
+                RuntimeInput::ModelsLoaded(results) => {
                     model_load = None;
-                    ui.threads.models.apply_catalog(result, &mut ui.app);
+                    ui.threads.models.apply_catalogs(results, &mut ui.app);
                 }
-                RuntimeInput::ThreadsLoaded(result) => {
+                RuntimeInput::ThreadsLoaded(results) => {
                     initial_thread_load_pending = false;
                     thread_load = None;
-                    ui.apply_thread_refresh_result(result);
+                    ui.apply_thread_refresh_results(results);
                 }
                 RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
                 RuntimeInput::RunUpdate(None) => {}
@@ -469,7 +521,7 @@ async fn run_terminal(
                             if !ui
                                 .execute_thread_action(
                                     action,
-                                    &harness,
+                                    &harnesses,
                                     terminal,
                                     &mut input_events,
                                     &mut pending_input_events,
@@ -479,7 +531,7 @@ async fn run_terminal(
                                 break;
                             }
                         }
-                    } else if ui.handle_terminal_event(event, &harness).await.is_break() {
+                    } else if ui.handle_terminal_event(event, &harnesses).await.is_break() {
                         break;
                     }
                 }
@@ -497,27 +549,70 @@ async fn run_terminal(
     result
 }
 
-async fn load_threads(working_dir: PathBuf, harness: &impl Harness) -> Result<Vec<HarnessThread>> {
-    tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_threads(&working_dir))
-        .await
-        .unwrap_or_else(|_| {
-            Err(anyhow::anyhow!(
-                "thread listing timed out after {} seconds",
-                THREAD_LOAD_TIMEOUT.as_secs()
-            ))
-        })
+async fn load_threads(
+    working_dir: PathBuf,
+    harnesses: &(impl HarnessSet + ?Sized),
+) -> Vec<HarnessThreadListResult> {
+    join_all(harnesses.harnesses().into_iter().map(|harness| {
+        let working_dir = working_dir.clone();
+        async move {
+            let harness_id = HarnessId::from(harness.id());
+            let display_name = harness.display_name().to_owned();
+            let result =
+                tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_threads(&working_dir))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "thread listing timed out after {} seconds",
+                            THREAD_LOAD_TIMEOUT.as_secs()
+                        ))
+                    })
+                    .map(|mut threads| {
+                        for thread in &mut threads {
+                            thread.harness_id = harness_id.clone();
+                        }
+                        threads
+                    });
+            HarnessThreadListResult {
+                harness_id,
+                display_name,
+                result,
+            }
+        }
+    }))
+    .await
 }
 
-async fn load_models(working_dir: PathBuf, harness: &impl Harness) -> Result<ModelCatalog> {
-    tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_models(&working_dir))
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("model listing timed out")))
+async fn load_models(
+    working_dir: PathBuf,
+    harnesses: &(impl HarnessSet + ?Sized),
+) -> Vec<HarnessCatalogResult> {
+    join_all(harnesses.harnesses().into_iter().map(|harness| {
+        let working_dir = working_dir.clone();
+        async move {
+            let harness_id = HarnessId::from(harness.id());
+            let harness_name = harness.display_name().to_owned();
+            let result =
+                tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_models(&working_dir))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("model listing timed out")));
+            HarnessCatalogResult {
+                harness_id,
+                harness_name,
+                result,
+            }
+        }
+    }))
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{apply_run_event, conversation_ui, dispatch, key, primary_text};
+    use crate::test_support::{
+        apply_run_event, conversation_ui, dispatch, key, primary_text, test_harnesses,
+        test_refresh_results,
+    };
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
@@ -609,7 +704,7 @@ mod tests {
     #[tokio::test]
     async fn thread_menu_is_the_default_and_opening_a_thread_loads_its_history() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         assert_eq!(ui.screen, Screen::Threads);
         ui.refresh_threads(&harness).await;
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
@@ -783,6 +878,7 @@ mod tests {
         let second_dir = std::path::PathBuf::from("work/second");
         let first = HarnessThread {
             id: "first-1".to_owned(),
+            harness_id: HarnessId::from("test"),
             name: Some("First one".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir.clone()),
@@ -791,6 +887,7 @@ mod tests {
         };
         let second = HarnessThread {
             id: "second".to_owned(),
+            harness_id: HarnessId::from("test"),
             name: Some("Second directory".to_owned()),
             preview: String::new(),
             working_dir: Some(second_dir.clone()),
@@ -799,6 +896,7 @@ mod tests {
         };
         let first_again = HarnessThread {
             id: "first-2".to_owned(),
+            harness_id: HarnessId::from("test"),
             name: Some("First two".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir),
@@ -809,7 +907,7 @@ mod tests {
             listed_threads: Some(vec![first, second, first_again]),
             ..TestHarness::default()
         };
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         ui.refresh_threads(&harness).await;
         assert_eq!(ui.app.threads().items[0].id, "first-1");
         assert_eq!(ui.app.threads().items[1].id, "first-2");
@@ -839,7 +937,7 @@ mod tests {
 
     #[tokio::test]
     async fn creating_a_thread_opens_a_new_empty_conversation() {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         let harness = TestHarness::default();
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
 
@@ -876,7 +974,7 @@ mod tests {
         let repository = git_repository();
         let repository_dir = repository.path().canonicalize().unwrap();
         let working_dir = repository_dir.join("src");
-        let mut ui = Tui::new(working_dir.clone(), "Test", Config::default());
+        let mut ui = Tui::new(working_dir.clone(), test_harnesses(), Config::default());
         let harness = TestHarness::default();
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
@@ -941,8 +1039,8 @@ mod tests {
             list_gate: Some(list_gate.clone()),
             ..TestHarness::default()
         };
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
-        ui.apply_thread_refresh_result(Ok(vec![test_thread()]));
+        let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![test_thread()])));
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         ui.execute_thread_action(
             threads::ThreadAction::Create,
@@ -985,7 +1083,7 @@ mod tests {
         assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
 
         list_gate.add_permits(1);
-        ui.apply_thread_refresh_result(refresh.await);
+        ui.apply_thread_refresh_results(refresh.await);
         assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
         assert_eq!(ui.app.threads().items.len(), 2);
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
@@ -1035,7 +1133,7 @@ mod tests {
     #[tokio::test]
     async fn quit_is_global_and_shutdown_cancels_the_active_run() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(
             ui.handle_terminal_event(quit.clone(), &harness)
@@ -1166,7 +1264,7 @@ mod tests {
     #[tokio::test]
     async fn q_quits_from_the_threads_menu_only() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", Config::default());
+        let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()));
 
         assert!(

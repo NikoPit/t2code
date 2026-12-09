@@ -1,5 +1,14 @@
 [workspace]
-members = ["main", "harness", "harness-acp", "harness-codex", "app", "config", "tui"]
+members = [
+    "main",
+    "harness",
+    "harness-acp",
+    "harness-antigravity",
+    "harness-codex",
+    "app",
+    "config",
+    "tui",
+]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +18,7 @@ edition = "2024"
 [workspace.dependencies]
 t2code-harness = { path = "harness", version = "0.1.0" }
 t2code-harness-acp = { path = "harness-acp", version = "0.1.0" }
+t2code-harness-antigravity = { path = "harness-antigravity", version = "0.1.0" }
 t2code-harness-codex = { path = "harness-codex", version = "0.1.0" }
 t2code-app = { path = "app", version = "0.1.0" }
 t2code-config = { path = "config", version = "0.1.0" }

@@ -1,5 +1,5 @@
 use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
-use t2code_harness::{AgentStatus, ApprovalDecision, Harness, PromptImage, RunEvent};
+use t2code_harness::{AgentStatus, ApprovalDecision, HarnessSet, PromptImage, RunEvent};
 
 use super::{RunUpdate, SessionId};
 use crate::App;
@@ -102,7 +102,7 @@ impl App {
         &mut self,
         prompt: String,
         images: Vec<PromptImage>,
-        harness: &impl Harness,
+        harnesses: &(impl HarnessSet + ?Sized),
     ) -> bool {
         let Some(session) = self.conversation.focused_session() else {
             return false;
@@ -112,6 +112,19 @@ impl App {
             .as_ref()
             .and_then(|thread| thread.working_dir.clone())
             .unwrap_or_else(|| self.working_dir.clone());
+        let harness_id = session
+            .current_thread
+            .as_ref()
+            .map(|thread| thread.harness_id.clone());
+        let harness = match harnesses.resolve_harness(harness_id.as_ref()) {
+            Ok(harness) => harness,
+            Err(error) => {
+                if let Some(session) = self.conversation.focused_session_mut() {
+                    session.status = Some(AgentStatus::Error(error.to_string()));
+                }
+                return false;
+            }
+        };
         let session = self
             .conversation
             .focused_session_mut()

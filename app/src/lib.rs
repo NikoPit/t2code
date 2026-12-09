@@ -11,13 +11,14 @@ pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
-use t2code_harness::{Harness, ModelSettings};
+use t2code_harness::{HarnessId, HarnessSet, ModelSettings};
 
 pub struct App {
     working_dir: PathBuf,
     threads: threads::Threads,
     conversation: conversation::Conversation,
     worktree_settings: worktrees::WorktreeSettings,
+    new_thread_harness_id: Option<HarnessId>,
     new_thread_settings: ModelSettings,
     config: Config,
 }
@@ -29,6 +30,7 @@ impl App {
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
+            new_thread_harness_id: None,
             new_thread_settings: ModelSettings::default(),
             config,
         }
@@ -40,6 +42,14 @@ impl App {
 
     pub fn threads(&self) -> &threads::Threads {
         &self.threads
+    }
+
+    pub fn new_thread_harness_id(&self) -> Option<&HarnessId> {
+        self.new_thread_harness_id.as_ref()
+    }
+
+    pub fn set_new_thread_harness(&mut self, harness_id: Option<HarnessId>) {
+        self.new_thread_harness_id = harness_id;
     }
 
     pub fn new_thread_settings(&self) -> &ModelSettings {
@@ -109,17 +119,21 @@ impl App {
         self.conversation.take_unread_thread_store_error()
     }
 
-    pub fn load_unread_thread_store(&mut self, path: PathBuf) -> anyhow::Result<()> {
-        self.conversation.load_unread_thread_store(path)
+    pub fn load_unread_thread_store(
+        &mut self,
+        harness_id: HarnessId,
+        path: PathBuf,
+    ) -> anyhow::Result<()> {
+        self.conversation.load_unread_thread_store(harness_id, path)
     }
 
     pub fn take_failed_follow_up(&mut self) -> Option<conversation::PendingFollowUp> {
         self.conversation.take_failed_follow_up()
     }
 
-    /// Loads saved app state for this harness before threads are fetched.
+    /// Loads saved app state for all configured harnesses before threads are fetched.
     /// Kept separate from `initialize` so a UI can load threads in the background.
-    pub fn load_state(&mut self, harness: &impl Harness) -> anyhow::Result<()> {
+    pub fn load_state(&mut self, harnesses: &(impl HarnessSet + ?Sized)) -> anyhow::Result<()> {
         let state_directory = std::env::var_os("XDG_STATE_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
@@ -131,16 +145,20 @@ impl App {
             })?;
         self.worktree_settings
             .load(state_directory.join("t2code/worktree-settings.json"))?;
-        self.conversation.load_unread_thread_store(
-            state_directory
-                .join("t2code")
-                .join(harness.id())
-                .join("unread-threads.json"),
-        )
+        for harness in harnesses.harnesses() {
+            self.conversation.load_unread_thread_store(
+                HarnessId::from(harness.id()),
+                state_directory
+                    .join("t2code")
+                    .join(harness.id())
+                    .join("unread-threads.json"),
+            )?;
+        }
+        Ok(())
     }
 
-    pub async fn initialize(&mut self, harness: &impl Harness) {
-        self.refresh_threads(harness).await;
+    pub async fn initialize(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
+        self.refresh_threads(harnesses).await;
     }
 }
 
