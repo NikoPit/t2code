@@ -30,7 +30,9 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./main
+                ./config
                 ./harness
+                ./harness-acp
                 ./harness-codex
                 ./app
                 ./tui

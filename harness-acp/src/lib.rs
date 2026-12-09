@@ -1,0 +1,1338 @@
+//! Generic Agent Client Protocol (ACP) harness implementation for `t2code`.
+
+mod activity;
+mod connection;
+mod error;
+mod models;
+mod run;
+mod transcript;
+
+use std::{
+    collections::HashSet,
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+pub use agent_client_protocol::AcpAgentConfig;
+use agent_client_protocol::{
+    Agent, Client,
+    v1::{
+        ConnectionTo,
+        schema::{
+            ArchiveSessionRequest, DeleteSessionRequest, InitializeResponse, ListSessionsRequest,
+            LoadSessionRequest, NewSessionRequest, SessionArchiveFilter, SessionId,
+            SessionNotification, SessionOptionsRequest, SessionUpdate,
+        },
+    },
+};
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use t2code_harness::{
+    Harness, HarnessThread, ModelCatalog, ModelSettings, RunEvent, RunHandle, RunOutcome,
+    RunRequest, ThreadMessage,
+};
+use tokio::{sync::mpsc, time::timeout};
+use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+use connection::TestTransportFactory;
+use connection::{
+    REQUEST_TIMEOUT, build_transport, close_session_if_supported, initialize_connection,
+    resolve_cwd,
+};
+use error::is_not_found;
+use models::{active_thread_model_info, apply_model_settings, catalog_from_config_options};
+use transcript::UpdateReducer;
+
+/// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
+#[derive(Clone)]
+pub struct AcpHarness {
+    id: &'static str,
+    display_name: &'static str,
+    config: AcpAgentConfig,
+    #[cfg(test)]
+    test_transport: Option<TestTransportFactory>,
+}
+
+impl fmt::Debug for AcpHarness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcpHarness")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl AcpHarness {
+    /// Creates an ACP harness targeting the given agent executable or command name.
+    #[must_use]
+    pub fn new(command: impl Into<PathBuf>) -> Self {
+        Self::from_config(AcpAgentConfig::new(command))
+    }
+
+    /// Creates an ACP harness from an existing `AcpAgentConfig`.
+    #[must_use]
+    pub fn from_config(config: AcpAgentConfig) -> Self {
+        Self {
+            id: "acp",
+            display_name: "ACP",
+            config,
+            #[cfg(test)]
+            test_transport: None,
+        }
+    }
+
+    /// Sets the stable harness identifier used for persisted app state.
+    #[must_use]
+    pub fn with_id(mut self, id: &'static str) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Sets the human-readable harness name displayed in the UI.
+    #[must_use]
+    pub fn with_display_name(mut self, display_name: &'static str) -> Self {
+        self.display_name = display_name;
+        self
+    }
+
+    /// Sets both the identifier and display name.
+    #[must_use]
+    pub fn identity(mut self, id: &'static str, display_name: &'static str) -> Self {
+        self.id = id;
+        self.display_name = display_name;
+        self
+    }
+
+    /// Appends one command-line argument passed to the ACP agent executable.
+    #[must_use]
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.config = self.config.arg(arg);
+        self
+    }
+
+    /// Appends command-line arguments passed to the ACP agent executable.
+    #[must_use]
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.config = self.config.args(args);
+        self
+    }
+
+    /// Sets an environment variable for the spawned ACP agent process.
+    #[must_use]
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.config = self.config.env(name, value);
+        self
+    }
+
+    /// Sets multiple environment variables for the spawned ACP agent process.
+    #[must_use]
+    pub fn envs<I, K, V>(mut self, envs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.config = self.config.envs(envs);
+        self
+    }
+
+    /// Returns the subprocess configuration used to spawn the ACP agent.
+    #[must_use]
+    pub fn config(&self) -> &AcpAgentConfig {
+        &self.config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_transport<F>(mut self, factory: F) -> Self
+    where
+        F: Fn() -> agent_client_protocol::DynConnectTo<Client> + Send + Sync + 'static,
+    {
+        self.test_transport = Some(Arc::new(factory));
+        self
+    }
+
+    fn transport(&self) -> agent_client_protocol::DynConnectTo<Client> {
+        #[cfg(test)]
+        let transport = build_transport(&self.config, self.test_transport.as_ref());
+        #[cfg(not(test))]
+        let transport = build_transport(&self.config);
+        transport
+    }
+
+    async fn with_connection<T, F, Fut>(&self, op: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(ConnectionTo<Agent>, InitializeResponse) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T>> + Send,
+    {
+        let display_name = self.display_name;
+        let transport = self.transport();
+        let outcome = Arc::new(Mutex::new(None::<Result<T>>));
+        let outcome_slot = Arc::clone(&outcome);
+
+        let connection_result = Client
+            .v1()
+            .name("t2code")
+            .connect_with(transport, async move |connection| {
+                let result = async {
+                    let initialize = initialize_connection(&connection, display_name).await?;
+                    op(connection, initialize).await
+                }
+                .await;
+                *outcome_slot.lock().expect("outcome lock poisoned") = Some(result);
+                Ok(())
+            })
+            .await;
+
+        if let Some(result) = outcome.lock().expect("outcome lock poisoned").take() {
+            return result;
+        }
+        Err(connection_result
+            .err()
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("{display_name} closed without returning a result")))
+    }
+}
+
+#[async_trait]
+impl Harness for AcpHarness {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn display_name(&self) -> &'static str {
+        self.display_name
+    }
+
+    async fn list_threads(&self, _working_dir: &Path) -> Result<Vec<HarnessThread>> {
+        let display_name = self.display_name;
+        self.with_connection(move |connection, initialize| async move {
+            if initialize
+                .agent_capabilities
+                .session_capabilities
+                .list
+                .is_none()
+            {
+                return Ok(Vec::new());
+            }
+
+            let exclude_archived = initialize
+                .agent_capabilities
+                .session_capabilities
+                .archive
+                .is_some();
+            let mut threads = Vec::new();
+            let mut cursor = None;
+            let mut seen_cursors = HashSet::new();
+
+            loop {
+                let mut request = ListSessionsRequest::new().cursor(cursor);
+                if exclude_archived {
+                    request = request.archived(SessionArchiveFilter::Exclude);
+                }
+
+                let page = timeout(
+                    REQUEST_TIMEOUT,
+                    connection.send_request(request).block_task(),
+                )
+                .await
+                .with_context(|| format!("{display_name} session listing timed out"))?
+                .with_context(|| format!("could not list {display_name} sessions"))?;
+
+                threads.extend(page.sessions.into_iter().map(|info| HarnessThread {
+                    id: info.session_id.to_string(),
+                    name: info.title.filter(|title| !title.trim().is_empty()),
+                    preview: String::new(),
+                    working_dir: (!info.cwd.as_os_str().is_empty()).then_some(info.cwd),
+                    model: "unknown".to_owned(),
+                    reasoning_effort: "default".to_owned(),
+                }));
+
+                match page.next_cursor {
+                    Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
+                        cursor = Some(next_cursor);
+                    }
+                    Some(_) => {
+                        bail!("{display_name} returned a repeated session-list cursor");
+                    }
+                    None => break,
+                }
+            }
+
+            Ok(threads)
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
+    }
+
+    async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog> {
+        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let display_name = self.display_name;
+
+        self.with_connection(move |connection, initialize| async move {
+            let config_options = if initialize
+                .agent_capabilities
+                .session_capabilities
+                .options
+                .is_some()
+            {
+                timeout(
+                    REQUEST_TIMEOUT,
+                    connection
+                        .send_request(SessionOptionsRequest::new(cwd))
+                        .block_task(),
+                )
+                .await
+                .with_context(|| format!("{display_name} session options timed out"))?
+                .with_context(|| format!("could not fetch {display_name} session options"))?
+                .config_options
+                .unwrap_or_default()
+            } else {
+                let response = timeout(
+                    REQUEST_TIMEOUT,
+                    connection
+                        .send_request(NewSessionRequest::new(cwd))
+                        .block_task(),
+                )
+                .await
+                .with_context(|| format!("{display_name} model discovery timed out"))?
+                .with_context(|| format!("could not query {display_name} models"))?;
+                let options = response.config_options.unwrap_or_default();
+                close_session_if_supported(&connection, &initialize, response.session_id).await;
+                options
+            };
+
+            Ok(catalog_from_config_options(&config_options))
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
+    }
+
+    async fn create_thread(
+        &self,
+        working_dir: &Path,
+        settings: &ModelSettings,
+    ) -> Result<HarnessThread> {
+        let original_working_dir = working_dir.to_path_buf();
+        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let settings = settings.clone();
+        let display_name = self.display_name;
+
+        self.with_connection(move |connection, initialize| async move {
+            let response = timeout(
+                REQUEST_TIMEOUT,
+                connection
+                    .send_request(NewSessionRequest::new(cwd))
+                    .block_task(),
+            )
+            .await
+            .with_context(|| format!("{display_name} session creation timed out"))?
+            .with_context(|| format!("could not create {display_name} session"))?;
+
+            let session_id = response.session_id;
+            let config_options = apply_model_settings(
+                &connection,
+                &session_id,
+                response.config_options.unwrap_or_default(),
+                &settings,
+            )
+            .await?;
+
+            let (model, reasoning_effort) = active_thread_model_info(&config_options, &settings);
+            close_session_if_supported(&connection, &initialize, session_id.clone()).await;
+
+            Ok(HarnessThread {
+                id: session_id.to_string(),
+                name: None,
+                preview: String::new(),
+                working_dir: Some(original_working_dir),
+                model,
+                reasoning_effort,
+            })
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
+    }
+
+    async fn delete_thread(&self, _working_dir: &Path, thread_id: &str) -> Result<()> {
+        let session_id = SessionId::new(thread_id.to_owned());
+        let display_name = self.display_name;
+
+        self.with_connection(move |connection, initialize| async move {
+            let caps = &initialize.agent_capabilities.session_capabilities;
+            let result = if caps.delete.is_some() {
+                timeout(
+                    REQUEST_TIMEOUT,
+                    connection
+                        .send_request(DeleteSessionRequest::new(session_id))
+                        .block_task(),
+                )
+                .await
+                .with_context(|| format!("{display_name} session deletion timed out"))?
+                .map(|_| ())
+            } else if caps.archive.is_some() {
+                timeout(
+                    REQUEST_TIMEOUT,
+                    connection
+                        .send_request(ArchiveSessionRequest::new(session_id))
+                        .block_task(),
+                )
+                .await
+                .with_context(|| format!("{display_name} session archiving timed out"))?
+                .map(|_| ())
+            } else {
+                bail!("{display_name} does not support deleting sessions");
+            };
+
+            match result {
+                Ok(()) => Ok(()),
+                Err(error) if is_not_found(&error) => Ok(()),
+                Err(error) => {
+                    Err(error).with_context(|| format!("could not delete {display_name} session"))
+                }
+            }
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
+    }
+
+    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
+        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let target_session_id = SessionId::new(thread_id.to_owned());
+        let display_name = self.display_name;
+        let transport = self.transport();
+
+        let replayed = Arc::new(Mutex::new(Vec::<SessionUpdate>::new()));
+        let replayed_handler = Arc::clone(&replayed);
+        let filter_session_id = target_session_id.clone();
+
+        let outcome = Arc::new(Mutex::new(None::<Result<Vec<ThreadMessage>>>));
+        let outcome_slot = Arc::clone(&outcome);
+
+        let connection_result = Client
+            .v1()
+            .name("t2code")
+            .on_receive_notification(
+                async move |notification: SessionNotification, _cx| {
+                    if notification.session_id == filter_session_id {
+                        replayed_handler
+                            .lock()
+                            .expect("replay lock poisoned")
+                            .push(notification.update);
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, async move |connection| {
+                let result = async {
+                    let initialize = initialize_connection(&connection, display_name).await?;
+                    if !initialize.agent_capabilities.load_session {
+                        if initialize
+                            .agent_capabilities
+                            .session_capabilities
+                            .resume
+                            .is_some()
+                        {
+                            return Ok(Vec::new());
+                        }
+                        bail!("{display_name} does not support loading session history");
+                    }
+
+                    timeout(
+                        REQUEST_TIMEOUT,
+                        connection
+                            .send_request(LoadSessionRequest::new(target_session_id.clone(), cwd))
+                            .block_task(),
+                    )
+                    .await
+                    .with_context(|| format!("{display_name} session loading timed out"))?
+                    .with_context(|| format!("could not load {display_name} session"))?;
+
+                    close_session_if_supported(&connection, &initialize, target_session_id).await;
+
+                    let updates =
+                        std::mem::take(&mut *replayed.lock().expect("replay lock poisoned"));
+                    let mut reducer = UpdateReducer::default();
+                    let mut messages = Vec::new();
+                    for update in updates {
+                        reducer.apply_replay(update, &mut messages);
+                    }
+                    Ok(messages)
+                }
+                .await;
+                *outcome_slot.lock().expect("outcome lock poisoned") = Some(result);
+                Ok(())
+            })
+            .await;
+
+        let result = if let Some(result) = outcome.lock().expect("outcome lock poisoned").take() {
+            result
+        } else {
+            Err(connection_result
+                .err()
+                .map(anyhow::Error::from)
+                .unwrap_or_else(|| {
+                    anyhow::anyhow!("{display_name} closed while loading session history")
+                }))
+        };
+
+        result.map_err(|error| error::normalize(error).into())
+    }
+
+    async fn start(&self, request: RunRequest) -> Result<RunHandle> {
+        let (event_tx, event_rx) = mpsc::channel(128);
+        let (approval_tx, approval_rx) = mpsc::channel(8);
+        let (follow_up_tx, follow_up_rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let transport = self.transport();
+        let display_name = self.display_name;
+
+        tokio::spawn(async move {
+            let result = run::run_prompt(
+                transport,
+                display_name,
+                request,
+                &event_tx,
+                approval_rx,
+                follow_up_rx,
+                &run_cancel,
+            )
+            .await;
+            let outcome = match result {
+                Ok(()) => RunOutcome::Succeeded,
+                Err(_) if run_cancel.is_cancelled() => RunOutcome::Cancelled,
+                Err(error) => RunOutcome::Failed(error::normalize(error)),
+            };
+            let _ = event_tx.send(RunEvent::Finished(outcome)).await;
+        });
+
+        Ok(RunHandle::new(event_rx, cancel, approval_tx, follow_up_tx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::{
+        Channel, DynConnectTo, Error, ErrorCode,
+        schema::ProtocolVersion,
+        v1::schema::{
+            AgentCapabilities, ArchiveSessionResponse, CancelNotification, CloseSessionRequest,
+            CloseSessionResponse, ContentBlock, ContentChunk, DeleteSessionResponse, Diff,
+            InitializeRequest, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
+            PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
+            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+            ResumeSessionRequest, ResumeSessionResponse, SessionArchiveCapabilities,
+            SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigSelectOption, SessionDeleteCapabilities,
+            SessionInfo, SessionListCapabilities, SessionOptionsCapabilities,
+            SessionOptionsResponse, SessionResumeCapabilities, SetSessionConfigOptionRequest,
+            SetSessionConfigOptionResponse, StopReason, TextContent, ToolCall, ToolCallContent,
+            ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        },
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use t2code_harness::{
+        ActivityStatus, AgentActivityKind, AgentStatus, ApprovalDecision, FileChangeKind,
+        HarnessError, ThreadMessageContent,
+    };
+
+    fn sample_config_options(model: &str, effort: &str) -> Vec<SessionConfigOption> {
+        vec![
+            SessionConfigOption::select(
+                "model",
+                "Model",
+                model.to_owned(),
+                vec![
+                    SessionConfigSelectOption::new("model-a", "Model A"),
+                    SessionConfigSelectOption::new("model-b", "Model B"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Model),
+            SessionConfigOption::select(
+                "reasoning_effort",
+                "Reasoning effort",
+                effort.to_owned(),
+                vec![
+                    SessionConfigSelectOption::new("low", "Low").description("Fast"),
+                    SessionConfigSelectOption::new("high", "High").description("Thorough"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        ]
+    }
+
+    #[derive(Clone, Default)]
+    struct MockAgentState {
+        supports_list: bool,
+        supports_options: bool,
+        supports_delete: bool,
+        supports_archive: bool,
+        supports_load: bool,
+        supports_resume: bool,
+        supports_close: bool,
+        supports_images: bool,
+        repeat_list_cursor: bool,
+        resume_not_found: bool,
+        delete_not_found: bool,
+        request_permission: bool,
+        block_prompt_until_cancel: bool,
+        set_config_calls: Arc<Mutex<Vec<(String, String)>>>,
+        deleted_sessions: Arc<Mutex<Vec<String>>>,
+        archived_sessions: Arc<Mutex<Vec<String>>>,
+        closed_sessions: Arc<Mutex<Vec<String>>>,
+        permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
+        cancelled: Arc<AtomicBool>,
+        prompt_count: Arc<AtomicUsize>,
+    }
+
+    impl MockAgentState {
+        fn full() -> Self {
+            Self {
+                supports_list: true,
+                supports_options: true,
+                supports_delete: true,
+                supports_archive: true,
+                supports_load: true,
+                supports_resume: true,
+                supports_close: true,
+                supports_images: true,
+                ..Self::default()
+            }
+        }
+
+        fn harness(&self) -> AcpHarness {
+            let state = self.clone();
+            AcpHarness::new("mock-acp")
+                .identity("mock", "MockACP")
+                .with_transport(move || spawn_mock_agent(state.clone()))
+        }
+    }
+
+    fn spawn_mock_agent(state: MockAgentState) -> DynConnectTo<Client> {
+        let (client_channel, agent_channel) = Channel::duplex();
+        tokio::spawn(async move {
+            let current_model = Arc::new(Mutex::new("model-a".to_owned()));
+            let current_effort = Arc::new(Mutex::new("low".to_owned()));
+            let cancel_notify = Arc::new(tokio::sync::Notify::new());
+
+            let init_state = state.clone();
+            let list_state = state.clone();
+            let options_state = state.clone();
+            let new_model = Arc::clone(&current_model);
+            let new_effort = Arc::clone(&current_effort);
+            let set_state = state.clone();
+            let set_model = Arc::clone(&current_model);
+            let set_effort = Arc::clone(&current_effort);
+            let delete_state = state.clone();
+            let archive_state = state.clone();
+            let close_state = state.clone();
+            let resume_state = state.clone();
+            let resume_model = Arc::clone(&current_model);
+            let resume_effort = Arc::clone(&current_effort);
+            let load_model = Arc::clone(&current_model);
+            let load_effort = Arc::clone(&current_effort);
+            let prompt_state = state.clone();
+            let prompt_cancel = Arc::clone(&cancel_notify);
+            let cancel_state = state.clone();
+            let cancel_trigger = Arc::clone(&cancel_notify);
+
+            let _ = Agent
+                .v1()
+                .on_receive_request(
+                    async move |_req: InitializeRequest, responder, _cx| {
+                        let mut session_caps = SessionCapabilities::new();
+                        if init_state.supports_list {
+                            session_caps = session_caps.list(SessionListCapabilities::new());
+                        }
+                        if init_state.supports_options {
+                            session_caps = session_caps.options(SessionOptionsCapabilities::new());
+                        }
+                        if init_state.supports_delete {
+                            session_caps = session_caps.delete(SessionDeleteCapabilities::new());
+                        }
+                        if init_state.supports_archive {
+                            session_caps = session_caps.archive(SessionArchiveCapabilities::new());
+                        }
+                        if init_state.supports_resume {
+                            session_caps = session_caps.resume(SessionResumeCapabilities::new());
+                        }
+                        if init_state.supports_close {
+                            session_caps = session_caps.close(SessionCloseCapabilities::new());
+                        }
+                        let caps = AgentCapabilities::new()
+                            .load_session(init_state.supports_load)
+                            .prompt_capabilities(
+                                PromptCapabilities::new().image(init_state.supports_images),
+                            )
+                            .session_capabilities(session_caps);
+                        responder.respond(
+                            InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ListSessionsRequest, responder, _cx| {
+                        if req.cursor.is_none() {
+                            let response = ListSessionsResponse::new(vec![
+                                SessionInfo::new("sess-1", "/work/alpha").title("First chat"),
+                            ])
+                            .next_cursor("page-2");
+                            responder.respond(response)
+                        } else if list_state.repeat_list_cursor {
+                            responder.respond(
+                                ListSessionsResponse::new(Vec::new()).next_cursor("page-2"),
+                            )
+                        } else {
+                            responder.respond(ListSessionsResponse::new(vec![SessionInfo::new(
+                                "sess-2",
+                                "/work/beta",
+                            )]))
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: SessionOptionsRequest, responder, _cx| {
+                        let _ = &options_state;
+                        responder.respond(
+                            SessionOptionsResponse::new()
+                                .config_options(sample_config_options("model-a", "low")),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest, responder, _cx| {
+                        let model = new_model.lock().unwrap().clone();
+                        let effort = new_effort.lock().unwrap().clone();
+                        responder.respond(
+                            NewSessionResponse::new("sess-new")
+                                .config_options(sample_config_options(&model, &effort)),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetSessionConfigOptionRequest, responder, _cx| {
+                        let id = req.config_id.to_string();
+                        let value = req
+                            .value
+                            .as_value_id()
+                            .map(ToString::to_string)
+                            .unwrap_or_default();
+                        set_state
+                            .set_config_calls
+                            .lock()
+                            .unwrap()
+                            .push((id.clone(), value.clone()));
+                        if id == "model" {
+                            *set_model.lock().unwrap() = value;
+                        } else if id == "reasoning_effort" {
+                            *set_effort.lock().unwrap() = value;
+                        }
+                        let model = set_model.lock().unwrap().clone();
+                        let effort = set_effort.lock().unwrap().clone();
+                        responder.respond(SetSessionConfigOptionResponse::new(
+                            sample_config_options(&model, &effort),
+                        ))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: DeleteSessionRequest, responder, _cx| {
+                        if delete_state.delete_not_found {
+                            return responder.respond_with_error(Error::new(
+                                ErrorCode::RESOURCE_NOT_FOUND,
+                                "not found",
+                            ));
+                        }
+                        delete_state
+                            .deleted_sessions
+                            .lock()
+                            .unwrap()
+                            .push(req.session_id.to_string());
+                        responder.respond(DeleteSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ArchiveSessionRequest, responder, _cx| {
+                        archive_state
+                            .archived_sessions
+                            .lock()
+                            .unwrap()
+                            .push(req.session_id.to_string());
+                        responder.respond(ArchiveSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: CloseSessionRequest, responder, _cx| {
+                        close_state
+                            .closed_sessions
+                            .lock()
+                            .unwrap()
+                            .push(req.session_id.to_string());
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ResumeSessionRequest, responder, _cx| {
+                        if resume_state.resume_not_found {
+                            return responder.respond_with_error(Error::new(
+                                ErrorCode::RESOURCE_NOT_FOUND,
+                                "session not found",
+                            ));
+                        }
+                        let _ = req;
+                        let model = resume_model.lock().unwrap().clone();
+                        let effort = resume_effort.lock().unwrap().clone();
+                        responder.respond(
+                            ResumeSessionResponse::new()
+                                .config_options(sample_config_options(&model, &effort)),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: LoadSessionRequest, responder, cx| {
+                        cx.send_notification(SessionNotification::new(
+                            req.session_id.clone(),
+                            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                                TextContent::new("Saved prompt"),
+                            ))),
+                        ))?;
+                        cx.send_notification(SessionNotification::new(
+                            req.session_id.clone(),
+                            SessionUpdate::AgentMessageChunk(
+                                ContentChunk::new(ContentBlock::Text(TextContent::new(
+                                    "Saved reply",
+                                )))
+                                .message_id("reply-1"),
+                            ),
+                        ))?;
+                        let model = load_model.lock().unwrap().clone();
+                        let effort = load_effort.lock().unwrap().clone();
+                        responder.respond(
+                            LoadSessionResponse::new()
+                                .config_options(sample_config_options(&model, &effort)),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_notification(
+                    async move |_notif: CancelNotification, _cx| {
+                        cancel_state.cancelled.store(true, Ordering::SeqCst);
+                        cancel_trigger.notify_waiters();
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest, responder, cx| {
+                        prompt_state.prompt_count.fetch_add(1, Ordering::SeqCst);
+                        let state = prompt_state.clone();
+                        let cancel_notify = Arc::clone(&prompt_cancel);
+                        let connection = cx.clone();
+                        cx.spawn(async move {
+                            connection.send_notification(SessionNotification::new(
+                                req.session_id.clone(),
+                                SessionUpdate::AgentMessageChunk(
+                                    ContentChunk::new(ContentBlock::Text(TextContent::new(
+                                        "Working on it.",
+                                    )))
+                                    .message_id("msg-1"),
+                                ),
+                            ))?;
+
+                            connection.send_notification(SessionNotification::new(
+                                req.session_id.clone(),
+                                SessionUpdate::ToolCall(
+                                    ToolCall::new("tool-1", "Run tests")
+                                        .kind(ToolKind::Execute)
+                                        .status(ToolCallStatus::InProgress)
+                                        .raw_input(json!({"command": "cargo test"})),
+                                ),
+                            ))?;
+
+                            if state.request_permission {
+                                let perm_response = connection
+                                    .send_request(RequestPermissionRequest::new(
+                                        req.session_id.clone(),
+                                        ToolCallUpdate::new("tool-1", ToolCallUpdateFields::new()),
+                                        vec![
+                                            PermissionOption::new(
+                                                "allow",
+                                                "Allow once",
+                                                PermissionOptionKind::AllowOnce,
+                                            ),
+                                            PermissionOption::new(
+                                                "deny",
+                                                "Reject once",
+                                                PermissionOptionKind::RejectOnce,
+                                            ),
+                                        ],
+                                    ))
+                                    .block_task()
+                                    .await?;
+                                state
+                                    .permission_outcomes
+                                    .lock()
+                                    .unwrap()
+                                    .push(perm_response.outcome);
+                            }
+
+                            if state.block_prompt_until_cancel {
+                                if !state.cancelled.load(Ordering::SeqCst) {
+                                    cancel_notify.notified().await;
+                                }
+                                return responder
+                                    .respond(PromptResponse::new(StopReason::Cancelled));
+                            }
+
+                            connection.send_notification(SessionNotification::new(
+                                req.session_id.clone(),
+                                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                    "tool-1",
+                                    ToolCallUpdateFields::new()
+                                        .status(ToolCallStatus::Completed)
+                                        .raw_output(json!({"output": "passed", "exitCode": 0})),
+                                )),
+                            ))?;
+                            connection.send_notification(SessionNotification::new(
+                                req.session_id.clone(),
+                                SessionUpdate::ToolCall(
+                                    ToolCall::new("edit-1", "Update lib.rs")
+                                        .kind(ToolKind::Edit)
+                                        .status(ToolCallStatus::Completed)
+                                        .content(vec![ToolCallContent::Diff(
+                                            Diff::new("src/lib.rs", "new\n").old_text("old\n"),
+                                        )]),
+                                ),
+                            ))?;
+                            responder.respond(PromptResponse::new(StopReason::EndTurn))
+                        })
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_channel)
+                .await;
+        });
+
+        DynConnectTo::new(client_channel)
+    }
+
+    #[test]
+    fn builds_agent_process_configuration() {
+        let harness = AcpHarness::new("my-agent")
+            .identity("custom", "Custom")
+            .arg("--acp")
+            .args(["--mode", "stdio"])
+            .env("AGENT_LOG", "warn");
+        assert_eq!(harness.id(), "custom");
+        assert_eq!(harness.display_name(), "Custom");
+        assert_eq!(harness.config().command(), Path::new("my-agent"));
+        assert_eq!(harness.config().arguments(), &["--acp", "--mode", "stdio"]);
+        assert_eq!(
+            harness
+                .config()
+                .environment()
+                .get("AGENT_LOG")
+                .map(String::as_str),
+            Some("warn")
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_paginated_threads_and_rejects_repeated_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = MockAgentState::full().harness();
+        let threads = harness.list_threads(dir.path()).await.unwrap();
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].id, "sess-1");
+        assert_eq!(threads[0].name.as_deref(), Some("First chat"));
+        assert_eq!(threads[0].working_dir, Some(PathBuf::from("/work/alpha")));
+        assert_eq!(threads[1].id, "sess-2");
+        assert_eq!(threads[1].name, None);
+
+        let repeated = MockAgentState {
+            repeat_list_cursor: true,
+            ..MockAgentState::full()
+        }
+        .harness();
+        assert!(repeated.list_threads(dir.path()).await.is_err());
+
+        let no_list = MockAgentState {
+            supports_list: false,
+            ..MockAgentState::full()
+        }
+        .harness();
+        assert!(no_list.list_threads(dir.path()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lists_models_via_session_options_or_new_session_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        for supports_options in [true, false] {
+            let state = MockAgentState {
+                supports_options,
+                ..MockAgentState::full()
+            };
+            let catalog = state.harness().list_models(dir.path()).await.unwrap();
+            assert_eq!(catalog.models.len(), 2);
+            assert_eq!(catalog.default_settings.model.as_deref(), Some("model-a"));
+            assert_eq!(
+                catalog.default_settings.reasoning_effort.as_deref(),
+                Some("low")
+            );
+            if !supports_options {
+                assert_eq!(
+                    state.closed_sessions.lock().unwrap().as_slice(),
+                    &["sess-new"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn creates_thread_and_applies_selected_model_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState::full();
+        let thread = state
+            .harness()
+            .create_thread(
+                dir.path(),
+                &ModelSettings {
+                    model: Some("model-b".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(thread.id, "sess-new");
+        assert_eq!(thread.model, "Model B");
+        assert_eq!(thread.reasoning_effort, "high");
+        assert_eq!(thread.working_dir.as_deref(), Some(dir.path()));
+        assert_eq!(
+            *state.set_config_calls.lock().unwrap(),
+            vec![
+                ("model".to_owned(), "model-b".to_owned()),
+                ("reasoning_effort".to_owned(), "high".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn deletes_via_delete_or_archive_and_ignores_missing_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let delete_state = MockAgentState::full();
+        delete_state
+            .harness()
+            .delete_thread(dir.path(), "sess-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            delete_state.deleted_sessions.lock().unwrap().as_slice(),
+            &["sess-1"]
+        );
+
+        let archive_state = MockAgentState {
+            supports_delete: false,
+            supports_archive: true,
+            ..MockAgentState::full()
+        };
+        archive_state
+            .harness()
+            .delete_thread(dir.path(), "sess-2")
+            .await
+            .unwrap();
+        assert_eq!(
+            archive_state.archived_sessions.lock().unwrap().as_slice(),
+            &["sess-2"]
+        );
+
+        let missing_state = MockAgentState {
+            delete_not_found: true,
+            ..MockAgentState::full()
+        };
+        missing_state
+            .harness()
+            .delete_thread(dir.path(), "missing")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn loads_replayed_thread_history_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = MockAgentState::full().harness();
+        let messages = harness.load_thread(dir.path(), "sess-1").await.unwrap();
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[0].content,
+            ThreadMessageContent::User {
+                text: "Saved prompt".to_owned(),
+                images: Vec::new(),
+            }
+        );
+        assert_eq!(
+            messages[1].content,
+            ThreadMessageContent::Assistant {
+                text: "Saved reply".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn runs_prompt_through_streaming_approvals_file_changes_and_follow_up_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_permission: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let mut handle = harness
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "Run tests".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings {
+                    model: Some("model-b".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                },
+            })
+            .await
+            .unwrap();
+
+        handle
+            .queue_follow_up("fu-1".to_owned(), "One more thing".to_owned(), Vec::new())
+            .unwrap();
+
+        let mut events = Vec::new();
+        while let Some(event) = handle.next_event().await {
+            if let RunEvent::ApprovalRequired(request) = &event {
+                assert_eq!(request.description, "$ cargo test");
+                handle
+                    .respond(request.id.clone(), ApprovalDecision::Allow)
+                    .await
+                    .unwrap();
+            }
+            events.push(event);
+        }
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Status(AgentStatus::Starting)))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Status(AgentStatus::Working)))
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::AssistantTextDelta { item_id, delta }
+                if item_id.as_str() == "msg-1" && delta == "Working on it."
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::Activity { item_id, activity }
+                if item_id.as_str() == "tool-1"
+                    && activity.status == Some(ActivityStatus::Completed)
+                    && matches!(
+                        &activity.kind,
+                        AgentActivityKind::CommandExecution {
+                            command,
+                            output: Some(output),
+                            exit_code: Some(0),
+                            ..
+                        } if command == "cargo test" && output == "passed"
+                    )
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::Activity { item_id, activity }
+                if item_id.as_str() == "edit-1:file:src/lib.rs"
+                    && matches!(
+                        &activity.kind,
+                        AgentActivityKind::FileChange { change }
+                            if change.kind == FileChangeKind::Modified && change.diff == "-old\n+new"
+                    )
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::FollowUpRejected { id, error: HarnessError::Other(_) } if id == "fu-1"
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished(RunOutcome::Succeeded))
+        ));
+        assert_eq!(state.permission_outcomes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_new_session_when_resume_reports_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            resume_not_found: true,
+            ..MockAgentState::full()
+        };
+        let mut handle = state
+            .harness()
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "turnless-thread".to_owned(),
+                prompt: "Hello".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+
+        let mut events = Vec::new();
+        while let Some(event) = handle.next_event().await {
+            events.push(event);
+        }
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::ThreadIdChanged(id) if id == "sess-new"
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished(RunOutcome::Succeeded))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancels_active_turn_and_pending_permission_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_permission: true,
+            block_prompt_until_cancel: true,
+            ..MockAgentState::full()
+        };
+        let mut handle = state
+            .harness()
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "Long task".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+
+        let mut finished = None;
+        while let Some(event) = handle.next_event().await {
+            if matches!(event, RunEvent::ApprovalRequired(_)) {
+                handle.cancel();
+            }
+            if let RunEvent::Finished(outcome) = event {
+                finished = Some(outcome);
+            }
+        }
+
+        assert_eq!(finished, Some(RunOutcome::Cancelled));
+        assert!(state.cancelled.load(Ordering::SeqCst));
+        assert_eq!(
+            state.permission_outcomes.lock().unwrap().as_slice(),
+            &[RequestPermissionOutcome::Cancelled]
+        );
+    }
+
+    #[tokio::test]
+    async fn ignores_replayed_history_when_starting_via_load_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            supports_resume: false,
+            supports_load: true,
+            ..MockAgentState::full()
+        };
+        let mut handle = state
+            .harness()
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "Continue".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+
+        let mut events = Vec::new();
+        while let Some(event) = handle.next_event().await {
+            events.push(event);
+        }
+
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            RunEvent::AssistantTextDelta { delta, .. } if delta.contains("Saved reply")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::AssistantTextDelta { delta, .. } if delta == "Working on it."
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished(RunOutcome::Succeeded))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_image_prompts_when_agent_does_not_advertise_image_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            supports_images: false,
+            ..MockAgentState::full()
+        };
+        let mut handle = state
+            .harness()
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "Inspect".to_owned(),
+                images: vec![t2code_harness::PromptImage {
+                    mime_type: "image/png".to_owned(),
+                    data: b"png".to_vec().into(),
+                }],
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+
+        let mut finished = None;
+        while let Some(event) = handle.next_event().await {
+            if let RunEvent::Finished(outcome) = event {
+                finished = Some(outcome);
+            }
+        }
+
+        assert!(matches!(
+            finished,
+            Some(RunOutcome::Failed(HarnessError::Other(message)))
+                if message.contains("does not support image inputs")
+        ));
+        assert_eq!(state.prompt_count.load(Ordering::SeqCst), 0);
+    }
+}
