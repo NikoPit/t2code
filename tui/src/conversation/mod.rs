@@ -1267,7 +1267,7 @@ mod tests {
         let working_dir = Path::new("workspace").join("t2code");
         let thread = HarnessThread {
             id: "thread-1".to_owned(),
-            harness_id: "codex".to_owned(),
+            harness_id: t2code_harness::HarnessId::from("codex"),
             name: Some("New thread".to_owned()),
             preview: String::new(),
             working_dir: None,

@@ -3,10 +3,11 @@ use std::{collections::HashSet, future::Future, path::PathBuf, time::Duration};
 use crate::conversation::ThreadSession;
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
-use t2code_harness::{HarnessSet, HarnessThread};
+use t2code_harness::{HarnessId, HarnessSet, HarnessThread};
 
+/// Result of listing threads for a single harness.
 pub struct HarnessThreadListResult {
-    pub harness_id: String,
+    pub harness_id: HarnessId,
     pub display_name: String,
     pub result: Result<Vec<HarnessThread>>,
 }
@@ -105,13 +106,18 @@ impl crate::App {
         self.threads.status = Some(ThreadStatus::info("Loading threads"));
     }
 
+    /// Lists threads from every harness in `harnesses` and reconciles the results with open
+    /// sessions.
+    ///
+    /// Returns `true` if at least one harness succeeded and the thread list was updated, or
+    /// `false` if every harness failed and the existing list was kept unchanged.
     pub async fn refresh_threads(&mut self, harnesses: &(impl HarnessSet + ?Sized)) -> bool {
         self.mark_threads_loading();
         let working_dir = self.working_dir.clone();
         let results = join_all(harnesses.harnesses().into_iter().map(|harness| {
             let working_dir = working_dir.clone();
             async move {
-                let harness_id = harness.id().to_owned();
+                let harness_id = HarnessId::from(harness.id());
                 let display_name = harness.display_name().to_owned();
                 let result = harness.list_threads(&working_dir).await.map(|mut threads| {
                     for thread in &mut threads {
@@ -127,14 +133,15 @@ impl crate::App {
             }
         }))
         .await;
-        self.apply_harness_thread_refresh_results(results)
+        self.apply_thread_refresh_results(results)
     }
 
     /// Applies per-harness thread listings and reconciles them with open sessions.
-    pub fn apply_harness_thread_refresh_results(
-        &mut self,
-        results: Vec<HarnessThreadListResult>,
-    ) -> bool {
+    ///
+    /// Returns `true` if at least one harness succeeded (updating the thread list while
+    /// preserving previously listed threads for any harnesses that failed), or `false` if all
+    /// harnesses failed and the list was left unchanged.
+    pub fn apply_thread_refresh_results(&mut self, results: Vec<HarnessThreadListResult>) -> bool {
         let total = results.len();
         let mut succeeded_ids = HashSet::new();
         let mut items = Vec::new();
@@ -182,7 +189,7 @@ impl crate::App {
             .collect::<Vec<_>>();
         items.extend(preserved);
 
-        self.reconcile_refreshed_threads(items, Some(&succeeded_ids));
+        self.reconcile_refreshed_threads(items, &succeeded_ids);
         self.threads.status = if errors.is_empty() {
             None
         } else {
@@ -194,35 +201,17 @@ impl crate::App {
         true
     }
 
-    /// Applies a thread listing and reconciles it with open sessions.
-    pub fn apply_thread_refresh_result(&mut self, result: Result<Vec<HarnessThread>>) -> bool {
-        match result {
-            Ok(items) => {
-                self.reconcile_refreshed_threads(items, None);
-                self.threads.status = None;
-                true
-            }
-            Err(error) => {
-                self.threads.status = Some(ThreadStatus::error(format!(
-                    "Could not load threads: {error:#}"
-                )));
-                false
-            }
-        }
-    }
-
     fn reconcile_refreshed_threads(
         &mut self,
         mut items: Vec<HarnessThread>,
-        succeeded_harnesses: Option<&HashSet<String>>,
+        succeeded_harnesses: &HashSet<HarnessId>,
     ) {
         let mut pending = Vec::new();
         for (session_id, session) in self.conversation.sessions_mut() {
             let Some(current) = &session.current_thread else {
                 continue;
             };
-            let harness_refreshed =
-                succeeded_harnesses.is_none_or(|ids| ids.contains(&current.harness_id));
+            let harness_refreshed = succeeded_harnesses.contains(&current.harness_id);
             if !harness_refreshed {
                 if session.pending_listing
                     && !items.iter().any(|thread| session.matches_thread(thread))
@@ -308,14 +297,14 @@ impl crate::App {
         self.mark_thread_creation_pending();
         let working_dir = self.working_dir.clone();
         let settings = self.new_thread_settings.clone();
-        let harness = harnesses.resolve_harness(self.new_thread_harness_id.as_deref());
+        let harness = harnesses.resolve_harness(self.new_thread_harness_id.as_ref());
         let use_worktree = self.worktree_mode() == crate::WorktreeMode::On;
         async move {
             let harness = harness?;
             if !use_worktree {
                 let mut thread = harness.create_thread(&working_dir, &settings).await?;
                 if thread.harness_id.is_empty() {
-                    thread.harness_id = harness.id().to_owned();
+                    thread.harness_id = HarnessId::from(harness.id());
                 }
                 return Ok(thread);
             }
@@ -331,7 +320,7 @@ impl crate::App {
                 })?;
             thread.working_dir = Some(working_dir);
             if thread.harness_id.is_empty() {
-                thread.harness_id = harness.id().to_owned();
+                thread.harness_id = HarnessId::from(harness.id());
             }
             Ok(thread)
         }
@@ -540,13 +529,21 @@ mod tests {
     fn thread(id: &str, working_dir: &str) -> HarnessThread {
         HarnessThread {
             id: id.to_owned(),
-            harness_id: "test".to_owned(),
+            harness_id: HarnessId::from("test"),
             name: None,
             preview: String::new(),
             working_dir: Some(PathBuf::from(working_dir)),
             model: "unknown".to_owned(),
             reasoning_effort: "default".to_owned(),
         }
+    }
+
+    fn test_refresh_result(result: Result<Vec<HarnessThread>>) -> Vec<HarnessThreadListResult> {
+        vec![HarnessThreadListResult {
+            harness_id: HarnessId::from("test"),
+            display_name: "Test".to_owned(),
+            result,
+        }]
     }
 
     #[tokio::test]
@@ -719,7 +716,7 @@ mod tests {
         let mut listed = app.threads.items[0].clone();
         listed.name = Some("Backend title".to_owned());
         listed.preview = "Backend preview".to_owned();
-        assert!(app.apply_thread_refresh_result(Ok(vec![listed.clone()])));
+        assert!(app.apply_thread_refresh_results(test_refresh_result(Ok(vec![listed.clone()]))));
         assert_eq!(app.threads.items, [listed.clone()]);
         assert_eq!(
             app.conversation
@@ -745,7 +742,7 @@ mod tests {
 
         let mut refreshed = thread("thread-1", "workspace");
         refreshed.name = Some("Saved title".to_owned());
-        assert!(app.apply_thread_refresh_result(Ok(vec![refreshed])));
+        assert!(app.apply_thread_refresh_results(test_refresh_result(Ok(vec![refreshed]))));
 
         let current = app
             .conversation
@@ -770,7 +767,10 @@ mod tests {
         let other_directory = thread("turnless-thread", "other-workspace");
         app.open_created_thread(original.clone());
         let session_id = app.conversation.focused_id().unwrap();
-        app.apply_thread_refresh_result(Ok(vec![original.clone(), other_directory.clone()]));
+        app.apply_thread_refresh_results(test_refresh_result(Ok(vec![
+            original.clone(),
+            other_directory.clone(),
+        ])));
 
         // The event can arrive after the user focuses a different conversation.
         app.conversation.open(other_directory.clone(), Vec::new());
@@ -788,12 +788,15 @@ mod tests {
             [replacement.clone(), other_directory.clone()]
         );
 
-        app.apply_thread_refresh_result(Ok(vec![original.clone(), other_directory.clone()]));
+        app.apply_thread_refresh_results(test_refresh_result(Ok(vec![
+            original.clone(),
+            other_directory.clone(),
+        ])));
         assert_eq!(
             app.threads.items,
             [replacement.clone(), other_directory.clone()]
         );
-        app.apply_thread_refresh_result(Ok(vec![other_directory.clone()]));
+        app.apply_thread_refresh_results(test_refresh_result(Ok(vec![other_directory.clone()])));
         assert_eq!(
             app.threads.items,
             [replacement.clone(), other_directory.clone()]
@@ -803,13 +806,13 @@ mod tests {
             name: Some("Saved title".to_owned()),
             ..replacement
         };
-        app.apply_thread_refresh_result(Ok(vec![
+        app.apply_thread_refresh_results(test_refresh_result(Ok(vec![
             original,
             listed.clone(),
             other_directory.clone(),
-        ]));
+        ])));
         assert_eq!(app.threads.items, [listed.clone(), other_directory.clone()]);
-        app.apply_thread_refresh_result(Ok(vec![other_directory]));
+        app.apply_thread_refresh_results(test_refresh_result(Ok(vec![other_directory])));
         assert!(
             !app.threads
                 .items
@@ -830,10 +833,12 @@ mod tests {
         let expected = vec![third, first, second];
 
         for _ in 0..2 {
-            app.apply_thread_refresh_result(Ok(Vec::new()));
+            app.apply_thread_refresh_results(test_refresh_result(Ok(Vec::new())));
             assert_eq!(app.threads.items, expected);
         }
-        assert!(!app.apply_thread_refresh_result(Err(anyhow::anyhow!("offline"))));
+        assert!(
+            !app.apply_thread_refresh_results(test_refresh_result(Err(anyhow::anyhow!("offline"))))
+        );
         assert_eq!(app.threads.items, expected);
     }
 
@@ -998,7 +1003,7 @@ mod tests {
             harness_display_name: Some("Codex"),
             listed_threads: Some(vec![HarnessThread {
                 id: "shared-id".to_owned(),
-                harness_id: "codex".to_owned(),
+                harness_id: HarnessId::from("codex"),
                 name: Some("Codex thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
@@ -1007,7 +1012,7 @@ mod tests {
             }]),
             created_thread: Some(HarnessThread {
                 id: "codex-new".to_owned(),
-                harness_id: "codex".to_owned(),
+                harness_id: HarnessId::from("codex"),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
@@ -1021,7 +1026,7 @@ mod tests {
             harness_display_name: Some("Antigravity"),
             listed_threads: Some(vec![HarnessThread {
                 id: "shared-id".to_owned(),
-                harness_id: "antigravity".to_owned(),
+                harness_id: HarnessId::from("antigravity"),
                 name: Some("Antigravity thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
@@ -1030,7 +1035,7 @@ mod tests {
             }]),
             created_thread: Some(HarnessThread {
                 id: "agy-new".to_owned(),
-                harness_id: "antigravity".to_owned(),
+                harness_id: HarnessId::from("antigravity"),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
@@ -1048,7 +1053,7 @@ mod tests {
         assert_eq!(app.threads.items[1].harness_id, "antigravity");
 
         // Creating a thread with new_thread_harness_id = "antigravity" routes to Antigravity
-        app.set_new_thread_harness(Some("antigravity".to_owned()));
+        app.set_new_thread_harness(Some(HarnessId::from("antigravity")));
         app.create_thread(&harnesses).await.unwrap();
         assert_eq!(antigravity.created_working_dirs.lock().unwrap().len(), 1);
         assert!(codex.created_working_dirs.lock().unwrap().is_empty());
@@ -1093,14 +1098,14 @@ mod tests {
         );
 
         // Partial refresh failure keeps threads from the failing harness and reports its error
-        let partial_ok = app.apply_harness_thread_refresh_results(vec![
+        let partial_ok = app.apply_thread_refresh_results(vec![
             HarnessThreadListResult {
-                harness_id: "codex".to_owned(),
+                harness_id: HarnessId::from("codex"),
                 display_name: "Codex".to_owned(),
                 result: Ok(vec![]),
             },
             HarnessThreadListResult {
-                harness_id: "antigravity".to_owned(),
+                harness_id: HarnessId::from("antigravity"),
                 display_name: "Antigravity".to_owned(),
                 result: Err(anyhow::anyhow!("Authentication required")),
             },

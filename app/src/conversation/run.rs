@@ -116,7 +116,7 @@ impl App {
             .current_thread
             .as_ref()
             .map(|thread| thread.harness_id.clone());
-        let harness = match harnesses.resolve_harness(harness_id.as_deref()) {
+        let harness = match harnesses.resolve_harness(harness_id.as_ref()) {
             Ok(harness) => harness,
             Err(error) => {
                 if let Some(session) = self.conversation.focused_session_mut() {

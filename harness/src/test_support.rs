@@ -6,8 +6,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Harness, HarnessModel, HarnessThread, ModelCatalog, ModelSettings, ReasoningEffort, RunHandle,
-    RunRequest, ThreadMessage, ThreadMessageContent,
+    Harness, HarnessId, HarnessModel, HarnessThread, ModelCatalog, ModelSettings, ReasoningEffort,
+    RunHandle, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Default)]
@@ -42,7 +42,7 @@ impl TestHarness {
 pub fn test_thread() -> HarnessThread {
     HarnessThread {
         id: "thread-1".to_owned(),
-        harness_id: "test".to_owned(),
+        harness_id: HarnessId::from("test"),
         name: Some("Test thread".to_owned()),
         preview: "First prompt".to_owned(),
         working_dir: Some(std::env::temp_dir()),
@@ -67,7 +67,7 @@ impl Harness for TestHarness {
         }
         let deleted = self.deleted_threads.lock().unwrap();
         let default_thread = || HarnessThread {
-            harness_id: self.id().to_owned(),
+            harness_id: HarnessId::from(self.id()),
             ..test_thread()
         };
         Ok(self
@@ -77,7 +77,7 @@ impl Harness for TestHarness {
             .into_iter()
             .map(|mut thread| {
                 if thread.harness_id.is_empty() {
-                    thread.harness_id = self.id().to_owned();
+                    thread.harness_id = HarnessId::from(self.id());
                 }
                 thread
             })
@@ -124,11 +124,11 @@ impl Harness for TestHarness {
             .created_thread
             .clone()
             .unwrap_or_else(|| HarnessThread {
-                harness_id: self.id().to_owned(),
+                harness_id: HarnessId::from(self.id()),
                 ..test_thread()
             });
         if thread.harness_id.is_empty() {
-            thread.harness_id = self.id().to_owned();
+            thread.harness_id = HarnessId::from(self.id());
         }
         Ok(thread)
     }

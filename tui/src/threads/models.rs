@@ -8,18 +8,20 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use t2code_app::App;
-use t2code_harness::{HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort};
+use t2code_harness::{HarnessId, HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort};
 use unicode_width::UnicodeWidthStr;
+
+use crate::HarnessDescriptor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PickerModel {
-    pub(crate) harness_id: String,
+    pub(crate) harness_id: HarnessId,
     pub(crate) harness_name: String,
     pub(crate) model: HarnessModel,
 }
 
 pub(crate) struct HarnessCatalogResult {
-    pub(crate) harness_id: String,
+    pub(crate) harness_id: HarnessId,
     pub(crate) harness_name: String,
     pub(crate) result: anyhow::Result<ModelCatalog>,
 }
@@ -34,7 +36,7 @@ pub(crate) enum ModelPickerTarget {
     #[default]
     NewThread,
     CurrentThread {
-        harness_id: String,
+        harness_id: HarnessId,
         current_model: Option<String>,
     },
 }
@@ -60,19 +62,19 @@ pub(crate) struct ModelPickerView {
 }
 
 impl ModelPickerView {
-    fn find_model(&self, harness_id: Option<&str>, model_id: &str) -> Option<&PickerModel> {
+    fn find_model(&self, harness_id: Option<&HarnessId>, model_id: &str) -> Option<&PickerModel> {
         if let Some(harness_id) = harness_id.filter(|id| !id.is_empty())
             && let Some(entry) = self
                 .models
                 .iter()
-                .find(|entry| entry.harness_id == harness_id && entry.model.id == model_id)
+                .find(|entry| entry.harness_id == *harness_id && entry.model.id == model_id)
         {
             return Some(entry);
         }
         self.models.iter().find(|entry| entry.model.id == model_id)
     }
 
-    pub(crate) fn display_name(&self, harness_id: Option<&str>, id: &str) -> Option<&str> {
+    pub(crate) fn display_name(&self, harness_id: Option<&HarnessId>, id: &str) -> Option<&str> {
         self.find_model(harness_id, id)
             .map(|entry| entry.model.display_name.as_str())
     }
@@ -90,7 +92,7 @@ impl ModelPickerView {
 
     pub(crate) fn open(
         &mut self,
-        harness_id: Option<&str>,
+        harness_id: Option<&HarnessId>,
         settings: &ModelSettings,
         target: ModelPickerTarget,
     ) {
@@ -104,6 +106,11 @@ impl ModelPickerView {
         }
     }
 
+    /// Merges per-harness model catalog results into the picker.
+    ///
+    /// If at least one harness returns models, those models are displayed and any per-harness
+    /// failures are recorded as non-blocking notices. When `app.new_thread_settings()` has no
+    /// model yet, the first non-empty catalog initializes both the default harness and settings.
     pub(crate) fn apply_catalogs(&mut self, results: Vec<HarnessCatalogResult>, app: &mut App) {
         self.loading = false;
         let total = results.len();
@@ -153,7 +160,7 @@ impl ModelPickerView {
                         (app.new_thread_harness_id(), app.new_thread_settings())
                     }
                     ModelPickerTarget::CurrentThread { harness_id, .. } => {
-                        (Some(harness_id.as_str()), app.focused_model_settings())
+                        (Some(harness_id), app.focused_model_settings())
                     }
                 };
                 self.stage = Some(Stage::Models {
@@ -173,24 +180,10 @@ impl ModelPickerView {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn apply_catalog(
-        &mut self,
-        harness_id: &str,
-        harness_name: &str,
-        result: anyhow::Result<ModelCatalog>,
-        app: &mut App,
-    ) {
-        self.apply_catalogs(
-            vec![HarnessCatalogResult {
-                harness_id: harness_id.to_owned(),
-                harness_name: harness_name.to_owned(),
-                result,
-            }],
-            app,
-        );
-    }
-
+    /// Returns `true` if the model at `index` can be selected for the current picker target.
+    ///
+    /// All models are selectable for new threads; for an existing thread, only models belonging
+    /// to that thread's harness are enabled.
     fn is_model_enabled(&self, index: usize) -> bool {
         match &self.target {
             ModelPickerTarget::NewThread => index < self.models.len(),
@@ -203,7 +196,7 @@ impl ModelPickerView {
 
     fn initial_model_index(
         &self,
-        harness_id: Option<&str>,
+        harness_id: Option<&HarnessId>,
         settings: &ModelSettings,
     ) -> Option<usize> {
         match &self.target {
@@ -211,7 +204,7 @@ impl ModelPickerView {
                 if let Some(model_id) = settings.model.as_deref() {
                     if let Some(harness_id) = harness_id.filter(|id| !id.is_empty())
                         && let Some(index) = self.models.iter().position(|entry| {
-                            entry.harness_id == harness_id && entry.model.id == model_id
+                            entry.harness_id == *harness_id && entry.model.id == model_id
                         })
                     {
                         return Some(index);
@@ -228,7 +221,7 @@ impl ModelPickerView {
                     && let Some(index) = self
                         .models
                         .iter()
-                        .position(|entry| entry.harness_id == harness_id)
+                        .position(|entry| entry.harness_id == *harness_id)
                 {
                     return Some(index);
                 }
@@ -559,12 +552,12 @@ impl ModelPickerView {
                         (app.new_thread_harness_id(), app.new_thread_settings())
                     }
                     ModelPickerTarget::CurrentThread { harness_id, .. } => {
-                        (Some(harness_id.as_str()), app.focused_model_settings())
+                        (Some(harness_id), app.focused_model_settings())
                     }
                 };
                 let entry = &self.models[model];
                 let same_model = Some(&entry.model.id) == current.model.as_ref()
-                    && current_harness.is_none_or(|id| id == entry.harness_id);
+                    && current_harness.is_none_or(|id| *id == entry.harness_id);
                 let effort = if same_model {
                     current
                         .reasoning_effort
@@ -610,18 +603,22 @@ impl ModelPickerView {
 
     pub(super) fn footer(
         &self,
-        harness_id: Option<&str>,
+        harness_id: Option<&HarnessId>,
         settings: &ModelSettings,
-        harnesses: &[(&'static str, &'static str)],
+        harnesses: &[HarnessDescriptor],
     ) -> Line<'static> {
         let fallback_harness_name = harness_id
             .and_then(|id| {
                 harnesses
                     .iter()
-                    .find(|(hid, _)| *hid == id)
-                    .map(|(_, name)| *name)
+                    .find(|descriptor| descriptor.id == *id)
+                    .map(|descriptor| descriptor.display_name.as_str())
             })
-            .or_else(|| harnesses.first().map(|(_, name)| *name))
+            .or_else(|| {
+                harnesses
+                    .first()
+                    .map(|descriptor| descriptor.display_name.as_str())
+            })
             .unwrap_or("Unknown");
         let label = if self.loading {
             format!("{fallback_harness_name} loading models")
@@ -784,8 +781,8 @@ impl ModelPickerView {
 mod tests {
     use super::*;
     use crate::{
-        Screen, Tui,
-        test_support::{dispatch, key, mouse_scroll},
+        HarnessDescriptor, Screen, Tui,
+        test_support::{dispatch, key, mouse_scroll, test_harnesses, test_refresh_results},
     };
     use std::collections::VecDeque;
     use std::sync::Arc;
@@ -796,7 +793,11 @@ mod tests {
     use t2code_harness::{Harness, HarnessRegistry, HarnessThread, test_support::TestHarness};
 
     async fn ui_with_models(harness: &TestHarness) -> Tui {
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         let mut catalog = harness.list_models(ui.app.working_dir()).await.unwrap();
         catalog.models.push(HarnessModel {
             id: "other-model".to_owned(),
@@ -810,9 +811,14 @@ mod tests {
                 .collect(),
             default_reasoning_effort: "medium".to_owned(),
         });
-        ui.threads
-            .models
-            .apply_catalog("test", "Test", Ok(catalog), &mut ui.app);
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: Ok(catalog),
+            }],
+            &mut ui.app,
+        );
         ui
     }
 
@@ -854,7 +860,7 @@ mod tests {
             }),
             created_thread: Some(HarnessThread {
                 id: "codex-thread".to_owned(),
-                harness_id: "codex".to_owned(),
+                harness_id: HarnessId::from("codex"),
                 name: Some("Codex Thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
@@ -897,7 +903,7 @@ mod tests {
             }),
             created_thread: Some(HarnessThread {
                 id: "agy-thread".to_owned(),
-                harness_id: "antigravity".to_owned(),
+                harness_id: HarnessId::from("antigravity"),
                 name: Some("Antigravity Thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
@@ -907,20 +913,23 @@ mod tests {
             ..TestHarness::default()
         });
         let registry = HarnessRegistry::new(vec![codex.clone(), antigravity.clone()]);
-        let mut ui = Tui::new_with_harnesses(
+        let mut ui = Tui::new(
             std::env::temp_dir(),
-            vec![("codex", "Codex"), ("antigravity", "Antigravity")],
+            vec![
+                HarnessDescriptor::new("codex", "Codex"),
+                HarnessDescriptor::new("antigravity", "Antigravity"),
+            ],
             t2code_app::Config::default(),
         );
         ui.threads.models.apply_catalogs(
             vec![
                 HarnessCatalogResult {
-                    harness_id: "codex".to_owned(),
+                    harness_id: HarnessId::from("codex"),
                     harness_name: "Codex".to_owned(),
                     result: Ok(codex.model_catalog.clone().unwrap()),
                 },
                 HarnessCatalogResult {
-                    harness_id: "antigravity".to_owned(),
+                    harness_id: HarnessId::from("antigravity"),
                     harness_name: "Antigravity".to_owned(),
                     result: Ok(antigravity.model_catalog.clone().unwrap()),
                 },
@@ -935,7 +944,9 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
         ui.app
-            .apply_thread_refresh_result(Ok(vec![t2code_harness::test_support::test_thread()]));
+            .apply_thread_refresh_results(test_refresh_results(Ok(vec![
+                t2code_harness::test_support::test_thread(),
+            ])));
         ui.app
             .open_loaded_thread(t2code_harness::test_support::test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
@@ -975,7 +986,10 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
         assert!(!ui.threads.models.is_open());
-        assert_eq!(ui.app.new_thread_harness_id(), Some("antigravity"));
+        assert_eq!(
+            ui.app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("antigravity")
+        );
         assert_eq!(
             ui.app.new_thread_settings().model.as_deref(),
             Some("gemini-3-pro")
@@ -997,7 +1011,7 @@ mod tests {
         // Open an existing Antigravity thread
         let agy_thread = HarnessThread {
             id: "agy-existing".to_owned(),
-            harness_id: "antigravity".to_owned(),
+            harness_id: HarnessId::from("antigravity"),
             name: Some("Existing AGY".to_owned()),
             preview: String::new(),
             working_dir: Some(std::env::temp_dir()),
@@ -1005,7 +1019,11 @@ mod tests {
             reasoning_effort: "high".to_owned(),
         };
         ui.app
-            .apply_thread_refresh_result(Ok(vec![agy_thread.clone()]));
+            .apply_thread_refresh_results(vec![t2code_app::threads::HarnessThreadListResult {
+                harness_id: HarnessId::from("antigravity"),
+                display_name: "Antigravity".to_owned(),
+                result: Ok(vec![agy_thread.clone()]),
+            }]);
         ui.app.open_loaded_thread(agy_thread, Vec::new());
         ui.screen = Screen::Conversation;
 
@@ -1138,12 +1156,12 @@ mod tests {
         ui.threads.models.apply_catalogs(
             vec![
                 HarnessCatalogResult {
-                    harness_id: "codex".to_owned(),
+                    harness_id: HarnessId::from("codex"),
                     harness_name: "Codex".to_owned(),
                     result: Ok(codex.model_catalog.clone().unwrap()),
                 },
                 HarnessCatalogResult {
-                    harness_id: "antigravity".to_owned(),
+                    harness_id: HarnessId::from("antigravity"),
                     harness_name: "Antigravity".to_owned(),
                     result: Err(anyhow::anyhow!("Authentication required")),
                 },
@@ -1157,7 +1175,10 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
         assert!(!ui.threads.models.is_open());
-        assert_eq!(ui.app.new_thread_harness_id(), Some("codex"));
+        assert_eq!(
+            ui.app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("codex")
+        );
     }
 
     fn render(ui: &Tui, width: u16, height: u16) -> String {
@@ -1284,17 +1305,23 @@ mod tests {
     #[tokio::test]
     async fn loading_and_failed_catalogs_can_be_cancelled_and_retried() {
         let harness = TestHarness::default();
-        let mut ui = Tui::new(std::env::temp_dir(), "Test", t2code_app::Config::default());
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
         ui.threads.models.request_refresh();
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert!(harness.created_settings.lock().unwrap().is_empty());
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         assert!(render(&ui, 100, 14).contains("Loading models..."));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        ui.threads.models.apply_catalog(
-            "test",
-            "Test",
-            Err(anyhow::anyhow!("catalog unavailable")),
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: Err(anyhow::anyhow!("catalog unavailable")),
+            }],
             &mut ui.app,
         );
         let text = render(&ui, 100, 14);
@@ -1305,10 +1332,12 @@ mod tests {
         assert!(ui.threads.models.refresh_requested);
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(!ui.threads.models.is_open());
-        ui.threads.models.apply_catalog(
-            "test",
-            "Test",
-            harness.list_models(ui.app.working_dir()).await,
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: harness.list_models(ui.app.working_dir()).await,
+            }],
             &mut ui.app,
         );
         assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
@@ -1520,7 +1549,7 @@ mod tests {
         let harness = TestHarness::with_identity("codex", "Codex");
         let mut ui = ui_with_models(&harness).await;
         for entry in &mut ui.threads.models.models {
-            entry.harness_id = "codex".to_owned();
+            entry.harness_id = HarnessId::from("codex");
             entry.harness_name = "Codex".to_owned();
         }
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;

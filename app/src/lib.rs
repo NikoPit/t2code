@@ -11,14 +11,14 @@ pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
-use t2code_harness::{HarnessSet, ModelSettings};
+use t2code_harness::{HarnessId, HarnessSet, ModelSettings};
 
 pub struct App {
     working_dir: PathBuf,
     threads: threads::Threads,
     conversation: conversation::Conversation,
     worktree_settings: worktrees::WorktreeSettings,
-    new_thread_harness_id: Option<String>,
+    new_thread_harness_id: Option<HarnessId>,
     new_thread_settings: ModelSettings,
     config: Config,
 }
@@ -44,11 +44,11 @@ impl App {
         &self.threads
     }
 
-    pub fn new_thread_harness_id(&self) -> Option<&str> {
-        self.new_thread_harness_id.as_deref()
+    pub fn new_thread_harness_id(&self) -> Option<&HarnessId> {
+        self.new_thread_harness_id.as_ref()
     }
 
-    pub fn set_new_thread_harness(&mut self, harness_id: Option<String>) {
+    pub fn set_new_thread_harness(&mut self, harness_id: Option<HarnessId>) {
         self.new_thread_harness_id = harness_id;
     }
 
@@ -119,8 +119,12 @@ impl App {
         self.conversation.take_unread_thread_store_error()
     }
 
-    pub fn load_unread_thread_store(&mut self, path: PathBuf) -> anyhow::Result<()> {
-        self.conversation.load_unread_thread_store(path)
+    pub fn load_unread_thread_store(
+        &mut self,
+        harness_id: HarnessId,
+        path: PathBuf,
+    ) -> anyhow::Result<()> {
+        self.conversation.load_unread_thread_store(harness_id, path)
     }
 
     pub fn take_failed_follow_up(&mut self) -> Option<conversation::PendingFollowUp> {
@@ -142,8 +146,8 @@ impl App {
         self.worktree_settings
             .load(state_directory.join("t2code/worktree-settings.json"))?;
         for harness in harnesses.harnesses() {
-            self.conversation.load_unread_thread_store_for_harness(
-                harness.id(),
+            self.conversation.load_unread_thread_store(
+                HarnessId::from(harness.id()),
                 state_directory
                     .join("t2code")
                     .join(harness.id())

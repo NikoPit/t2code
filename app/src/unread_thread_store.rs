@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use t2code_harness::HarnessThread;
+use t2code_harness::{HarnessId, HarnessThread};
 
 type ThreadKey = (String, Option<PathBuf>);
 
@@ -104,31 +104,18 @@ impl HarnessUnreadStore {
 #[derive(Default)]
 pub(crate) struct UnreadThreadStore {
     // Per-harness stores persisted under `t2code/<harness_id>/unread-threads.json`.
-    per_harness: HashMap<String, HarnessUnreadStore>,
-    // Single-file override used by tests calling `load_unread_thread_store(path)`.
-    fallback: Option<HarnessUnreadStore>,
+    per_harness: HashMap<HarnessId, HarnessUnreadStore>,
 }
 
 impl UnreadThreadStore {
-    pub(crate) fn load(path: PathBuf) -> Result<Self> {
-        Ok(Self {
-            per_harness: HashMap::new(),
-            fallback: Some(HarnessUnreadStore::load(path)?),
-        })
-    }
-
-    pub(crate) fn load_for_harness(&mut self, harness_id: &str, path: PathBuf) -> Result<()> {
+    /// Loads and registers the persistent unread store for `harness_id` at `path`.
+    pub(crate) fn load(&mut self, harness_id: HarnessId, path: PathBuf) -> Result<()> {
         let store = HarnessUnreadStore::load(path)?;
-        self.per_harness.insert(harness_id.to_owned(), store);
+        self.per_harness.insert(harness_id, store);
         Ok(())
     }
 
     pub(crate) fn take_pending_save_error(&mut self) -> Option<anyhow::Error> {
-        if let Some(fallback) = &mut self.fallback
-            && let Some(error) = fallback.pending_save_error.take()
-        {
-            return Some(error);
-        }
         for store in self.per_harness.values_mut() {
             if let Some(error) = store.pending_save_error.take() {
                 return Some(error);
@@ -138,23 +125,12 @@ impl UnreadThreadStore {
     }
 
     pub(crate) fn contains(&self, thread: &HarnessThread) -> bool {
-        if let Some(store) = self.per_harness.get(&thread.harness_id) {
-            return store.contains(thread);
-        }
-        self.fallback
-            .as_ref()
+        self.per_harness
+            .get(&thread.harness_id)
             .is_some_and(|store| store.contains(thread))
     }
 
     pub(crate) fn set(&mut self, thread: &HarnessThread, unread: bool) {
-        if let Some(store) = self.per_harness.get_mut(&thread.harness_id) {
-            store.set(thread, unread);
-            return;
-        }
-        if let Some(fallback) = &mut self.fallback {
-            fallback.set(thread, unread);
-            return;
-        }
         self.per_harness
             .entry(thread.harness_id.clone())
             .or_default()
@@ -171,8 +147,10 @@ mod tests {
     fn separate_instances_preserve_each_others_changes() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("unread.json");
-        let mut first = UnreadThreadStore::load(path.clone()).unwrap();
-        let mut second = UnreadThreadStore::load(path.clone()).unwrap();
+        let mut first = UnreadThreadStore::default();
+        first.load(HarnessId::from("test"), path.clone()).unwrap();
+        let mut second = UnreadThreadStore::default();
+        second.load(HarnessId::from("test"), path.clone()).unwrap();
         let one = test_thread();
         let two = HarnessThread {
             id: "second".to_owned(),
@@ -183,7 +161,8 @@ mod tests {
         first.set(&one, false);
         assert!(first.take_pending_save_error().is_none());
         assert!(second.take_pending_save_error().is_none());
-        let saved = UnreadThreadStore::load(path).unwrap();
+        let mut saved = UnreadThreadStore::default();
+        saved.load(HarnessId::from("test"), path).unwrap();
         assert!(!saved.contains(&one));
         assert!(saved.contains(&two));
     }
@@ -193,20 +172,23 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut store = UnreadThreadStore::default();
         store
-            .load_for_harness("codex", directory.path().join("codex/unread.json"))
+            .load(
+                HarnessId::from("codex"),
+                directory.path().join("codex/unread.json"),
+            )
             .unwrap();
         store
-            .load_for_harness(
-                "antigravity",
+            .load(
+                HarnessId::from("antigravity"),
                 directory.path().join("antigravity/unread.json"),
             )
             .unwrap();
         let codex_thread = HarnessThread {
-            harness_id: "codex".to_owned(),
+            harness_id: HarnessId::from("codex"),
             ..test_thread()
         };
         let antigravity_thread = HarnessThread {
-            harness_id: "antigravity".to_owned(),
+            harness_id: HarnessId::from("antigravity"),
             ..test_thread()
         };
         store.set(&codex_thread, true);
@@ -219,11 +201,20 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let blocked = directory.path().join("blocked");
         fs::write(&blocked, "not a directory").unwrap();
-        assert!(UnreadThreadStore::load(blocked.join("unread.json")).is_err());
+        let mut store = UnreadThreadStore::default();
+        assert!(
+            store
+                .load(HarnessId::from("test"), blocked.join("unread.json"))
+                .is_err()
+        );
 
         let invalid = directory.path().join("invalid.json");
         fs::write(&invalid, "invalid JSON").unwrap();
-        assert!(UnreadThreadStore::load(invalid.clone()).is_err());
+        assert!(
+            store
+                .load(HarnessId::from("test"), invalid.clone())
+                .is_err()
+        );
         assert_eq!(fs::read_to_string(invalid).unwrap(), "invalid JSON");
     }
 }

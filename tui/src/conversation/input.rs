@@ -386,12 +386,12 @@ impl Tui {
                     let harness_id = current_thread
                         .map(|thread| thread.harness_id.clone())
                         .filter(|id| !id.is_empty())
-                        .unwrap_or_else(|| self.default_harness_id().to_owned());
+                        .unwrap_or_else(|| self.default_harness_id());
                     let current_model = current_thread
                         .map(|thread| thread.model.clone())
                         .filter(|model| !model.is_empty() && model != "unknown");
                     self.threads.models.open(
-                        Some(harness_id.as_str()),
+                        Some(&harness_id),
                         self.app.focused_model_settings(),
                         ModelPickerTarget::CurrentThread {
                             harness_id: harness_id.clone(),

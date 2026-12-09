@@ -29,8 +29,8 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    Harness, HarnessThread, ModelCatalog, ModelSettings, RunEvent, RunHandle, RunOutcome,
-    RunRequest, ThreadMessage,
+    Harness, HarnessId, HarnessThread, ModelCatalog, ModelSettings, RunEvent, RunHandle,
+    RunOutcome, RunRequest, ThreadMessage,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -414,7 +414,7 @@ impl Harness for AcpHarness {
                         cache.resolve_listed_session(&id, info.meta.as_ref());
                     HarnessThread {
                         id,
-                        harness_id: harness_id.to_owned(),
+                        harness_id: HarnessId::from(harness_id),
                         name: info.title.filter(|title| !title.trim().is_empty()),
                         preview: String::new(),
                         working_dir: (!info.cwd.as_os_str().is_empty()).then_some(info.cwd),
@@ -534,7 +534,7 @@ impl Harness for AcpHarness {
 
             Ok(HarnessThread {
                 id,
-                harness_id: harness_id.to_owned(),
+                harness_id: HarnessId::from(harness_id),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(original_working_dir),

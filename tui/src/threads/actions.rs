@@ -283,24 +283,9 @@ impl Tui {
         }
     }
 
-    pub(crate) fn apply_harness_thread_refresh_results(
-        &mut self,
-        results: Vec<HarnessThreadListResult>,
-    ) {
+    pub(crate) fn apply_thread_refresh_results(&mut self, results: Vec<HarnessThreadListResult>) {
         let selected = self.selected_thread().cloned();
-        if self.app.apply_harness_thread_refresh_results(results) {
-            self.update_thread_order();
-            self.restore_thread_selection(selected.as_ref());
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_thread_refresh_result(
-        &mut self,
-        result: anyhow::Result<Vec<HarnessThread>>,
-    ) {
-        let selected = self.selected_thread().cloned();
-        if self.app.apply_thread_refresh_result(result) {
+        if self.app.apply_thread_refresh_results(results) {
             self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
         }
