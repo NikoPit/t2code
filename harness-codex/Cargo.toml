@@ -8,3 +8,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 t2code-harness.workspace = true
 t2code-harness-acp.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
