@@ -123,6 +123,16 @@ impl crate::App {
                         if thread.preview.trim().is_empty() {
                             thread.preview.clone_from(&current.preview);
                         }
+                        if thread.model == "unknown" && current.model != "unknown" {
+                            thread.model.clone_from(&current.model);
+                        }
+                        if thread.reasoning_effort == "default"
+                            && current.reasoning_effort != "default"
+                        {
+                            thread
+                                .reasoning_effort
+                                .clone_from(&current.reasoning_effort);
+                        }
                         session.current_thread = Some(thread.clone());
                         session.pending_listing = false;
                     } else if session.pending_listing {
@@ -596,6 +606,32 @@ mod tests {
         // Once listed, a later omission can represent an archived thread.
         assert!(app.refresh_threads(&harness).await);
         assert!(app.threads.items.is_empty());
+    }
+
+    #[test]
+    fn thread_refresh_preserves_known_model_and_reasoning_effort() {
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        let mut known = thread("thread-1", "workspace");
+        known.model = "GPT-5".to_owned();
+        known.reasoning_effort = "high".to_owned();
+        app.open_created_thread(known.clone());
+
+        let mut refreshed = thread("thread-1", "workspace");
+        refreshed.name = Some("Saved title".to_owned());
+        assert!(app.apply_thread_refresh_result(Ok(vec![refreshed])));
+
+        let current = app
+            .conversation
+            .focused_session()
+            .unwrap()
+            .current_thread
+            .as_ref()
+            .unwrap();
+        assert_eq!(current.name.as_deref(), Some("Saved title"));
+        assert_eq!(current.model, "GPT-5");
+        assert_eq!(current.reasoning_effort, "high");
+        assert_eq!(app.threads.items[0].model, "GPT-5");
+        assert_eq!(app.threads.items[0].reasoning_effort, "high");
     }
 
     #[test]

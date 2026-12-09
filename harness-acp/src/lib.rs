@@ -8,7 +8,7 @@ mod run;
 mod transcript;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -42,8 +42,76 @@ use connection::{
     resolve_cwd,
 };
 use error::{is_fatal_session_error, is_not_found};
-use models::{active_thread_model_info, apply_model_settings, catalog_from_config_options};
+use models::{
+    active_thread_model_info, apply_model_settings, catalog_from_config_options, meta_model_info,
+    model_display_names,
+};
 use transcript::UpdateReducer;
+
+#[derive(Default)]
+pub(crate) struct ModelMetadataCache {
+    default_model: Option<String>,
+    default_reasoning_effort: Option<String>,
+    display_names: HashMap<String, String>,
+    by_session: HashMap<String, (String, String)>,
+}
+
+impl ModelMetadataCache {
+    pub(crate) fn record_defaults(
+        &mut self,
+        options: &[agent_client_protocol::v1::schema::SessionConfigOption],
+    ) {
+        self.display_names.extend(model_display_names(options));
+        let (model, effort) = active_thread_model_info(options, &ModelSettings::default());
+        if model != "unknown" {
+            self.default_model = Some(model);
+        }
+        if effort != "default" {
+            self.default_reasoning_effort = Some(effort);
+        }
+    }
+
+    pub(crate) fn record_session(
+        &mut self,
+        session_id: &str,
+        options: &[agent_client_protocol::v1::schema::SessionConfigOption],
+        fallback: &ModelSettings,
+    ) -> (String, String) {
+        self.display_names.extend(model_display_names(options));
+        let (model, effort) = active_thread_model_info(options, fallback);
+        if model != "unknown" || effort != "default" {
+            self.by_session
+                .insert(session_id.to_owned(), (model.clone(), effort.clone()));
+        }
+        (model, effort)
+    }
+
+    fn resolve_listed_session(
+        &self,
+        session_id: &str,
+        meta: Option<&agent_client_protocol::v1::schema::Meta>,
+    ) -> (String, String) {
+        let (meta_model, meta_effort) = meta_model_info(meta, &self.display_names);
+        let cached = self.by_session.get(session_id);
+        let model = meta_model
+            .or_else(|| {
+                cached
+                    .map(|(model, _)| model.clone())
+                    .filter(|model| model != "unknown")
+            })
+            .or_else(|| self.default_model.clone())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let reasoning_effort = meta_effort
+            .or_else(|| {
+                cached
+                    .map(|(_, effort)| effort.clone())
+                    .filter(|effort| effort != "default")
+            })
+            .or_else(|| self.default_reasoning_effort.clone())
+            .unwrap_or_else(|| "default".to_owned());
+        (model, reasoning_effort)
+    }
+}
 
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
 #[derive(Clone)]
@@ -52,6 +120,7 @@ pub struct AcpHarness {
     display_name: &'static str,
     config: AcpAgentConfig,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
+    model_cache: Arc<Mutex<ModelMetadataCache>>,
     #[cfg(test)]
     test_transport: Option<TestTransportFactory>,
 }
@@ -81,6 +150,7 @@ impl AcpHarness {
             display_name: "ACP",
             config,
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
+            model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             #[cfg(test)]
             test_transport: None,
         }
@@ -213,8 +283,11 @@ impl Harness for AcpHarness {
         self.display_name
     }
 
-    async fn list_threads(&self, _working_dir: &Path) -> Result<Vec<HarnessThread>> {
+    async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
+        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let display_name = self.display_name;
+        let model_cache = Arc::clone(&self.model_cache);
+
         self.with_connection(move |connection, initialize| async move {
             if initialize
                 .agent_capabilities
@@ -230,7 +303,7 @@ impl Harness for AcpHarness {
                 .session_capabilities
                 .archive
                 .is_some();
-            let mut threads = Vec::new();
+            let mut raw_sessions = Vec::new();
             let mut cursor = None;
             let mut seen_cursors = HashSet::new();
 
@@ -248,14 +321,7 @@ impl Harness for AcpHarness {
                 .with_context(|| format!("{display_name} session listing timed out"))?
                 .with_context(|| format!("could not list {display_name} sessions"))?;
 
-                threads.extend(page.sessions.into_iter().map(|info| HarnessThread {
-                    id: info.session_id.to_string(),
-                    name: info.title.filter(|title| !title.trim().is_empty()),
-                    preview: String::new(),
-                    working_dir: (!info.cwd.as_os_str().is_empty()).then_some(info.cwd),
-                    model: "unknown".to_owned(),
-                    reasoning_effort: "default".to_owned(),
-                }));
+                raw_sessions.extend(page.sessions);
 
                 match page.next_cursor {
                     Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
@@ -268,6 +334,70 @@ impl Harness for AcpHarness {
                 }
             }
 
+            let has_cached_defaults = model_cache
+                .lock()
+                .expect("model_cache lock poisoned")
+                .default_model
+                .is_some();
+            if !raw_sessions.is_empty() {
+                if initialize
+                    .agent_capabilities
+                    .session_capabilities
+                    .options
+                    .is_some()
+                {
+                    if let Ok(Ok(options_response)) = timeout(
+                        REQUEST_TIMEOUT,
+                        connection
+                            .send_request(SessionOptionsRequest::new(cwd))
+                            .block_task(),
+                    )
+                    .await
+                        && let Some(options) = options_response.config_options
+                    {
+                        model_cache
+                            .lock()
+                            .expect("model_cache lock poisoned")
+                            .record_defaults(&options);
+                    }
+                } else if !has_cached_defaults
+                    && let Ok(Ok(new_response)) = timeout(
+                        REQUEST_TIMEOUT,
+                        connection
+                            .send_request(NewSessionRequest::new(cwd))
+                            .block_task(),
+                    )
+                    .await
+                {
+                    if let Some(options) = new_response.config_options {
+                        model_cache
+                            .lock()
+                            .expect("model_cache lock poisoned")
+                            .record_defaults(&options);
+                    }
+                    close_session_if_supported(&connection, &initialize, new_response.session_id)
+                        .await;
+                }
+            }
+
+            let cache = model_cache.lock().expect("model_cache lock poisoned");
+            let threads = raw_sessions
+                .into_iter()
+                .map(|info| {
+                    let id = info.session_id.to_string();
+                    let (model, reasoning_effort) =
+                        cache.resolve_listed_session(&id, info.meta.as_ref());
+                    HarnessThread {
+                        id,
+                        name: info.title.filter(|title| !title.trim().is_empty()),
+                        preview: String::new(),
+                        working_dir: (!info.cwd.as_os_str().is_empty()).then_some(info.cwd),
+                        model,
+                        reasoning_effort,
+                    }
+                })
+                .collect();
+
             Ok(threads)
         })
         .await
@@ -277,6 +407,7 @@ impl Harness for AcpHarness {
     async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog> {
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let display_name = self.display_name;
+        let model_cache = Arc::clone(&self.model_cache);
 
         self.with_connection(move |connection, initialize| async move {
             let config_options = if initialize
@@ -311,6 +442,11 @@ impl Harness for AcpHarness {
                 options
             };
 
+            model_cache
+                .lock()
+                .expect("model_cache lock poisoned")
+                .record_defaults(&config_options);
+
             Ok(catalog_from_config_options(&config_options))
         })
         .await
@@ -326,8 +462,8 @@ impl Harness for AcpHarness {
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let settings = settings.clone();
         let display_name = self.display_name;
-
         let pending_first_turn = Arc::clone(&self.pending_first_turn);
+        let model_cache = Arc::clone(&self.model_cache);
 
         self.with_connection(move |connection, initialize| async move {
             let response = timeout(
@@ -349,10 +485,13 @@ impl Harness for AcpHarness {
             )
             .await?;
 
-            let (model, reasoning_effort) = active_thread_model_info(&config_options, &settings);
-            close_session_if_supported(&connection, &initialize, session_id.clone()).await;
-
             let id = session_id.to_string();
+            let (model, reasoning_effort) = model_cache
+                .lock()
+                .expect("model_cache lock poisoned")
+                .record_session(&id, &config_options, &settings);
+            close_session_if_supported(&connection, &initialize, session_id).await;
+
             pending_first_turn
                 .lock()
                 .expect("pending_first_turn lock poisoned")
@@ -433,6 +572,7 @@ impl Harness for AcpHarness {
             .lock()
             .expect("pending_first_turn lock poisoned")
             .contains(thread_id);
+        let model_cache = Arc::clone(&self.model_cache);
         let transport = self.transport();
 
         let replayed = Arc::new(Mutex::new(Vec::<SessionUpdate>::new()));
@@ -472,7 +612,7 @@ impl Harness for AcpHarness {
                         bail!("{display_name} does not support loading session history");
                     }
 
-                    match timeout(
+                    let load_response = match timeout(
                         REQUEST_TIMEOUT,
                         connection
                             .send_request(LoadSessionRequest::new(target_session_id.clone(), cwd))
@@ -481,7 +621,7 @@ impl Harness for AcpHarness {
                     .await
                     .with_context(|| format!("{display_name} session loading timed out"))?
                     {
-                        Ok(_) => {}
+                        Ok(response) => response,
                         Err(error)
                             if is_turnless
                                 && (is_not_found(&error) || !is_fatal_session_error(&error)) =>
@@ -492,6 +632,17 @@ impl Harness for AcpHarness {
                             return Err(error)
                                 .with_context(|| format!("could not load {display_name} session"));
                         }
+                    };
+
+                    if let Some(options) = load_response.config_options {
+                        model_cache
+                            .lock()
+                            .expect("model_cache lock poisoned")
+                            .record_session(
+                                target_session_id.0.as_ref(),
+                                &options,
+                                &ModelSettings::default(),
+                            );
                     }
 
                     close_session_if_supported(&connection, &initialize, target_session_id).await;
@@ -534,12 +685,14 @@ impl Harness for AcpHarness {
         let transport = self.transport();
         let display_name = self.display_name;
         let pending_first_turn = Arc::clone(&self.pending_first_turn);
+        let model_cache = Arc::clone(&self.model_cache);
 
         tokio::spawn(async move {
             let result = run::run_prompt(
                 transport,
                 display_name,
                 pending_first_turn,
+                model_cache,
                 request,
                 &event_tx,
                 approval_rx,
@@ -1012,8 +1165,21 @@ mod tests {
         assert_eq!(threads[0].id, "sess-1");
         assert_eq!(threads[0].name.as_deref(), Some("First chat"));
         assert_eq!(threads[0].working_dir, Some(PathBuf::from("/work/alpha")));
+        assert_eq!(threads[0].model, "Model A");
+        assert_eq!(threads[0].reasoning_effort, "low");
         assert_eq!(threads[1].id, "sess-2");
         assert_eq!(threads[1].name, None);
+        assert_eq!(threads[1].model, "Model A");
+        assert_eq!(threads[1].reasoning_effort, "low");
+
+        let no_options = MockAgentState {
+            supports_options: false,
+            ..MockAgentState::full()
+        }
+        .harness();
+        let fallback_threads = no_options.list_threads(dir.path()).await.unwrap();
+        assert_eq!(fallback_threads[0].model, "Model A");
+        assert_eq!(fallback_threads[0].reasoning_effort, "low");
 
         let repeated = MockAgentState {
             repeat_list_cursor: true,

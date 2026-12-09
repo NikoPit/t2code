@@ -30,6 +30,7 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    ModelMetadataCache,
     activity::{approval_description, permission_response},
     connection::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
@@ -82,6 +83,7 @@ pub(crate) async fn run_prompt(
     transport: DynConnectTo<Client>,
     display_name: &'static str,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
+    model_cache: Arc<Mutex<ModelMetadataCache>>,
     request: RunRequest,
     events: &mpsc::Sender<RunEvent>,
     approvals: mpsc::Receiver<ApprovalResponse>,
@@ -143,6 +145,7 @@ pub(crate) async fn run_prompt(
                 connection,
                 display_name,
                 pending_first_turn,
+                model_cache,
                 request,
                 target,
                 update_rx,
@@ -169,6 +172,7 @@ async fn drive_connection(
     connection: ConnectionTo<Agent>,
     display_name: &'static str,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
+    model_cache: Arc<Mutex<ModelMetadataCache>>,
     request: RunRequest,
     target: Arc<SessionTarget>,
     mut update_rx: mpsc::UnboundedReceiver<SessionUpdate>,
@@ -225,9 +229,9 @@ async fn drive_connection(
         display_name,
     )?;
 
-    tokio::select! {
+    let applied_options = tokio::select! {
         result = apply_model_settings(&connection, &session_id, config_options, &request.model_settings) => {
-            result?;
+            result?
         }
         _ = cancel.cancelled() => {
             close_session_if_supported(&connection, &initialize, session_id).await;
@@ -237,7 +241,15 @@ async fn drive_connection(
             close_session_if_supported(&connection, &initialize, session_id).await;
             bail!("Run closed");
         }
-    }
+    };
+    model_cache
+        .lock()
+        .expect("model_cache lock poisoned")
+        .record_session(
+            session_id.0.as_ref(),
+            &applied_options,
+            &request.model_settings,
+        );
 
     target.set_session(session_id.clone());
     target.start_accepting();
