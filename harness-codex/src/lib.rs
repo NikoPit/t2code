@@ -1,46 +1,78 @@
-mod activity;
-mod error;
-mod events;
-mod items;
-mod models;
-mod run;
-mod session;
-mod threads;
+//! Codex harness implemented as a thin wrapper over `t2code-harness-acp`.
+
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use std::path::Path;
-use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
-
 use t2code_harness::{
-    Harness, HarnessThread, ModelCatalog, ModelSettings, RunEvent, RunHandle, RunOutcome,
-    RunRequest, ThreadMessage,
+    Harness, HarnessThread, ModelCatalog, ModelSettings, RunHandle, RunRequest, ThreadMessage,
 };
+use t2code_harness_acp::AcpHarness;
 
-#[derive(Default)]
-pub struct CodexHarness;
+/// Codex exposed through its Agent Client Protocol (ACP) adapter (`codex-acp`).
+#[derive(Clone, Debug)]
+pub struct CodexHarness {
+    inner: AcpHarness,
+}
+
+impl Default for CodexHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CodexHarness {
+    /// Creates a Codex harness invoking `codex-acp` from `PATH`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_command("codex-acp", std::iter::empty::<&str>())
+    }
+
+    /// Creates a Codex harness using a custom ACP adapter executable and arguments.
+    #[must_use]
+    pub fn with_command<I, S>(command: impl Into<PathBuf>, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            inner: AcpHarness::new(command)
+                .args(args)
+                .identity("codex", "Codex"),
+        }
+    }
+
+    /// Wraps a preconfigured [`AcpHarness`] with the Codex harness identity.
+    #[must_use]
+    pub fn from_acp(harness: AcpHarness) -> Self {
+        Self {
+            inner: harness.identity("codex", "Codex"),
+        }
+    }
+
+    /// Returns the underlying [`AcpHarness`].
+    #[must_use]
+    pub fn acp(&self) -> &AcpHarness {
+        &self.inner
+    }
+}
 
 #[async_trait]
 impl Harness for CodexHarness {
     fn id(&self) -> &'static str {
-        "codex"
+        self.inner.id()
     }
 
     fn display_name(&self) -> &'static str {
-        "Codex"
+        self.inner.display_name()
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
-        threads::list(working_dir)
-            .await
-            .map_err(|error| error::normalize(error).into())
+        self.inner.list_threads(working_dir).await
     }
 
     async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog> {
-        models::list(working_dir)
-            .await
-            .map_err(|error| error::normalize(error).into())
+        self.inner.list_models(working_dir).await
     }
 
     async fn create_thread(
@@ -48,38 +80,69 @@ impl Harness for CodexHarness {
         working_dir: &Path,
         settings: &ModelSettings,
     ) -> Result<HarnessThread> {
-        threads::create(working_dir, settings)
-            .await
-            .map_err(|error| error::normalize(error).into())
+        self.inner.create_thread(working_dir, settings).await
     }
 
     async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
-        threads::delete(working_dir, thread_id)
-            .await
-            .map_err(|error| error::normalize(error).into())
+        self.inner.delete_thread(working_dir, thread_id).await
     }
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
-        threads::load(working_dir, thread_id)
-            .await
-            .map_err(|error| error::normalize(error).into())
+        self.inner.load_thread(working_dir, thread_id).await
     }
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle> {
-        let (event_tx, event_rx) = mpsc::channel(128);
-        let (approval_tx, approval_rx) = mpsc::channel(8);
-        let (follow_up_tx, follow_up_rx) = mpsc::channel(8);
-        let cancel = CancellationToken::new();
-        let run_cancel = cancel.clone();
-        tokio::spawn(async move {
-            let result = run::run(request, &event_tx, approval_rx, follow_up_rx, &run_cancel).await;
-            let outcome = match result {
-                Ok(()) => RunOutcome::Succeeded,
-                Err(_) if run_cancel.is_cancelled() => RunOutcome::Cancelled,
-                Err(error) => RunOutcome::Failed(error::normalize(error)),
-            };
-            let _ = event_tx.send(RunEvent::Finished(outcome)).await;
-        });
-        Ok(RunHandle::new(event_rx, cancel, approval_tx, follow_up_tx))
+        self.inner.start(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_codex_acp_with_codex_identity() {
+        let harness = CodexHarness::default();
+        assert_eq!(harness.id(), "codex");
+        assert_eq!(harness.display_name(), "Codex");
+        assert_eq!(harness.acp().config().command(), Path::new("codex-acp"));
+        assert!(harness.acp().config().arguments().is_empty());
+    }
+
+    #[test]
+    fn supports_overriding_adapter_command_and_args() {
+        let harness = CodexHarness::with_command("npx", ["-y", "@agentclientprotocol/codex-acp"]);
+        assert_eq!(harness.id(), "codex");
+        assert_eq!(harness.display_name(), "Codex");
+        assert_eq!(harness.acp().config().command(), Path::new("npx"));
+        assert_eq!(
+            harness.acp().config().arguments(),
+            &["-y", "@agentclientprotocol/codex-acp"]
+        );
+    }
+
+    #[test]
+    fn from_acp_preserves_env_and_applies_codex_identity() {
+        let harness = CodexHarness::from_acp(
+            AcpHarness::new("/custom/codex-acp")
+                .arg("--verbose")
+                .env("CODEX_PATH", "/usr/local/bin/codex"),
+        );
+        assert_eq!(harness.id(), "codex");
+        assert_eq!(harness.display_name(), "Codex");
+        assert_eq!(
+            harness.acp().config().command(),
+            Path::new("/custom/codex-acp")
+        );
+        assert_eq!(harness.acp().config().arguments(), &["--verbose"]);
+        assert_eq!(
+            harness
+                .acp()
+                .config()
+                .environment()
+                .get("CODEX_PATH")
+                .map(String::as_str),
+            Some("/usr/local/bin/codex")
+        );
     }
 }

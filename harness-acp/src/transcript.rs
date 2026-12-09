@@ -1,0 +1,402 @@
+use std::collections::HashMap;
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, ContentChunk, EmbeddedResourceResource, Notice, NoticeSeverity, SessionUpdate,
+    ToolCall, ToolCallId, ToolCallUpdate,
+};
+use base64::{Engine, prelude::BASE64_STANDARD};
+use t2code_harness::{
+    AgentStatus, PromptImage, RunEvent, ThreadMessage, ThreadMessageContent, TranscriptMessageId,
+};
+
+use crate::activity::tool_call_activities;
+
+/// Tracks stateful ACP session updates across both history replay and live turns.
+#[derive(Default)]
+pub(crate) struct UpdateReducer {
+    tool_calls: HashMap<ToolCallId, ToolCall>,
+    next_user_id: u64,
+    next_assistant_id: u64,
+    open_user_id: Option<TranscriptMessageId>,
+    open_assistant_id: Option<TranscriptMessageId>,
+    showing_notice: bool,
+}
+
+impl UpdateReducer {
+    pub(crate) fn tool_call(&self, id: &ToolCallId) -> Option<&ToolCall> {
+        self.tool_calls.get(id)
+    }
+
+    /// Applies an ACP `SessionUpdate` during live prompt execution and returns `RunEvent`s.
+    pub(crate) fn apply_live(&mut self, update: SessionUpdate) -> Vec<RunEvent> {
+        let mut events = Vec::new();
+        let is_notice = matches!(update, SessionUpdate::Notice(_));
+        if !is_notice && std::mem::take(&mut self.showing_notice) {
+            events.push(RunEvent::Status(AgentStatus::Working));
+        }
+
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                self.open_user_id = None;
+                if let Some(delta) = chunk_text(&chunk.content)
+                    && !delta.is_empty()
+                {
+                    let item_id = self.assistant_item_id(chunk.message_id.as_ref());
+                    events.push(RunEvent::AssistantTextDelta { item_id, delta });
+                }
+            }
+            SessionUpdate::ToolCall(tool_call) => {
+                self.open_user_id = None;
+                self.open_assistant_id = None;
+                let id = tool_call.tool_call_id.clone();
+                self.tool_calls.insert(id.clone(), tool_call);
+                if let Some(stored) = self.tool_calls.get(&id) {
+                    events.extend(
+                        tool_call_activities(stored)
+                            .into_iter()
+                            .map(|(item_id, activity)| RunEvent::Activity { item_id, activity }),
+                    );
+                }
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                self.open_user_id = None;
+                self.open_assistant_id = None;
+                let stored = self.upsert_tool_call_update(update);
+                events.extend(
+                    tool_call_activities(stored)
+                        .into_iter()
+                        .map(|(item_id, activity)| RunEvent::Activity { item_id, activity }),
+                );
+            }
+            SessionUpdate::Notice(notice) => {
+                let text = format_notice(&notice);
+                match notice.severity {
+                    NoticeSeverity::Error => events.push(RunEvent::Diagnostic(text)),
+                    _ => {
+                        self.showing_notice = true;
+                        events.push(RunEvent::Status(AgentStatus::Custom {
+                            text,
+                            show_spinner: true,
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        events
+    }
+
+    /// Applies an ACP `SessionUpdate` during `session/load` history replay.
+    pub(crate) fn apply_replay(
+        &mut self,
+        update: SessionUpdate,
+        messages: &mut Vec<ThreadMessage>,
+    ) {
+        match update {
+            SessionUpdate::UserMessageChunk(chunk) => {
+                self.open_assistant_id = None;
+                let item_id = self.user_item_id(chunk.message_id.as_ref());
+                push_user_chunk(messages, item_id, chunk);
+            }
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                self.open_user_id = None;
+                if let Some(text) = chunk_text(&chunk.content)
+                    && !text.is_empty()
+                {
+                    let item_id = self.assistant_item_id(chunk.message_id.as_ref());
+                    push_assistant_chunk(messages, item_id, text);
+                }
+            }
+            SessionUpdate::ToolCall(tool_call) => {
+                self.open_user_id = None;
+                self.open_assistant_id = None;
+                let id = tool_call.tool_call_id.clone();
+                self.tool_calls.insert(id.clone(), tool_call);
+                if let Some(stored) = self.tool_calls.get(&id) {
+                    for (item_id, activity) in tool_call_activities(stored) {
+                        upsert_message(
+                            messages,
+                            ThreadMessage {
+                                id: item_id,
+                                content: ThreadMessageContent::Activity(activity),
+                            },
+                        );
+                    }
+                }
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                self.open_user_id = None;
+                self.open_assistant_id = None;
+                let stored = self.upsert_tool_call_update(update);
+                for (item_id, activity) in tool_call_activities(stored) {
+                    upsert_message(
+                        messages,
+                        ThreadMessage {
+                            id: item_id,
+                            content: ThreadMessageContent::Activity(activity),
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn user_item_id(
+        &mut self,
+        message_id: Option<&agent_client_protocol::v1::schema::MessageId>,
+    ) -> TranscriptMessageId {
+        if let Some(id) = message_id {
+            let item_id = TranscriptMessageId::from(format!("user:{id}"));
+            self.open_user_id = Some(item_id.clone());
+            return item_id;
+        }
+        if let Some(open) = &self.open_user_id {
+            return open.clone();
+        }
+        self.next_user_id += 1;
+        let item_id = TranscriptMessageId::from(format!("user-{}", self.next_user_id));
+        self.open_user_id = Some(item_id.clone());
+        item_id
+    }
+
+    fn assistant_item_id(
+        &mut self,
+        message_id: Option<&agent_client_protocol::v1::schema::MessageId>,
+    ) -> TranscriptMessageId {
+        if let Some(id) = message_id {
+            let item_id = TranscriptMessageId::from(id.to_string());
+            self.open_assistant_id = Some(item_id.clone());
+            return item_id;
+        }
+        if let Some(open) = &self.open_assistant_id {
+            return open.clone();
+        }
+        self.next_assistant_id += 1;
+        let item_id = TranscriptMessageId::from(format!("assistant-{}", self.next_assistant_id));
+        self.open_assistant_id = Some(item_id.clone());
+        item_id
+    }
+
+    fn upsert_tool_call_update(&mut self, update: ToolCallUpdate) -> &ToolCall {
+        let id = update.tool_call_id.clone();
+        let entry = self.tool_calls.entry(id.clone()).or_insert_with(|| {
+            let title = update
+                .fields
+                .title
+                .clone()
+                .or_else(|| update.fields.name.clone())
+                .unwrap_or_else(|| "Tool".to_owned());
+            ToolCall::new(id, title)
+        });
+        entry.update(update.fields);
+        entry
+    }
+}
+
+fn push_user_chunk(
+    messages: &mut Vec<ThreadMessage>,
+    item_id: TranscriptMessageId,
+    chunk: ContentChunk,
+) {
+    let text = chunk_text(&chunk.content).unwrap_or_default();
+    let image = chunk_image(&chunk.content);
+    if text.is_empty() && image.is_none() {
+        return;
+    }
+
+    if let Some(existing) = messages.iter_mut().find(|message| message.id == item_id)
+        && let ThreadMessageContent::User {
+            text: existing_text,
+            images,
+        } = &mut existing.content
+    {
+        existing_text.push_str(&text);
+        if let Some(image) = image {
+            images.push(image);
+        }
+        return;
+    }
+
+    let mut images = Vec::new();
+    if let Some(image) = image {
+        images.push(image);
+    }
+    messages.push(ThreadMessage {
+        id: item_id,
+        content: ThreadMessageContent::User { text, images },
+    });
+}
+
+fn push_assistant_chunk(
+    messages: &mut Vec<ThreadMessage>,
+    item_id: TranscriptMessageId,
+    delta: String,
+) {
+    if let Some(existing) = messages.iter_mut().find(|message| message.id == item_id)
+        && let ThreadMessageContent::Assistant { text } = &mut existing.content
+    {
+        text.push_str(&delta);
+        return;
+    }
+
+    messages.push(ThreadMessage {
+        id: item_id,
+        content: ThreadMessageContent::Assistant { text: delta },
+    });
+}
+
+fn upsert_message(messages: &mut Vec<ThreadMessage>, message: ThreadMessage) {
+    if let Some(existing) = messages.iter_mut().find(|item| item.id == message.id) {
+        *existing = message;
+    } else {
+        messages.push(message);
+    }
+}
+
+fn chunk_text(block: &ContentBlock) -> Option<String> {
+    match block {
+        ContentBlock::Text(text) => Some(text.text.clone()),
+        ContentBlock::ResourceLink(link) => Some(link.uri.clone()),
+        ContentBlock::Resource(embedded) => match &embedded.resource {
+            EmbeddedResourceResource::TextResourceContents(text) => Some(text.text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn chunk_image(block: &ContentBlock) -> Option<PromptImage> {
+    let ContentBlock::Image(image) = block else {
+        return None;
+    };
+    let data = BASE64_STANDARD.decode(&image.data).ok()?;
+    Some(PromptImage {
+        mime_type: image.mime_type.clone(),
+        data: data.into(),
+    })
+}
+
+fn format_notice(notice: &Notice) -> String {
+    match notice.description.as_deref().map(str::trim) {
+        Some(description) if !description.is_empty() => {
+            format!("{}: {description}", notice.title)
+        }
+        _ => notice.title.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::{
+        ImageContent, TextContent, ToolCallStatus, ToolCallUpdateFields, ToolKind,
+    };
+    use serde_json::json;
+    use t2code_harness::{ActivityStatus, AgentActivityKind};
+
+    #[test]
+    fn groups_streamed_chunks_and_starts_new_message_after_tool_calls() {
+        let mut reducer = UpdateReducer::default();
+        let mut replay = Vec::new();
+
+        for update in [
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Check "),
+            ))),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("this"),
+            ))),
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Image(
+                ImageContent::new("aW1hZ2U=", "image/png"),
+            ))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Running "),
+            ))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("tests."),
+            ))),
+            SessionUpdate::ToolCall(
+                ToolCall::new("cmd-1", "Run cargo test")
+                    .kind(ToolKind::Execute)
+                    .status(ToolCallStatus::InProgress)
+                    .raw_input(json!({"command": "cargo test"})),
+            ),
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "cmd-1",
+                ToolCallUpdateFields::new()
+                    .status(ToolCallStatus::Completed)
+                    .raw_output(json!({"output": "all passed", "exitCode": 0})),
+            )),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Done!"),
+            ))),
+        ] {
+            reducer.apply_replay(update, &mut replay);
+        }
+
+        assert_eq!(replay.len(), 4);
+        assert_eq!(
+            replay[0].content,
+            ThreadMessageContent::User {
+                text: "Check this".to_owned(),
+                images: vec![PromptImage {
+                    mime_type: "image/png".to_owned(),
+                    data: b"image".to_vec().into(),
+                }],
+            }
+        );
+        assert_eq!(
+            replay[1].content,
+            ThreadMessageContent::Assistant {
+                text: "Running tests.".to_owned(),
+            }
+        );
+        assert!(matches!(
+            &replay[2].content,
+            ThreadMessageContent::Activity(activity)
+                if activity.status == Some(ActivityStatus::Completed)
+                    && matches!(
+                        &activity.kind,
+                        AgentActivityKind::CommandExecution {
+                            command,
+                            output: Some(output),
+                            exit_code: Some(0),
+                            ..
+                        } if command == "cargo test" && output == "all passed"
+                    )
+        ));
+        assert_eq!(
+            replay[3].content,
+            ThreadMessageContent::Assistant {
+                text: "Done!".to_owned(),
+            }
+        );
+        assert_ne!(replay[1].id, replay[3].id);
+    }
+
+    #[test]
+    fn live_notices_report_status_and_recover_on_next_update() {
+        let mut reducer = UpdateReducer::default();
+        let notice = reducer.apply_live(SessionUpdate::Notice(
+            Notice::new(NoticeSeverity::Warning, "Reconnecting").description("Attempt 1/3"),
+        ));
+        assert!(matches!(
+            notice.as_slice(),
+            [RunEvent::Status(AgentStatus::Custom { text, show_spinner: true })]
+                if text == "Reconnecting: Attempt 1/3"
+        ));
+
+        let resumed = reducer.apply_live(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new("ok"))).message_id("m1"),
+        ));
+        assert!(matches!(
+            resumed.as_slice(),
+            [
+                RunEvent::Status(AgentStatus::Working),
+                RunEvent::AssistantTextDelta { item_id, delta }
+            ] if item_id.as_str() == "m1" && delta == "ok"
+        ));
+    }
+}
