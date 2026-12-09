@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -35,7 +35,7 @@ use crate::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
         resolve_cwd,
     },
-    error::is_not_found,
+    error::{is_fatal_session_error, is_not_found},
     models::apply_model_settings,
     transcript::UpdateReducer,
 };
@@ -77,9 +77,11 @@ impl SessionTarget {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_prompt(
     transport: DynConnectTo<Client>,
     display_name: &'static str,
+    pending_first_turn: Arc<Mutex<HashSet<String>>>,
     request: RunRequest,
     events: &mpsc::Sender<RunEvent>,
     approvals: mpsc::Receiver<ApprovalResponse>,
@@ -140,6 +142,7 @@ pub(crate) async fn run_prompt(
             let result = drive_connection(
                 connection,
                 display_name,
+                pending_first_turn,
                 request,
                 target,
                 update_rx,
@@ -165,6 +168,7 @@ pub(crate) async fn run_prompt(
 async fn drive_connection(
     connection: ConnectionTo<Agent>,
     display_name: &'static str,
+    pending_first_turn: Arc<Mutex<HashSet<String>>>,
     request: RunRequest,
     target: Arc<SessionTarget>,
     mut update_rx: mpsc::UnboundedReceiver<SessionUpdate>,
@@ -185,12 +189,28 @@ async fn drive_connection(
 
     let cwd = resolve_cwd(&request.working_dir)?;
     let requested_thread_id = request.thread_id.clone();
+    let is_turnless = pending_first_turn
+        .lock()
+        .expect("pending_first_turn lock poisoned")
+        .contains(&requested_thread_id);
 
     let (session_id, config_options) = tokio::select! {
-        result = open_session(&connection, &initialize, &cwd, &requested_thread_id, display_name) => result?,
+        result = open_session(
+            &connection,
+            &initialize,
+            &cwd,
+            &requested_thread_id,
+            is_turnless,
+            display_name,
+        ) => result?,
         _ = cancel.cancelled() => bail!("Cancelled"),
         _ = events.closed() => bail!("Run closed"),
     };
+
+    pending_first_turn
+        .lock()
+        .expect("pending_first_turn lock poisoned")
+        .remove(&requested_thread_id);
 
     if session_id.0.as_ref() != requested_thread_id {
         events
@@ -319,6 +339,7 @@ async fn open_session(
     initialize: &InitializeResponse,
     cwd: &Path,
     requested_thread_id: &str,
+    is_turnless: bool,
     display_name: &str,
 ) -> Result<(SessionId, Vec<SessionConfigOption>)> {
     if !requested_thread_id.is_empty() {
@@ -346,7 +367,9 @@ async fn open_session(
                         response.config_options.unwrap_or_default(),
                     ));
                 }
-                Err(error) if is_not_found(&error) => {}
+                Err(error)
+                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) => {
+                }
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("could not resume {display_name} session"));
@@ -371,7 +394,9 @@ async fn open_session(
                         response.config_options.unwrap_or_default(),
                     ));
                 }
-                Err(error) if is_not_found(&error) => {}
+                Err(error)
+                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) => {
+                }
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("could not load {display_name} session"));
