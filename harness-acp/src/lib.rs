@@ -41,7 +41,7 @@ use connection::{
     REQUEST_TIMEOUT, build_transport, close_session_if_supported, initialize_connection,
     resolve_cwd,
 };
-use error::is_not_found;
+use error::{is_fatal_session_error, is_not_found};
 use models::{active_thread_model_info, apply_model_settings, catalog_from_config_options};
 use transcript::UpdateReducer;
 
@@ -51,6 +51,7 @@ pub struct AcpHarness {
     id: &'static str,
     display_name: &'static str,
     config: AcpAgentConfig,
+    pending_first_turn: Arc<Mutex<HashSet<String>>>,
     #[cfg(test)]
     test_transport: Option<TestTransportFactory>,
 }
@@ -79,6 +80,7 @@ impl AcpHarness {
             id: "acp",
             display_name: "ACP",
             config,
+            pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             test_transport: None,
         }
@@ -325,6 +327,8 @@ impl Harness for AcpHarness {
         let settings = settings.clone();
         let display_name = self.display_name;
 
+        let pending_first_turn = Arc::clone(&self.pending_first_turn);
+
         self.with_connection(move |connection, initialize| async move {
             let response = timeout(
                 REQUEST_TIMEOUT,
@@ -348,8 +352,14 @@ impl Harness for AcpHarness {
             let (model, reasoning_effort) = active_thread_model_info(&config_options, &settings);
             close_session_if_supported(&connection, &initialize, session_id.clone()).await;
 
+            let id = session_id.to_string();
+            pending_first_turn
+                .lock()
+                .expect("pending_first_turn lock poisoned")
+                .insert(id.clone());
+
             Ok(HarnessThread {
-                id: session_id.to_string(),
+                id,
                 name: None,
                 preview: String::new(),
                 working_dir: Some(original_working_dir),
@@ -364,6 +374,11 @@ impl Harness for AcpHarness {
     async fn delete_thread(&self, _working_dir: &Path, thread_id: &str) -> Result<()> {
         let session_id = SessionId::new(thread_id.to_owned());
         let display_name = self.display_name;
+        let is_turnless = self
+            .pending_first_turn
+            .lock()
+            .expect("pending_first_turn lock poisoned")
+            .remove(thread_id);
 
         self.with_connection(move |connection, initialize| async move {
             let caps = &initialize.agent_capabilities.session_capabilities;
@@ -387,13 +402,19 @@ impl Harness for AcpHarness {
                 .await
                 .with_context(|| format!("{display_name} session archiving timed out"))?
                 .map(|_| ())
+            } else if is_turnless {
+                return Ok(());
             } else {
                 bail!("{display_name} does not support deleting sessions");
             };
 
             match result {
                 Ok(()) => Ok(()),
-                Err(error) if is_not_found(&error) => Ok(()),
+                Err(error)
+                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) =>
+                {
+                    Ok(())
+                }
                 Err(error) => {
                     Err(error).with_context(|| format!("could not delete {display_name} session"))
                 }
@@ -407,6 +428,11 @@ impl Harness for AcpHarness {
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let target_session_id = SessionId::new(thread_id.to_owned());
         let display_name = self.display_name;
+        let is_turnless = self
+            .pending_first_turn
+            .lock()
+            .expect("pending_first_turn lock poisoned")
+            .contains(thread_id);
         let transport = self.transport();
 
         let replayed = Arc::new(Mutex::new(Vec::<SessionUpdate>::new()));
@@ -446,7 +472,7 @@ impl Harness for AcpHarness {
                         bail!("{display_name} does not support loading session history");
                     }
 
-                    timeout(
+                    match timeout(
                         REQUEST_TIMEOUT,
                         connection
                             .send_request(LoadSessionRequest::new(target_session_id.clone(), cwd))
@@ -454,7 +480,19 @@ impl Harness for AcpHarness {
                     )
                     .await
                     .with_context(|| format!("{display_name} session loading timed out"))?
-                    .with_context(|| format!("could not load {display_name} session"))?;
+                    {
+                        Ok(_) => {}
+                        Err(error)
+                            if is_turnless
+                                && (is_not_found(&error) || !is_fatal_session_error(&error)) =>
+                        {
+                            return Ok(Vec::new());
+                        }
+                        Err(error) => {
+                            return Err(error)
+                                .with_context(|| format!("could not load {display_name} session"));
+                        }
+                    }
 
                     close_session_if_supported(&connection, &initialize, target_session_id).await;
 
@@ -495,11 +533,13 @@ impl Harness for AcpHarness {
         let run_cancel = cancel.clone();
         let transport = self.transport();
         let display_name = self.display_name;
+        let pending_first_turn = Arc::clone(&self.pending_first_turn);
 
         tokio::spawn(async move {
             let result = run::run_prompt(
                 transport,
                 display_name,
+                pending_first_turn,
                 request,
                 &event_tx,
                 approval_rx,
@@ -584,6 +624,7 @@ mod tests {
         supports_images: bool,
         repeat_list_cursor: bool,
         resume_not_found: bool,
+        resume_internal_no_rollout: bool,
         delete_not_found: bool,
         request_permission: bool,
         block_prompt_until_cancel: bool,
@@ -797,7 +838,13 @@ mod tests {
                                 "session not found",
                             ));
                         }
-                        let _ = req;
+                        if resume_state.resume_internal_no_rollout {
+                            return responder.respond_with_error(Error::internal_error().data(
+                                json!({
+                                    "details": format!("no rollout found for thread id {}", req.session_id)
+                                }),
+                            ));
+                        }
                         let model = resume_model.lock().unwrap().clone();
                         let effort = resume_effort.lock().unwrap().clone();
                         responder.respond(
@@ -1334,5 +1381,39 @@ mod tests {
                 if message.contains("does not support image inputs")
         ));
         assert_eq!(state.prompt_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_new_session_when_resume_returns_internal_no_rollout_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            resume_internal_no_rollout: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let created = harness
+            .create_thread(dir.path(), &ModelSettings::default())
+            .await
+            .unwrap();
+        let mut handle = harness
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: created.id,
+                prompt: "Hello".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+
+        let mut finished = None;
+        while let Some(event) = handle.next_event().await {
+            if let RunEvent::Finished(outcome) = event {
+                finished = Some(outcome);
+            }
+        }
+
+        assert_eq!(finished, Some(RunOutcome::Succeeded));
+        assert_eq!(state.prompt_count.load(Ordering::SeqCst), 1);
     }
 }
