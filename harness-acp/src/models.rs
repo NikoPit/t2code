@@ -171,9 +171,10 @@ pub(crate) async fn apply_model_settings(
         .reasoning_effort
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        && let Some((config_id, current)) =
-            find_select_id_and_current(&options, is_thought_level_option)
+        && let Some((config_id, current, supported)) =
+            find_select_id_current_and_support(&options, is_thought_level_option, desired_effort)
         && current != desired_effort
+        && supported
     {
         let response = timeout(
             REQUEST_TIMEOUT,
@@ -190,6 +191,55 @@ pub(crate) async fn apply_model_settings(
         options = response.config_options;
     }
 
+    Ok(options)
+}
+
+/// Applies static session config overrides configured on `AcpHarness`.
+pub(crate) async fn apply_session_config_overrides(
+    connection: &ConnectionTo<Agent>,
+    session_id: &SessionId,
+    mut options: Vec<SessionConfigOption>,
+    overrides: &[(String, String)],
+) -> Result<Vec<SessionConfigOption>> {
+    for (config_id, desired_value) in overrides {
+        let Some((id, current, supported)) = options
+            .iter()
+            .find(|option| option.id.0.as_ref() == config_id.as_str())
+            .and_then(|option| match &option.kind {
+                SessionConfigKind::Select(select) => {
+                    let choices = flatten_select_options(select);
+                    let supported = choices.is_empty()
+                        || choices
+                            .iter()
+                            .any(|choice| choice.value.0.as_ref() == desired_value.as_str());
+                    Some((
+                        option.id.clone(),
+                        select.current_value.to_string(),
+                        supported,
+                    ))
+                }
+                _ => None,
+            })
+        else {
+            continue;
+        };
+
+        if current != *desired_value && supported {
+            let response = timeout(
+                REQUEST_TIMEOUT,
+                connection
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        session_id.clone(),
+                        id,
+                        desired_value.as_str(),
+                    ))
+                    .block_task(),
+            )
+            .await
+            .with_context(|| format!("ACP session option '{config_id}' update timed out"))??;
+            options = response.config_options;
+        }
+    }
     Ok(options)
 }
 
@@ -276,6 +326,35 @@ fn find_select_id_and_current(
         .and_then(|option| match &option.kind {
             SessionConfigKind::Select(select) => {
                 Some((option.id.clone(), select.current_value.to_string()))
+            }
+            _ => None,
+        })
+}
+
+fn find_select_id_current_and_support(
+    options: &[SessionConfigOption],
+    predicate: fn(&SessionConfigOption) -> bool,
+    desired: &str,
+) -> Option<(
+    agent_client_protocol::v1::schema::SessionConfigId,
+    String,
+    bool,
+)> {
+    options
+        .iter()
+        .find(|option| predicate(option))
+        .and_then(|option| match &option.kind {
+            SessionConfigKind::Select(select) => {
+                let choices = flatten_select_options(select);
+                let supported = choices.is_empty()
+                    || choices
+                        .iter()
+                        .any(|choice| choice.value.0.as_ref() == desired);
+                Some((
+                    option.id.clone(),
+                    select.current_value.to_string(),
+                    supported,
+                ))
             }
             _ => None,
         })

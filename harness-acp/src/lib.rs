@@ -43,8 +43,8 @@ use connection::{
 };
 use error::{is_fatal_session_error, is_not_found};
 use models::{
-    active_thread_model_info, apply_model_settings, catalog_from_config_options, meta_model_info,
-    model_display_names,
+    active_thread_model_info, apply_model_settings, apply_session_config_overrides,
+    catalog_from_config_options, meta_model_info, model_display_names,
 };
 use transcript::UpdateReducer;
 
@@ -119,6 +119,7 @@ pub struct AcpHarness {
     id: &'static str,
     display_name: &'static str,
     config: AcpAgentConfig,
+    session_configs: Vec<(String, String)>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     #[cfg(test)]
@@ -131,6 +132,7 @@ impl fmt::Debug for AcpHarness {
             .field("id", &self.id)
             .field("display_name", &self.display_name)
             .field("config", &self.config)
+            .field("session_configs", &self.session_configs)
             .finish()
     }
 }
@@ -149,6 +151,7 @@ impl AcpHarness {
             id: "acp",
             display_name: "ACP",
             config,
+            session_configs: Vec::new(),
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             #[cfg(test)]
@@ -212,6 +215,27 @@ impl AcpHarness {
         V: Into<String>,
     {
         self.config = self.config.envs(envs);
+        self
+    }
+
+    /// Sets a default ACP session config option applied when creating or starting sessions.
+    #[must_use]
+    pub fn session_config(
+        mut self,
+        config_id: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        let config_id = config_id.into();
+        let value = value.into();
+        if let Some((_, existing)) = self
+            .session_configs
+            .iter_mut()
+            .find(|(id, _)| id == &config_id)
+        {
+            *existing = value;
+        } else {
+            self.session_configs.push((config_id, value));
+        }
         self
     }
 
@@ -461,6 +485,7 @@ impl Harness for AcpHarness {
         let original_working_dir = working_dir.to_path_buf();
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let settings = settings.clone();
+        let session_configs = self.session_configs.clone();
         let display_name = self.display_name;
         let pending_first_turn = Arc::clone(&self.pending_first_turn);
         let model_cache = Arc::clone(&self.model_cache);
@@ -482,6 +507,13 @@ impl Harness for AcpHarness {
                 &session_id,
                 response.config_options.unwrap_or_default(),
                 &settings,
+            )
+            .await?;
+            let config_options = apply_session_config_overrides(
+                &connection,
+                &session_id,
+                config_options,
+                &session_configs,
             )
             .await?;
 
@@ -517,6 +549,11 @@ impl Harness for AcpHarness {
             .pending_first_turn
             .lock()
             .expect("pending_first_turn lock poisoned")
+            .remove(thread_id);
+        self.model_cache
+            .lock()
+            .expect("model_cache lock poisoned")
+            .by_session
             .remove(thread_id);
 
         self.with_connection(move |connection, initialize| async move {
@@ -684,6 +721,7 @@ impl Harness for AcpHarness {
         let run_cancel = cancel.clone();
         let transport = self.transport();
         let display_name = self.display_name;
+        let session_configs = self.session_configs.clone();
         let pending_first_turn = Arc::clone(&self.pending_first_turn);
         let model_cache = Arc::clone(&self.model_cache);
 
@@ -691,6 +729,7 @@ impl Harness for AcpHarness {
             let result = run::run_prompt(
                 transport,
                 display_name,
+                session_configs,
                 pending_first_turn,
                 model_cache,
                 request,
@@ -701,7 +740,7 @@ impl Harness for AcpHarness {
             )
             .await;
             let outcome = match result {
-                Ok(()) => RunOutcome::Succeeded,
+                Ok(outcome) => outcome,
                 Err(_) if run_cancel.is_cancelled() => RunOutcome::Cancelled,
                 Err(error) => RunOutcome::Failed(error::normalize(error)),
             };
@@ -762,6 +801,16 @@ mod tests {
                 ],
             )
             .category(SessionConfigOptionCategory::ThoughtLevel),
+            SessionConfigOption::select(
+                "mode",
+                "Mode",
+                "agent".to_owned(),
+                vec![
+                    SessionConfigSelectOption::new("agent", "Auto"),
+                    SessionConfigSelectOption::new("read-only", "Read-only"),
+                ],
+            )
+            .category(SessionConfigOptionCategory::Mode),
         ]
     }
 
@@ -780,6 +829,7 @@ mod tests {
         resume_internal_no_rollout: bool,
         delete_not_found: bool,
         request_permission: bool,
+        cancel_on_permission_deny: bool,
         block_prompt_until_cancel: bool,
         set_config_calls: Arc<Mutex<Vec<(String, String)>>>,
         deleted_sessions: Arc<Mutex<Vec<String>>>,
@@ -1088,11 +1138,20 @@ mod tests {
                                     ))
                                     .block_task()
                                     .await?;
+                                let denied = matches!(
+                                    &perm_response.outcome,
+                                    RequestPermissionOutcome::Selected(selected)
+                                        if selected.option_id.0.as_ref() == "deny"
+                                );
                                 state
                                     .permission_outcomes
                                     .lock()
                                     .unwrap()
                                     .push(perm_response.outcome);
+                                if denied && state.cancel_on_permission_deny {
+                                    return responder
+                                        .respond(PromptResponse::new(StopReason::Cancelled));
+                                }
                             }
 
                             if state.block_prompt_until_cancel {
@@ -1581,5 +1640,71 @@ mod tests {
 
         assert_eq!(finished, Some(RunOutcome::Succeeded));
         assert_eq!(state.prompt_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn applies_session_config_overrides_and_skips_unsupported_reasoning_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState::full();
+        let harness = state.harness().session_config("mode", "read-only");
+
+        let thread = harness
+            .create_thread(
+                dir.path(),
+                &ModelSettings {
+                    model: Some("model-b".to_owned()),
+                    reasoning_effort: Some("ultra-unsupported".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(thread.model, "Model B");
+        assert_eq!(thread.reasoning_effort, "low");
+        let calls = state.set_config_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("model".to_owned(), "model-b".to_owned()),
+                ("mode".to_owned(), "read-only".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn maps_agent_cancelled_stop_reason_after_permission_deny_to_cancelled_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_permission: true,
+            cancel_on_permission_deny: true,
+            ..MockAgentState::full()
+        };
+        let mut handle = state
+            .harness()
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "Edit file".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+
+        let mut finished = None;
+        while let Some(event) = handle.next_event().await {
+            match event {
+                RunEvent::ApprovalRequired(request) => {
+                    handle
+                        .respond(request.id, ApprovalDecision::Deny)
+                        .await
+                        .unwrap();
+                }
+                RunEvent::Finished(outcome) => finished = Some(outcome),
+                _ => {}
+            }
+        }
+
+        assert_eq!(finished, Some(RunOutcome::Cancelled));
     }
 }

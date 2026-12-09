@@ -24,7 +24,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
     AgentStatus, ApprovalRequest, ApprovalResponse, FollowUpRequest, HarnessError, PromptImage,
-    RunEvent, RunRequest,
+    RunEvent, RunOutcome, RunRequest,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -37,7 +37,7 @@ use crate::{
         resolve_cwd,
     },
     error::{is_fatal_session_error, is_not_found},
-    models::apply_model_settings,
+    models::{apply_model_settings, apply_session_config_overrides},
     transcript::UpdateReducer,
 };
 
@@ -82,6 +82,7 @@ impl SessionTarget {
 pub(crate) async fn run_prompt(
     transport: DynConnectTo<Client>,
     display_name: &'static str,
+    session_configs: Vec<(String, String)>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     request: RunRequest,
@@ -89,10 +90,10 @@ pub(crate) async fn run_prompt(
     approvals: mpsc::Receiver<ApprovalResponse>,
     follow_ups: mpsc::Receiver<FollowUpRequest>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<RunOutcome> {
     events.send(RunEvent::Status(AgentStatus::Starting)).await?;
     if cancel.is_cancelled() {
-        bail!("Cancelled");
+        return Ok(RunOutcome::Cancelled);
     }
 
     let (update_tx, update_rx) = mpsc::unbounded_channel::<SessionUpdate>();
@@ -106,7 +107,7 @@ pub(crate) async fn run_prompt(
     let notification_tx = update_tx.clone();
     let permission_target = Arc::clone(&target);
 
-    let outcome = Arc::new(Mutex::new(None::<Result<()>>));
+    let outcome = Arc::new(Mutex::new(None::<Result<RunOutcome>>));
     let outcome_slot = Arc::clone(&outcome);
     let events_clone = events.clone();
     let cancel_clone = cancel.clone();
@@ -144,6 +145,7 @@ pub(crate) async fn run_prompt(
             let result = drive_connection(
                 connection,
                 display_name,
+                session_configs,
                 pending_first_turn,
                 model_cache,
                 request,
@@ -164,13 +166,15 @@ pub(crate) async fn run_prompt(
     if let Some(result) = outcome.lock().expect("outcome lock poisoned").take() {
         return result;
     }
-    connection_result.map_err(anyhow::Error::from)
+    connection_result.map_err(anyhow::Error::from)?;
+    Ok(RunOutcome::Succeeded)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_connection(
     connection: ConnectionTo<Agent>,
     display_name: &'static str,
+    session_configs: Vec<(String, String)>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     request: RunRequest,
@@ -184,10 +188,10 @@ async fn drive_connection(
     mut approvals: mpsc::Receiver<ApprovalResponse>,
     mut follow_ups: mpsc::Receiver<FollowUpRequest>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<RunOutcome> {
     let initialize = tokio::select! {
         result = initialize_connection(&connection, display_name) => result?,
-        _ = cancel.cancelled() => bail!("Cancelled"),
+        _ = cancel.cancelled() => return Ok(RunOutcome::Cancelled),
         _ = events.closed() => bail!("Run closed"),
     };
 
@@ -207,7 +211,7 @@ async fn drive_connection(
             is_turnless,
             display_name,
         ) => result?,
-        _ = cancel.cancelled() => bail!("Cancelled"),
+        _ = cancel.cancelled() => return Ok(RunOutcome::Cancelled),
         _ = events.closed() => bail!("Run closed"),
     };
 
@@ -230,12 +234,15 @@ async fn drive_connection(
     )?;
 
     let applied_options = tokio::select! {
-        result = apply_model_settings(&connection, &session_id, config_options, &request.model_settings) => {
+        result = async {
+            let options = apply_model_settings(&connection, &session_id, config_options, &request.model_settings).await?;
+            apply_session_config_overrides(&connection, &session_id, options, &session_configs).await
+        } => {
             result?
         }
         _ = cancel.cancelled() => {
             close_session_if_supported(&connection, &initialize, session_id).await;
-            bail!("Cancelled");
+            return Ok(RunOutcome::Cancelled);
         }
         _ = events.closed() => {
             close_session_if_supported(&connection, &initialize, session_id).await;
@@ -270,7 +277,7 @@ async fn drive_connection(
             biased;
             _ = cancel.cancelled() => {
                 cancel_active_turn(&connection, &session_id, &mut pending_approvals, &mut prompt_future).await;
-                break Err(anyhow!("Cancelled"));
+                break Ok(RunOutcome::Cancelled);
             }
             _ = events.closed() => {
                 cancel_active_turn(&connection, &session_id, &mut pending_approvals, &mut prompt_future).await;
@@ -324,8 +331,8 @@ async fn drive_connection(
                     Ok(response) => match response.stop_reason {
                         StopReason::EndTurn
                         | StopReason::MaxTokens
-                        | StopReason::MaxTurnRequests => Ok(()),
-                        StopReason::Cancelled => Err(anyhow!("Cancelled")),
+                        | StopReason::MaxTurnRequests => Ok(RunOutcome::Succeeded),
+                        StopReason::Cancelled => Ok(RunOutcome::Cancelled),
                         StopReason::Refusal => Err(anyhow!("{display_name} refused to continue")),
                         other => Err(anyhow!("{display_name} stopped unexpectedly ({other:?})")),
                     },

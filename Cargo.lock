@@ -2587,6 +2587,8 @@ dependencies = [
  "async-trait",
  "t2code-harness",
  "t2code-harness-acp",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
