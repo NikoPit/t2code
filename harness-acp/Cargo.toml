@@ -3,9 +3,6 @@ name = "t2code-harness-acp"
 version.workspace = true
 edition.workspace = true
 
-[lib]
-path = "src/mod.rs"
-
 [dependencies]
 agent-client-protocol.workspace = true
 anyhow.workspace = true
