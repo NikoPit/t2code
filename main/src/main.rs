@@ -6,6 +6,10 @@ use t2code_config::Config;
 use t2code_harness::HarnessRegistry;
 use t2code_harness_antigravity::AntigravityHarness;
 use t2code_harness_codex::CodexHarness;
+use t2code_harness_command_code::CommandCodeHarness;
+use t2code_harness_hermes::HermesHarness;
+use t2code_harness_mistral_vibe::MistralVibeHarness;
+use t2code_harness_omp::OmpHarness;
 use t2code_harness_opencode::OpenCodeHarness;
 
 #[derive(Debug, Parser)]
@@ -29,10 +33,11 @@ async fn main() -> anyhow::Result<()> {
     let harnesses = HarnessRegistry::default()
         .with_if_installed(CodexHarness::default())
         .with_if_installed(AntigravityHarness::default())
-        .with_if_installed(OpenCodeHarness::default());
-    ensure!(
-        !harnesses.is_empty(),
-        "no supported harness is installed (install codex-acp, agy, or opencode)"
-    );
+        .with_if_installed(OpenCodeHarness::default())
+        .with_if_installed(MistralVibeHarness::default())
+        .with_if_installed(OmpHarness::default())
+        .with_if_installed(HermesHarness::default())
+        .with_if_installed(CommandCodeHarness::default());
+    ensure!(!harnesses.is_empty(), "no supported harness is installed");
     t2code_tui::run(directory, harnesses, Config::load()?).await
 }
