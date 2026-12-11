@@ -18,6 +18,7 @@ pub(super) struct Selection {
     content_starts: Rc<[usize]>,
     source_text: Rc<str>,
     source_ranges: Rc<[Option<Range<usize>>]>,
+    extra_lines: usize,
     area: Rect,
     scroll: usize,
     anchor: Option<Position>,
@@ -63,17 +64,20 @@ impl Selection {
             Rc::clone(&self.content_starts),
             Rc::from(""),
             source_ranges,
+            0,
             area,
             history_scroll,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn update_rendered(
         &mut self,
         lines: Rc<[Line<'static>]>,
         content_starts: Rc<[usize]>,
         source_text: Rc<str>,
         source_ranges: Rc<[Option<Range<usize>>]>,
+        extra_lines: usize,
         area: Rect,
         history_scroll: usize,
     ) -> usize {
@@ -85,7 +89,10 @@ impl Selection {
             // Reflow or an edit before the selection invalidates its coordinates.
             self.clear();
         }
-        let max_scroll = lines.len().saturating_sub(usize::from(area.height));
+        let max_scroll = lines
+            .len()
+            .saturating_add(extra_lines)
+            .saturating_sub(usize::from(area.height));
         let scroll = if self.active() {
             self.scroll
         } else {
@@ -96,6 +103,7 @@ impl Selection {
         self.content_starts = content_starts;
         self.source_text = source_text;
         self.source_ranges = source_ranges;
+        self.extra_lines = extra_lines;
         self.area = area;
         if self.dragging
             && let Some((x, y)) = self.pointer
@@ -109,6 +117,7 @@ impl Selection {
         self.scroll = self.scroll.saturating_add_signed(-isize::from(lines)).min(
             self.lines
                 .len()
+                .saturating_add(self.extra_lines)
                 .saturating_sub(usize::from(self.area.height)),
         );
     }
@@ -350,6 +359,7 @@ mod tests {
             Rc::from(vec![2, 2]),
             Rc::from("a long agent response"),
             Rc::from(vec![Some(0..6), Some(7..21)]),
+            0,
             area,
             0,
         );
@@ -370,6 +380,7 @@ mod tests {
                 Rc::from(vec![2; lines.len()]),
                 Rc::from(source_text),
                 Rc::from(source_ranges.into_iter().map(Some).collect::<Vec<_>>()),
+                0,
                 area,
                 0,
             );

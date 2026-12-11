@@ -1294,6 +1294,9 @@ mod tests {
             ui.app
                 .submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
+                .entry_id()
+                .is_some()
         );
         let expected = ModelSettings {
             model: Some("other-model".to_owned()),

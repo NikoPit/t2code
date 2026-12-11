@@ -2,8 +2,8 @@ mod conversation;
 mod footer;
 mod markdown;
 mod selection;
-mod status;
 mod threads;
+mod toast;
 mod wrapping;
 
 #[cfg(test)]
@@ -35,6 +35,11 @@ const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 const THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
+pub(crate) fn spinner_glyph(frame: usize) -> &'static str {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    SPINNER[frame % SPINNER.len()]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Threads,
@@ -63,6 +68,7 @@ struct Tui {
     harnesses: Vec<HarnessDescriptor>,
     threads: ThreadListView,
     conversation: ConversationView,
+    toasts: toast::Toasts,
     image_picker: Option<Picker>,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
@@ -76,6 +82,7 @@ impl Tui {
             harnesses,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
+            toasts: toast::Toasts::default(),
             image_picker: None,
             spinner_frame: 0,
             quit_deadline: None,
@@ -91,12 +98,7 @@ impl Tui {
 
     fn spinner_active(&self) -> bool {
         match self.screen {
-            Screen::Threads => self
-                .app
-                .threads()
-                .status()
-                .as_ref()
-                .is_some_and(|status| status.show_spinner()),
+            Screen::Threads => self.app.threads().active_operation().is_some(),
             Screen::Conversation => matches!(
                 self.app
                     .conversation()
@@ -219,6 +221,13 @@ impl Tui {
         let restore_selection = matches!(update.event, Some(RunEvent::ThreadIdChanged(_)))
             || self.threads.order.is_none();
         let focused_session = self.app.conversation().focused_id() == Some(update.session_id);
+        let follow_up_rejected = if focused_session
+            && let Some(RunEvent::FollowUpRejected { error, .. }) = &update.event
+        {
+            Some(format!("Could not send follow-up: {error}"))
+        } else {
+            None
+        };
         let transcript_changed = focused_session
             && matches!(
                 &update.event,
@@ -227,13 +236,21 @@ impl Tui {
                         | RunEvent::AssistantMessage { .. }
                         | RunEvent::Activity { .. }
                         | RunEvent::FollowUpAccepted { .. }
-                )
+                        | RunEvent::Diagnostic(_)
+                        | RunEvent::Finished(
+                            t2code_harness::RunOutcome::Failed(_)
+                                | t2code_harness::RunOutcome::Cancelled
+                        )
+                ) | None
             );
         if transcript_changed {
             self.conversation.invalidate_transcript_cache();
         }
         self.app
             .apply_session_run_update(update.session_id, update.event);
+        if let Some(error) = follow_up_rejected {
+            self.toasts.error(error);
+        }
         if self.screen == Screen::Conversation
             && self.app.conversation().focused_id() == Some(update.session_id)
         {
@@ -285,14 +302,14 @@ fn is_quit_key(event: &Event) -> bool {
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
-    match ui.screen {
-        Screen::Threads => ui.threads.draw(
-            frame,
-            &ui.app,
-            ui.spinner_frame,
-            ui.quit_deadline.is_some(),
-            &ui.harnesses,
-        ),
+    let quit_pending = ui.quit_deadline.is_some();
+    let has_toast = quit_pending || !ui.toasts.is_empty();
+    let reserved_top_left_width = match ui.screen {
+        Screen::Threads => {
+            ui.threads
+                .draw(frame, &ui.app, ui.spinner_frame, has_toast, &ui.harnesses);
+            "Threads ".len() as u16
+        }
         Screen::Conversation => {
             let conversation = ui
                 .app
@@ -343,14 +360,15 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
                 ui.app.conversation().focused_id().expect("thread is open"),
                 location,
                 ui.spinner_frame,
-                ui.quit_deadline.is_some(),
                 harness_name,
                 ui.app.focused_model_settings(),
                 model_display_name,
             );
             ui.threads.models.draw(frame);
+            0
         }
-    }
+    };
+    ui.toasts.draw(frame, quit_pending, reserved_top_left_width);
 }
 
 enum RuntimeInput {
@@ -361,6 +379,7 @@ enum RuntimeInput {
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
     QuitConfirmationExpired,
+    ToastExpired,
 }
 
 pub async fn run(working_dir: PathBuf, harnesses: impl HarnessSet, config: Config) -> Result<()> {
@@ -446,10 +465,7 @@ where
             )));
         }
         if let Some(error) = ui.app.take_unread_thread_store_error() {
-            ui.app
-                .set_thread_status(Some(t2code_app::threads::ThreadStatus::error(format!(
-                    "{error:#}"
-                ))));
+            ui.toasts.error(format!("{error:#}"));
         }
         if ui.threads.refresh_requested && thread_load.is_none() {
             ui.threads.refresh_requested = false;
@@ -459,6 +475,8 @@ where
                 harnesses,
             )));
         }
+        ui.toasts.prune_expired(Instant::now());
+        let toast_deadline = ui.toasts.next_deadline();
         terminal
             .draw(|frame| draw(frame, ui))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -467,6 +485,9 @@ where
             _ = async {
                 tokio::time::sleep_until(ui.quit_deadline.expect("quit confirmation is pending")).await;
             }, if ui.quit_deadline.is_some() => RuntimeInput::QuitConfirmationExpired,
+            _ = async {
+                tokio::time::sleep_until(toast_deadline.expect("toast is active")).await;
+            }, if toast_deadline.is_some() => RuntimeInput::ToastExpired,
             input = input_events.next() => RuntimeInput::Terminal(input),
             result = async { thread_load.as_mut().expect("thread load is pending").await },
                 if thread_load.is_some() => {
@@ -497,6 +518,7 @@ where
             RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
             RuntimeInput::RunUpdate(None) => {}
             RuntimeInput::QuitConfirmationExpired => ui.quit_deadline = None,
+            RuntimeInput::ToastExpired => ui.toasts.prune_expired(Instant::now()),
             RuntimeInput::AnimationTick => {
                 ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
             }
@@ -1158,14 +1180,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quit_hint_replaces_status_and_restores_it_on_both_screens() {
+    async fn quit_toast_overlays_without_hiding_progress_on_both_screens() {
         use ratatui::{Terminal, backend::TestBackend, style::Color};
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app).unwrap().status =
             Some(t2code_harness::AgentStatus::Working);
-        threads_mut(&mut ui.app).status =
-            Some(t2code_app::threads::ThreadStatus::info("Loading threads"));
+        threads_mut(&mut ui.app).active_operation =
+            Some(t2code_app::threads::ThreadOperation::Loading);
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         for screen in [Screen::Conversation, Screen::Threads] {
             ui.screen = screen;
@@ -1179,19 +1201,21 @@ mod tests {
             terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
             let buffer = terminal.backend().buffer();
             let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
-            let hint_y = if screen == Screen::Conversation {
-                7
-            } else {
-                10
-            };
-            assert!(row(hint_y).starts_with("Press Ctrl+C again to quit"));
-            assert_eq!(buffer[(0, hint_y)].fg, Color::Yellow);
-            let status_text = if screen == Screen::Conversation {
+            let full = (0..12).map(row).collect::<Vec<_>>().join("\n");
+            assert!(full.contains("Press Ctrl+C again to quit 🮈"));
+            assert_eq!(buffer[(79, 0)].symbol(), "🮈");
+            assert_eq!(buffer[(79, 0)].fg, Color::Yellow);
+            let progress_text = if screen == Screen::Conversation {
                 "Working"
             } else {
                 "Loading threads"
             };
-            assert!(!(0..12).any(|y| row(y).contains(status_text)));
+            if screen == Screen::Conversation {
+                assert!(full.contains(progress_text));
+            } else {
+                assert!(!full.contains(progress_text));
+            }
+
             dispatch(&mut ui, key(KeyCode::Up), &harness).await;
             terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
             let text = terminal
@@ -1202,12 +1226,26 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             assert!(!text.contains("Press Ctrl+C again to quit"));
-            let buffer = terminal.backend().buffer();
-            let restored_status = (0..80)
-                .map(|x| buffer[(x, hint_y)].symbol())
-                .collect::<String>();
-            assert!(restored_status.contains(status_text));
+            assert!(text.contains(progress_text));
         }
+    }
+
+    #[tokio::test]
+    async fn esc_dismisses_toasts_before_leaving_conversation_and_after_cancelling_runs() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.toasts.error("Image paste failed: no image");
+
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert!(ui.toasts.items().is_empty());
+
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+
+        ui.toasts.error("Could not load threads");
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(ui.toasts.items().is_empty());
     }
 
     #[tokio::test]
