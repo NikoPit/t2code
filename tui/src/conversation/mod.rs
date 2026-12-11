@@ -32,13 +32,16 @@ pub(super) struct ConversationLocation<'a> {
     pub in_worktree: bool,
 }
 
+pub(super) struct PendingImage {
+    pub(super) image: PromptImage,
+    pub(super) preview: Option<Protocol>,
+    pub(super) area: Cell<Option<Rect>>,
+}
+
 pub(super) struct ConversationView {
     pub(super) input: RefCell<TextArea<'static>>,
     input_area: RefCell<Option<Rect>>,
-    pub(super) pending_images: Vec<PromptImage>,
-    pub(super) pending_image_previews: Vec<Protocol>,
-    pending_image_preview_indices: Vec<usize>,
-    pending_image_preview_areas: RefCell<Vec<(Rect, usize)>>,
+    pub(super) pending_images: Vec<PendingImage>,
     pub(super) sent_image_previews: HashMap<SessionId, HashMap<TranscriptMessageId, Vec<Protocol>>>,
     pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: Cell<usize>,
@@ -52,6 +55,23 @@ pub(super) struct ConversationView {
     pub(super) command_suggestion_selected: usize,
 }
 
+#[derive(Clone)]
+struct RenderedEntry {
+    entry: t2code_app::conversation::TranscriptEntry,
+    lines: Vec<Line<'static>>,
+    content_starts: Vec<usize>,
+    source_ranges: Vec<Option<std::ops::Range<usize>>>,
+    source_text: String,
+}
+
+struct RenderedTranscript {
+    lines: Vec<Line<'static>>,
+    content_starts: Vec<usize>,
+    source_text: String,
+    source_ranges: Vec<Option<std::ops::Range<usize>>>,
+    entries: Vec<RenderedEntry>,
+}
+
 #[derive(Default)]
 struct TranscriptRenderCache {
     key: Option<(u16, bool, bool)>,
@@ -61,13 +81,7 @@ struct TranscriptRenderCache {
     content_starts: Rc<[usize]>,
     source_text: Rc<str>,
     source_ranges: Rc<[Option<std::ops::Range<usize>>]>,
-    entries: Vec<(
-        t2code_app::conversation::TranscriptEntry,
-        Vec<Line<'static>>,
-        Vec<usize>,
-        Vec<Option<std::ops::Range<usize>>>,
-        String,
-    )>,
+    entries: Vec<RenderedEntry>,
 }
 
 impl Default for ConversationView {
@@ -76,9 +90,6 @@ impl Default for ConversationView {
             input: RefCell::new(prompt_editor()),
             input_area: RefCell::new(None),
             pending_images: Vec::new(),
-            pending_image_previews: Vec::new(),
-            pending_image_preview_indices: Vec::new(),
-            pending_image_preview_areas: RefCell::new(Vec::new()),
             sent_image_previews: HashMap::new(),
             image_paste_error: None,
             history_scroll: Cell::new(0),
@@ -96,8 +107,9 @@ impl Default for ConversationView {
 
 impl ConversationView {
     fn image_preview_height(&self) -> u16 {
-        self.pending_image_previews
+        self.pending_images
             .iter()
+            .filter_map(|item| item.preview.as_ref())
             .map(|preview| preview.size().height.saturating_add(2))
             .max()
             .unwrap_or_default()
@@ -243,26 +255,26 @@ impl ConversationView {
             let preview_height = self
                 .image_preview_height()
                 .min(input_area.height.saturating_sub(1));
+            for item in &self.pending_images {
+                item.area.set(None);
+            }
             if preview_height > 0 {
-                let mut preview_areas = self.pending_image_preview_areas.borrow_mut();
-                preview_areas.clear();
+                let previews = self
+                    .pending_images
+                    .iter()
+                    .filter_map(|item| item.preview.as_ref().map(|preview| (item, preview)))
+                    .collect::<Vec<_>>();
                 draw_image_previews(
                     frame,
-                    &self.pending_image_previews,
+                    previews.iter().map(|(_, preview)| *preview),
                     input_area.x.saturating_add(2),
                     input_area.y,
                     input_area.right(),
                     preview_height,
                     |preview_index, rect| {
-                        if let Some(&image_index) =
-                            self.pending_image_preview_indices.get(preview_index)
-                        {
-                            preview_areas.push((rect, image_index));
-                        }
+                        previews[preview_index].0.area.set(Some(rect));
                     },
                 );
-            } else {
-                self.pending_image_preview_areas.borrow_mut().clear();
             }
             let editor_area = Rect::new(
                 input_area.x.saturating_add(2),
@@ -333,7 +345,7 @@ impl ConversationView {
             || cache.dirty
             || cache.transcript_len != conversation.transcript.len()
         {
-            let (lines, content_starts, source_text, source_ranges, entries) = render_transcript(
+            let rendered = render_transcript(
                 conversation,
                 area.width,
                 self.full_activity_details,
@@ -345,11 +357,11 @@ impl ConversationView {
                     &[]
                 },
             );
-            cache.lines = Rc::from(lines);
-            cache.content_starts = Rc::from(content_starts);
-            cache.source_text = Rc::from(source_text);
-            cache.source_ranges = Rc::from(source_ranges);
-            cache.entries = entries;
+            cache.lines = Rc::from(rendered.lines);
+            cache.content_starts = Rc::from(rendered.content_starts);
+            cache.source_text = Rc::from(rendered.source_text);
+            cache.source_ranges = Rc::from(rendered.source_ranges);
+            cache.entries = rendered.entries;
             cache.key = Some(key);
             cache.transcript_len = conversation.transcript.len();
             cache.dirty = false;
@@ -443,14 +455,14 @@ impl ConversationView {
         let line_index = scroll + usize::from(row.saturating_sub(area.y));
         let cache = self.transcript_cache.borrow();
         let mut entry_start = 0;
-        for (entry, lines, _, _, _) in &cache.entries {
-            let entry_end = entry_start + lines.len();
+        for rendered in &cache.entries {
+            let entry_end = entry_start + rendered.lines.len();
             if (entry_start..entry_end).contains(&line_index)
-                && let TranscriptContent::Assistant { text } = &entry.content
+                && let TranscriptContent::Assistant { text } = &rendered.entry.content
             {
                 return super::markdown::link_at(
                     text,
-                    &lines[line_index - entry_start],
+                    &rendered.lines[line_index - entry_start],
                     column.saturating_sub(area.x),
                     &self.working_dir.borrow(),
                 );
@@ -465,9 +477,9 @@ impl ConversationView {
     }
 }
 
-fn draw_image_previews(
+fn draw_image_previews<'a>(
     frame: &mut ratatui::Frame<'_>,
-    previews: &[Protocol],
+    previews: impl IntoIterator<Item = &'a Protocol>,
     start_x: u16,
     y: u16,
     right: u16,
@@ -475,7 +487,7 @@ fn draw_image_previews(
     mut on_rect: impl FnMut(usize, Rect),
 ) {
     let mut x = start_x;
-    for (index, preview) in previews.iter().enumerate() {
+    for (index, preview) in previews.into_iter().enumerate() {
         let size = preview.size();
         let width = size.width.saturating_add(2).min(right.saturating_sub(x));
         let height = size.height.saturating_add(2).min(max_height);
@@ -556,26 +568,8 @@ fn render_transcript(
     full_activity_details: bool,
     expanded_activity_groups: bool,
     image_previews: &HashMap<TranscriptMessageId, Vec<Protocol>>,
-    cached: &[(
-        t2code_app::conversation::TranscriptEntry,
-        Vec<Line<'static>>,
-        Vec<usize>,
-        Vec<Option<std::ops::Range<usize>>>,
-        String,
-    )],
-) -> (
-    Vec<Line<'static>>,
-    Vec<usize>,
-    String,
-    Vec<Option<std::ops::Range<usize>>>,
-    Vec<(
-        t2code_app::conversation::TranscriptEntry,
-        Vec<Line<'static>>,
-        Vec<usize>,
-        Vec<Option<std::ops::Range<usize>>>,
-        String,
-    )>,
-) {
+    cached: &[RenderedEntry],
+) -> RenderedTranscript {
     let mut lines = Vec::new();
     let mut content_starts = Vec::new();
     let mut source_ranges = Vec::new();
@@ -610,13 +604,13 @@ fn render_transcript(
             content_starts.push(2);
             source_ranges.push(None);
             if expanded_activity_groups {
-                rendered_entries.push((
-                    entry.clone(),
-                    lines[group_start..].to_vec(),
-                    content_starts[group_start..].to_vec(),
-                    vec![None],
-                    String::new(),
-                ));
+                rendered_entries.push(RenderedEntry {
+                    entry: entry.clone(),
+                    lines: lines[group_start..].to_vec(),
+                    content_starts: content_starts[group_start..].to_vec(),
+                    source_ranges: vec![None],
+                    source_text: String::new(),
+                });
                 for activity_entry in &conversation.transcript[index..end] {
                     let TranscriptContent::Activity(activity) = &activity_entry.content else {
                         unreachable!();
@@ -628,56 +622,48 @@ fn render_transcript(
                     lines.push(Line::default());
                     content_starts.push(0);
                     source_ranges.push(None);
-                    rendered_entries.push((
-                        activity_entry.clone(),
-                        lines[activity_start..].to_vec(),
-                        content_starts[activity_start..].to_vec(),
-                        source_ranges[activity_start..].to_vec(),
-                        String::new(),
-                    ));
+                    rendered_entries.push(RenderedEntry {
+                        entry: activity_entry.clone(),
+                        lines: lines[activity_start..].to_vec(),
+                        content_starts: content_starts[activity_start..].to_vec(),
+                        source_ranges: source_ranges[activity_start..].to_vec(),
+                        source_text: String::new(),
+                    });
                 }
             } else {
                 lines.push(Line::default());
                 content_starts.push(0);
                 source_ranges.push(None);
-                rendered_entries.push((
-                    entry.clone(),
-                    lines[group_start..].to_vec(),
-                    content_starts[group_start..].to_vec(),
-                    source_ranges[group_start..].to_vec(),
-                    String::new(),
-                ));
+                rendered_entries.push(RenderedEntry {
+                    entry: entry.clone(),
+                    lines: lines[group_start..].to_vec(),
+                    content_starts: content_starts[group_start..].to_vec(),
+                    source_ranges: source_ranges[group_start..].to_vec(),
+                    source_text: String::new(),
+                });
             }
             index = end;
             continue;
         }
-        if let Some((_, cached_lines, cached_starts, cached_ranges, cached_text)) =
-            cached.iter().find(|(old, _, _, _, _)| old == entry)
-        {
-            let source_base = if cached_text.is_empty() {
+        if let Some(cached_entry) = cached.iter().find(|old| old.entry == *entry) {
+            let source_base = if cached_entry.source_text.is_empty() {
                 source_text.len()
             } else {
                 if !source_text.is_empty() {
                     source_text.push_str("\n\n");
                 }
                 let base = source_text.len();
-                source_text.push_str(cached_text);
+                source_text.push_str(&cached_entry.source_text);
                 base
             };
-            lines.extend(cached_lines.iter().cloned());
-            content_starts.extend(cached_starts.iter().copied());
-            source_ranges.extend(cached_ranges.iter().map(|range| {
+            lines.extend(cached_entry.lines.iter().cloned());
+            content_starts.extend(cached_entry.content_starts.iter().copied());
+            source_ranges.extend(cached_entry.source_ranges.iter().map(|range| {
                 range
                     .as_ref()
                     .map(|range| source_base + range.start..source_base + range.end)
             }));
-            rendered_entries.push((
-                entry.clone(),
-                cached_lines.clone(),
-                cached_starts.clone(),
-                cached_ranges.clone(),
-                cached_text.clone(),
-            ));
+            rendered_entries.push(cached_entry.clone());
             index += 1;
             continue;
         }
@@ -725,11 +711,11 @@ fn render_transcript(
                 lines.push(Line::default());
                 content_starts.push(0);
                 source_ranges.push(None);
-                rendered_entries.push((
-                    entry.clone(),
-                    lines[start..].to_vec(),
-                    content_starts[start..].to_vec(),
-                    source_ranges[start..]
+                rendered_entries.push(RenderedEntry {
+                    entry: entry.clone(),
+                    lines: lines[start..].to_vec(),
+                    content_starts: content_starts[start..].to_vec(),
+                    source_ranges: source_ranges[start..]
                         .iter()
                         .map(|range| {
                             range
@@ -737,8 +723,8 @@ fn render_transcript(
                                 .map(|range| range.start - source_base..range.end - source_base)
                         })
                         .collect(),
-                    logical_text,
-                ));
+                    source_text: logical_text,
+                });
                 index += 1;
                 continue;
             }
@@ -764,41 +750,35 @@ fn render_transcript(
         lines.push(Line::default());
         content_starts.push(0);
         source_ranges.push(None);
-        rendered_entries.push((
-            entry.clone(),
-            lines[start..].to_vec(),
-            content_starts[start..].to_vec(),
-            source_ranges[start..].to_vec(),
-            String::new(),
-        ));
+        rendered_entries.push(RenderedEntry {
+            entry: entry.clone(),
+            lines: lines[start..].to_vec(),
+            content_starts: content_starts[start..].to_vec(),
+            source_ranges: source_ranges[start..].to_vec(),
+            source_text: String::new(),
+        });
         index += 1;
     }
-    (
+    RenderedTranscript {
         lines,
         content_starts,
         source_text,
         source_ranges,
-        rendered_entries,
-    )
+        entries: rendered_entries,
+    }
 }
 
 fn transcript_image_rows(
-    entries: &[(
-        t2code_app::conversation::TranscriptEntry,
-        Vec<Line<'static>>,
-        Vec<usize>,
-        Vec<Option<std::ops::Range<usize>>>,
-        String,
-    )],
+    entries: &[RenderedEntry],
     image_previews: &HashMap<TranscriptMessageId, Vec<Protocol>>,
 ) -> Vec<(usize, TranscriptMessageId)> {
     let mut row = 0;
     let mut image_rows = Vec::new();
-    for (entry, lines, _, _, _) in entries {
-        if image_previews.contains_key(&entry.id) {
-            image_rows.push((row, entry.id.clone()));
+    for rendered in entries {
+        if image_previews.contains_key(&rendered.entry.id) {
+            image_rows.push((row, rendered.entry.id.clone()));
         }
-        row += lines.len();
+        row += rendered.lines.len();
     }
     image_rows
 }
@@ -1053,7 +1033,10 @@ mod tests {
         .await;
 
         assert_eq!(ui.conversation.pending_images.len(), 1);
-        assert_eq!(ui.conversation.pending_images[0].data.as_ref(), b"first");
+        assert_eq!(
+            ui.conversation.pending_images[0].image.data.as_ref(),
+            b"first"
+        );
     }
 
     #[tokio::test]
@@ -1093,7 +1076,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
-        let preview_area = ui.conversation.pending_image_preview_areas.borrow()[0].0;
+        let preview_area = ui.conversation.pending_images[1].area.get().unwrap();
         dispatch(
             &mut ui,
             Event::Mouse(MouseEvent {
@@ -1108,7 +1091,7 @@ mod tests {
 
         assert_eq!(ui.conversation.pending_images.len(), 1);
         assert_eq!(
-            ui.conversation.pending_images[0].data.as_ref(),
+            ui.conversation.pending_images[0].image.data.as_ref(),
             b"without-preview"
         );
     }
@@ -1177,7 +1160,7 @@ mod tests {
             });
         let session = ui.app.conversation().focused_session().unwrap();
         let collapsed = render_transcript(session, 80, false, false, &HashMap::new(), &[])
-            .0
+            .lines
             .iter()
             .map(ToString::to_string)
             .collect::<String>();
@@ -1185,7 +1168,7 @@ mod tests {
         assert!(!collapsed.contains("cargo test"));
 
         let expanded = render_transcript(session, 80, false, true, &HashMap::new(), &[])
-            .0
+            .lines
             .iter()
             .map(ToString::to_string)
             .collect::<String>();
@@ -1205,7 +1188,7 @@ mod tests {
                 id: "activity-1".into(),
                 content: TranscriptContent::Activity(command_activity("echo hello")),
             });
-        let (lines, content_starts, source_text, source_ranges, _) = render_transcript(
+        let rendered = render_transcript(
             ui.app.conversation().focused_session().unwrap(),
             40,
             false,
@@ -1213,14 +1196,14 @@ mod tests {
             &HashMap::new(),
             &[],
         );
-        assert_eq!(content_starts[0], 2);
+        assert_eq!(rendered.content_starts[0], 2);
 
         let mut selection = Selection::default();
         selection.update_rendered(
-            Rc::from(lines),
-            Rc::from(content_starts),
-            Rc::from(source_text),
-            Rc::from(source_ranges),
+            Rc::from(rendered.lines),
+            Rc::from(rendered.content_starts),
+            Rc::from(rendered.source_text),
+            Rc::from(rendered.source_ranges),
             ratatui::layout::Rect::new(0, 0, 40, 10),
             0,
         );

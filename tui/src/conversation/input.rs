@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use super::super::threads::models::ModelPickerTarget;
 use clipboard_rs::{Clipboard, ClipboardContext, common::RustImage};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
@@ -10,7 +12,7 @@ use t2code_app::conversation::TranscriptContent;
 use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage, TranscriptMessageId};
 
 use super::super::{Screen, Tui};
-use super::ConversationView;
+use super::{ConversationView, PendingImage};
 
 pub(super) fn load_clipboard_image(
     picker: Option<Picker>,
@@ -403,7 +405,11 @@ impl Tui {
             }
             return;
         }
-        let images = std::mem::take(&mut self.conversation.pending_images);
+        let pending_images = std::mem::take(&mut self.conversation.pending_images);
+        let images = pending_images
+            .iter()
+            .map(|item| item.image.clone())
+            .collect::<Vec<_>>();
         let session_id = self
             .app
             .conversation()
@@ -416,11 +422,7 @@ impl Tui {
             .expect("thread is open");
         let is_follow_up = session.active_run.is_some();
         let transcript_len = session.transcript.len();
-        if self
-            .app
-            .submit_prompt(prompt, images.clone(), harnesses)
-            .await
-        {
+        if self.app.submit_prompt(prompt, images, harnesses).await {
             let image_entry_id = if is_follow_up {
                 self.app
                     .conversation()
@@ -434,22 +436,23 @@ impl Tui {
                     "local-user-{transcript_len}"
                 )))
             };
+            let previews = pending_images
+                .into_iter()
+                .filter_map(|item| item.preview)
+                .collect::<Vec<_>>();
             if let Some(image_entry_id) = image_entry_id
-                && !self.conversation.pending_image_previews.is_empty()
+                && !previews.is_empty()
             {
                 self.conversation
                     .sent_image_previews
                     .entry(session_id)
                     .or_default()
-                    .insert(
-                        image_entry_id,
-                        std::mem::take(&mut self.conversation.pending_image_previews),
-                    );
+                    .insert(image_entry_id, previews);
             }
             self.conversation.invalidate_transcript_cache();
             self.conversation.clear_prompt();
         } else {
-            self.conversation.pending_images = images;
+            self.conversation.pending_images = pending_images;
         }
     }
 }
@@ -474,19 +477,15 @@ impl ConversationView {
         *self.input.get_mut() = prompt_editor();
         *self.input_area.get_mut() = None;
         self.pending_images.clear();
-        self.pending_image_previews.clear();
-        self.pending_image_preview_indices.clear();
-        self.pending_image_preview_areas.borrow_mut().clear();
         self.history_scroll.set(0);
     }
 
     pub(crate) fn add_pasted_image(&mut self, image: PromptImage, preview: Option<Protocol>) {
-        let image_index = self.pending_images.len();
-        if let Some(preview) = preview {
-            self.pending_image_previews.push(preview);
-            self.pending_image_preview_indices.push(image_index);
-        }
-        self.pending_images.push(image);
+        self.pending_images.push(PendingImage {
+            image,
+            preview,
+            area: Cell::new(None),
+        });
     }
 
     fn remove_pending_image(&mut self, image_index: usize) -> bool {
@@ -494,20 +493,9 @@ impl ConversationView {
             return false;
         }
         self.pending_images.remove(image_index);
-        if let Some(preview_index) = self
-            .pending_image_preview_indices
-            .iter()
-            .position(|&index| index == image_index)
-        {
-            self.pending_image_previews.remove(preview_index);
-            self.pending_image_preview_indices.remove(preview_index);
+        for item in &self.pending_images {
+            item.area.set(None);
         }
-        for index in &mut self.pending_image_preview_indices {
-            if *index > image_index {
-                *index -= 1;
-            }
-        }
-        self.pending_image_preview_areas.borrow_mut().clear();
         true
     }
 
@@ -519,12 +507,11 @@ impl ConversationView {
     }
 
     pub(super) fn remove_pending_image_at(&mut self, x: u16, y: u16) -> bool {
-        let image_index = self
-            .pending_image_preview_areas
-            .borrow()
-            .iter()
-            .find(|(area, _)| area.contains(ratatui::layout::Position { x, y }))
-            .map(|(_, image_index)| *image_index);
+        let image_index = self.pending_images.iter().position(|item| {
+            item.area
+                .get()
+                .is_some_and(|area| area.contains(ratatui::layout::Position { x, y }))
+        });
         image_index.is_some_and(|index| self.remove_pending_image(index))
     }
 
