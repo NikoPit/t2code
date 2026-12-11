@@ -120,6 +120,15 @@ impl ModelMetadataCache {
     }
 }
 
+/// Result of attempting to delete or archive a session through the ACP agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteSessionOutcome {
+    /// The agent deleted or archived the session, or reported it as already absent.
+    Deleted,
+    /// The agent advertises neither session deletion nor session archiving.
+    Unsupported,
+}
+
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
 #[derive(Clone)]
 pub struct AcpHarness {
@@ -252,6 +261,74 @@ impl AcpHarness {
     #[must_use]
     pub fn config(&self) -> &AcpAgentConfig {
         &self.config
+    }
+
+    /// Attempts to delete or archive a session via the ACP agent.
+    ///
+    /// Returns [`DeleteSessionOutcome::Unsupported`] when the agent advertises neither
+    /// `session/delete` nor `session/archive`.
+    pub async fn try_delete_thread(&self, thread_id: &str) -> Result<DeleteSessionOutcome> {
+        self.delete_thread_inner(thread_id, false).await
+    }
+
+    async fn delete_thread_inner(
+        &self,
+        thread_id: &str,
+        allow_turnless_noop: bool,
+    ) -> Result<DeleteSessionOutcome> {
+        let session_id = SessionId::new(thread_id.to_owned());
+        let display_name = self.display_name;
+        let is_turnless = self
+            .pending_first_turn
+            .lock()
+            .expect("pending_first_turn lock poisoned")
+            .remove(thread_id);
+        self.model_cache
+            .lock()
+            .expect("model_cache lock poisoned")
+            .by_session
+            .remove(thread_id);
+
+        self.with_connection(move |connection, initialize| async move {
+            let caps = &initialize.agent_capabilities.session_capabilities;
+            let result = if caps.delete.is_some() {
+                send_request_raw(
+                    &connection,
+                    DeleteSessionRequest::new(session_id),
+                    REQUEST_TIMEOUT,
+                    || format!("{display_name} session deletion timed out"),
+                )
+                .await?
+                .map(|_| ())
+            } else if caps.archive.is_some() {
+                send_request_raw(
+                    &connection,
+                    ArchiveSessionRequest::new(session_id),
+                    REQUEST_TIMEOUT,
+                    || format!("{display_name} session archiving timed out"),
+                )
+                .await?
+                .map(|_| ())
+            } else if allow_turnless_noop && is_turnless {
+                return Ok(DeleteSessionOutcome::Deleted);
+            } else {
+                return Ok(DeleteSessionOutcome::Unsupported);
+            };
+
+            match result {
+                Ok(()) => Ok(DeleteSessionOutcome::Deleted),
+                Err(error)
+                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) =>
+                {
+                    Ok(DeleteSessionOutcome::Deleted)
+                }
+                Err(error) => {
+                    Err(error).with_context(|| format!("could not delete {display_name} session"))
+                }
+            }
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
     }
 
     #[cfg(test)]
@@ -561,59 +638,16 @@ impl Harness for AcpHarness {
     }
 
     async fn delete_thread(&self, _working_dir: &Path, thread_id: &str) -> Result<()> {
-        let session_id = SessionId::new(thread_id.to_owned());
-        let display_name = self.display_name;
-        let is_turnless = self
-            .pending_first_turn
-            .lock()
-            .expect("pending_first_turn lock poisoned")
-            .remove(thread_id);
-        self.model_cache
-            .lock()
-            .expect("model_cache lock poisoned")
-            .by_session
-            .remove(thread_id);
-
-        self.with_connection(move |connection, initialize| async move {
-            let caps = &initialize.agent_capabilities.session_capabilities;
-            let result = if caps.delete.is_some() {
-                send_request_raw(
-                    &connection,
-                    DeleteSessionRequest::new(session_id),
-                    REQUEST_TIMEOUT,
-                    || format!("{display_name} session deletion timed out"),
-                )
-                .await?
-                .map(|_| ())
-            } else if caps.archive.is_some() {
-                send_request_raw(
-                    &connection,
-                    ArchiveSessionRequest::new(session_id),
-                    REQUEST_TIMEOUT,
-                    || format!("{display_name} session archiving timed out"),
-                )
-                .await?
-                .map(|_| ())
-            } else if is_turnless {
-                return Ok(());
-            } else {
-                bail!("{display_name} does not support deleting sessions");
-            };
-
-            match result {
-                Ok(()) => Ok(()),
-                Err(error)
-                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) =>
-                {
-                    Ok(())
-                }
-                Err(error) => {
-                    Err(error).with_context(|| format!("could not delete {display_name} session"))
-                }
+        match self.delete_thread_inner(thread_id, true).await? {
+            DeleteSessionOutcome::Deleted => Ok(()),
+            DeleteSessionOutcome::Unsupported => {
+                let display_name = self.display_name;
+                Err(error::normalize(anyhow::anyhow!(
+                    "{display_name} does not support deleting sessions"
+                ))
+                .into())
             }
-        })
-        .await
-        .map_err(|error| error::normalize(error).into())
+        }
     }
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
@@ -1389,6 +1423,33 @@ mod tests {
             .delete_thread(dir.path(), "missing")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_delete_thread_reports_unsupported_when_delete_and_archive_are_absent() {
+        let unsupported_state = MockAgentState {
+            supports_delete: false,
+            supports_archive: false,
+            ..MockAgentState::full()
+        };
+        let outcome = unsupported_state
+            .harness()
+            .try_delete_thread("sess-1")
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeleteSessionOutcome::Unsupported);
+
+        let supported_state = MockAgentState::full();
+        let outcome = supported_state
+            .harness()
+            .try_delete_thread("sess-1")
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeleteSessionOutcome::Deleted);
+        assert_eq!(
+            supported_state.deleted_sessions.lock().unwrap().as_slice(),
+            &["sess-1"]
+        );
     }
 
     #[tokio::test]
