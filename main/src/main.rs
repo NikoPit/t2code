@@ -6,6 +6,7 @@ use t2code_config::Config;
 use t2code_harness::HarnessRegistry;
 use t2code_harness_antigravity::AntigravityHarness;
 use t2code_harness_codex::CodexHarness;
+use t2code_harness_opencode::OpenCodeHarness;
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -27,6 +28,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let harnesses = HarnessRegistry::default()
         .with(CodexHarness::default())
-        .with(AntigravityHarness::default());
+        .with(AntigravityHarness::default())
+        .with(OpenCodeHarness::default());
     t2code_tui::run(directory, harnesses, Config::load()?).await
 }
