@@ -1,4 +1,7 @@
-//! Antigravity harness over `t2code-harness-acp` with local session deletion fallback.
+//! Antigravity harness implemented as a thin wrapper over `t2code-harness-acp`.
+//!
+//! `agy acp` supports neither `session/delete` nor `session/archive`, so deletion falls back to
+//! removing the session's files from the agy data directories.
 
 use std::{
     collections::BTreeMap,
@@ -7,123 +10,35 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use async_trait::async_trait;
-use t2code_harness::{
-    Harness, HarnessThread, ModelCatalog, ModelSettings, RunHandle, RunRequest, ThreadMessage,
-};
-use t2code_harness_acp::{AcpHarness, DeleteSessionOutcome};
+use t2code_harness_acp::AcpHarness;
 
 const DEFAULT_GEMINI_DIR: &str = ".gemini";
 const DEFAULT_APP_DATA_DIR: &str = "antigravity-cli";
 const FALLBACK_APP_DATA_DIRS: &[&str] = &["antigravity", "antigravity-ide"];
 
-/// Antigravity exposed through its Agent Client Protocol (ACP) adapter (`agy acp`).
-#[derive(Clone, Debug)]
-pub struct AntigravityHarness {
-    inner: AcpHarness,
-}
-
-impl Default for AntigravityHarness {
-    fn default() -> Self {
-        Self::new()
+t2code_harness_acp::define_acp_harness! {
+    /// Antigravity exposed through its Agent Client Protocol (ACP) adapter (`agy acp`).
+    pub struct AntigravityHarness {
+        id: "antigravity",
+        display_name: "Antigravity",
+        default_command: "agy",
+        default_args: ["acp"],
+        delete_fallback: delete_local_session,
     }
 }
 
-impl AntigravityHarness {
-    /// Creates a harness using the default `agy acp` command from `PATH`.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_command("agy", ["acp"])
+/// Removes a session's local files. Called when the ACP agent cannot delete sessions.
+async fn delete_local_session(harness: &AcpHarness, thread_id: &str) -> Result<()> {
+    if !is_safe_session_id(thread_id) {
+        bail!("invalid Antigravity session id: {thread_id}");
     }
-
-    /// Creates a harness using a custom ACP adapter executable and arguments.
-    #[must_use]
-    pub fn with_command<I, S>(command: impl Into<PathBuf>, args: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self {
-            inner: AcpHarness::new(command)
-                .args(args)
-                .identity("antigravity", "Antigravity"),
-        }
-    }
-
-    /// Wraps a preconfigured [`AcpHarness`] with Antigravity identity.
-    #[must_use]
-    pub fn from_acp(harness: AcpHarness) -> Self {
-        Self {
-            inner: harness.identity("antigravity", "Antigravity"),
-        }
-    }
-
-    /// Returns the underlying [`AcpHarness`].
-    #[must_use]
-    pub fn acp(&self) -> &AcpHarness {
-        &self.inner
-    }
-
-    async fn delete_local_session(&self, thread_id: &str) -> Result<()> {
-        if !is_safe_session_id(thread_id) {
-            bail!("invalid Antigravity session id: {thread_id}");
-        }
-        let app_data_dirs = resolve_app_data_dirs(
-            self.inner.config().arguments(),
-            self.inner.config().environment(),
-        )
-        .context("could not locate Antigravity data directory")?;
-        let thread_id = thread_id.to_owned();
-        tokio::task::spawn_blocking(move || remove_local_session_files(&app_data_dirs, &thread_id))
-            .await
-            .context("Antigravity session deletion task failed")?
-    }
-}
-
-#[async_trait]
-impl Harness for AntigravityHarness {
-    fn id(&self) -> &'static str {
-        self.inner.id()
-    }
-
-    fn display_name(&self) -> &'static str {
-        self.inner.display_name()
-    }
-
-    fn is_installed(&self) -> bool {
-        self.inner.is_installed()
-    }
-
-    async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
-        self.inner.list_threads(working_dir).await
-    }
-
-    async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog> {
-        self.inner.list_models(working_dir).await
-    }
-
-    async fn create_thread(
-        &self,
-        working_dir: &Path,
-        settings: &ModelSettings,
-    ) -> Result<HarnessThread> {
-        self.inner.create_thread(working_dir, settings).await
-    }
-
-    async fn delete_thread(&self, _working_dir: &Path, thread_id: &str) -> Result<()> {
-        match self.inner.try_delete_thread(thread_id).await? {
-            DeleteSessionOutcome::Deleted => Ok(()),
-            DeleteSessionOutcome::Unsupported => self.delete_local_session(thread_id).await,
-        }
-    }
-
-    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
-        self.inner.load_thread(working_dir, thread_id).await
-    }
-
-    async fn start(&self, request: RunRequest) -> Result<RunHandle> {
-        self.inner.start(request).await
-    }
+    let app_data_dirs =
+        resolve_app_data_dirs(harness.config().arguments(), harness.config().environment())
+            .context("could not locate Antigravity data directory")?;
+    let thread_id = thread_id.to_owned();
+    tokio::task::spawn_blocking(move || remove_local_session_files(&app_data_dirs, &thread_id))
+        .await
+        .context("Antigravity session deletion task failed")?
 }
 
 fn is_safe_session_id(thread_id: &str) -> bool {

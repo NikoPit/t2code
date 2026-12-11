@@ -3,6 +3,9 @@
 ///
 /// The generated type implements [`Default`], [`t2code_harness::Harness`], and provides `new`,
 /// `with_command`, `from_acp`, and `acp` constructors/accessors.
+///
+/// The optional `delete_fallback` names an `async fn(&AcpHarness, &str) -> anyhow::Result<()>`
+/// that receives the thread id when the agent supports neither session deletion nor archiving.
 #[macro_export]
 macro_rules! define_acp_harness {
     (
@@ -11,7 +14,8 @@ macro_rules! define_acp_harness {
             id: $id:expr,
             display_name: $display_name:expr,
             default_command: $default_command:expr,
-            default_args: [$($default_arg:expr),* $(,)?] $(,)?
+            default_args: [$($default_arg:expr),* $(,)?]
+            $(, delete_fallback: $delete_fallback:path)? $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -105,11 +109,20 @@ macro_rules! define_acp_harness {
                 self.inner.create_thread(working_dir, settings).await
             }
 
+            #[allow(unreachable_code)]
             async fn delete_thread(
                 &self,
                 working_dir: &::std::path::Path,
                 thread_id: &str,
             ) -> $crate::__private::anyhow::Result<()> {
+                $(
+                    return match self.inner.try_delete_thread(thread_id).await? {
+                        $crate::DeleteSessionOutcome::Deleted => Ok(()),
+                        $crate::DeleteSessionOutcome::Unsupported => {
+                            $delete_fallback(&self.inner, thread_id).await
+                        }
+                    };
+                )?
                 self.inner.delete_thread(working_dir, thread_id).await
             }
 
