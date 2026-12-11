@@ -13,8 +13,6 @@ use super::{
     PendingFollowUp, PromptSubmission, TranscriptContent, TranscriptEntry, TranscriptMessageId,
 };
 
-const BACKGROUND_RUNNING_STATUS: &str = "Running in background";
-
 pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
     pub(crate) pending_listing: bool,
@@ -101,14 +99,8 @@ impl ThreadSession {
 
     fn sync_background_status(&mut self) {
         if self.session.is_some() && self.has_running_activity() {
-            self.status = Some(AgentStatus::Custom {
-                text: BACKGROUND_RUNNING_STATUS.to_owned(),
-                show_spinner: true,
-            });
-        } else if matches!(
-            &self.status,
-            Some(AgentStatus::Custom { text, .. }) if text == BACKGROUND_RUNNING_STATUS
-        ) {
+            self.status = Some(AgentStatus::RunningInBackground);
+        } else if matches!(self.status, Some(AgentStatus::RunningInBackground)) {
             self.status = None;
         }
     }

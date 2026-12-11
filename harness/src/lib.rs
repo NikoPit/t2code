@@ -225,6 +225,7 @@ pub struct FollowUpRequest {
 pub enum AgentStatus {
     Starting,
     Working,
+    RunningInBackground,
     WaitingForApproval,
     Cancelling,
     Custom { text: String, show_spinner: bool },
@@ -235,6 +236,7 @@ impl AgentStatus {
         match self {
             Self::Starting => "Starting",
             Self::Working => "Working",
+            Self::RunningInBackground => "Running in background",
             Self::WaitingForApproval => "Waiting for approval",
             Self::Cancelling => "Cancelling",
             Self::Custom { text, .. } => text,
@@ -243,7 +245,7 @@ impl AgentStatus {
 
     pub fn show_spinner(&self) -> bool {
         match self {
-            Self::Starting | Self::Working | Self::Cancelling => true,
+            Self::Starting | Self::Working | Self::RunningInBackground | Self::Cancelling => true,
             Self::WaitingForApproval => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }

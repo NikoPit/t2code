@@ -1267,13 +1267,7 @@ mod tests {
         {
             let session = app.conversation.focused_session().expect("thread is open");
             assert!(!session.has_active_turn());
-            assert_eq!(
-                session.status,
-                Some(AgentStatus::Custom {
-                    text: "Running in background".to_owned(),
-                    show_spinner: true,
-                })
-            );
+            assert_eq!(session.status, Some(AgentStatus::RunningInBackground));
             assert!(app.conversation.thread_is_running(&thread));
         }
 
