@@ -43,6 +43,7 @@ use crate::{
 
 pub(crate) struct RunContext {
     pub(crate) display_name: &'static str,
+    pub(crate) run_id: u64,
     pub(crate) session_configs: Vec<(String, String)>,
     pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
     pub(crate) model_cache: Arc<Mutex<ModelMetadataCache>>,
@@ -199,6 +200,7 @@ async fn drive_connection(
 ) -> Result<RunOutcome> {
     let RunContext {
         display_name,
+        run_id,
         session_configs,
         pending_first_turn,
         model_cache,
@@ -293,7 +295,7 @@ async fn drive_connection(
             .block_task(),
     );
 
-    let mut reducer = UpdateReducer::default();
+    let mut reducer = UpdateReducer::for_live_run(run_id);
     let mut pending_approvals = HashMap::<String, PendingApproval>::new();
     let mut next_approval_id = 0_u64;
 

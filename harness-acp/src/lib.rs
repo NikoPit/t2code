@@ -11,7 +11,10 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub use agent_client_protocol::AcpAgentConfig;
@@ -122,6 +125,7 @@ pub struct AcpHarness {
     session_configs: Vec<(String, String)>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
+    next_run_id: Arc<AtomicU64>,
     #[cfg(test)]
     test_transport: Option<TestTransportFactory>,
 }
@@ -154,6 +158,7 @@ impl AcpHarness {
             session_configs: Vec::new(),
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
+            next_run_id: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             test_transport: None,
         }
@@ -717,6 +722,7 @@ impl Harness for AcpHarness {
         let transport = self.transport();
         let context = run::RunContext {
             display_name: self.display_name,
+            run_id: self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1,
             session_configs: self.session_configs.clone(),
             pending_first_turn: Arc::clone(&self.pending_first_turn),
             model_cache: Arc::clone(&self.model_cache),
@@ -825,6 +831,7 @@ mod tests {
         request_permission: bool,
         cancel_on_permission_deny: bool,
         block_prompt_until_cancel: bool,
+        omit_message_ids: bool,
         set_config_calls: Arc<Mutex<Vec<(String, String)>>>,
         deleted_sessions: Arc<Mutex<Vec<String>>>,
         archived_sessions: Arc<Mutex<Vec<String>>>,
@@ -1092,14 +1099,15 @@ mod tests {
                         let cancel_notify = Arc::clone(&prompt_cancel);
                         let connection = cx.clone();
                         cx.spawn(async move {
+                            let mut chunk = ContentChunk::new(ContentBlock::Text(
+                                TextContent::new("Working on it."),
+                            ));
+                            if !state.omit_message_ids {
+                                chunk = chunk.message_id("msg-1");
+                            }
                             connection.send_notification(SessionNotification::new(
                                 req.session_id.clone(),
-                                SessionUpdate::AgentMessageChunk(
-                                    ContentChunk::new(ContentBlock::Text(TextContent::new(
-                                        "Working on it.",
-                                    )))
-                                    .message_id("msg-1"),
-                                ),
+                                SessionUpdate::AgentMessageChunk(chunk),
                             ))?;
 
                             connection.send_notification(SessionNotification::new(
@@ -1700,5 +1708,53 @@ mod tests {
         }
 
         assert_eq!(finished, Some(RunOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn consecutive_runs_without_message_ids_emit_distinct_assistant_item_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            omit_message_ids: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+
+        let mut first_handle = harness
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "First message".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+        let mut first_item_id = None;
+        while let Some(event) = first_handle.next_event().await {
+            if let RunEvent::AssistantTextDelta { item_id, .. } = event {
+                first_item_id = Some(item_id);
+            }
+        }
+
+        let mut second_handle = harness
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "Second message".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+        let mut second_item_id = None;
+        while let Some(event) = second_handle.next_event().await {
+            if let RunEvent::AssistantTextDelta { item_id, .. } = event {
+                second_item_id = Some(item_id);
+            }
+        }
+
+        assert!(first_item_id.is_some());
+        assert!(second_item_id.is_some());
+        assert_ne!(first_item_id, second_item_id);
     }
 }

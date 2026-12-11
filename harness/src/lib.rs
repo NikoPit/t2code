@@ -7,13 +7,13 @@ pub mod test_support;
 pub use error::HarnessError;
 
 use std::{
-    fmt,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::Result;
 use async_trait::async_trait;
+use derive_more::{AsRef, Display, From};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -59,7 +59,9 @@ pub struct ModelCatalog {
 }
 
 /// Identifies a registered harness (for example, `"codex"` or `"antigravity"`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, From)]
+#[as_ref(str)]
+#[from(forward)]
 pub struct HarnessId(String);
 
 impl HarnessId {
@@ -69,30 +71,6 @@ impl HarnessId {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-}
-
-impl AsRef<str> for HarnessId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for HarnessId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<String> for HarnessId {
-    fn from(id: String) -> Self {
-        Self(id)
-    }
-}
-
-impl From<&str> for HarnessId {
-    fn from(id: &str) -> Self {
-        Self(id.to_owned())
     }
 }
 
@@ -134,24 +112,13 @@ pub struct ThreadMessage {
     pub content: ThreadMessageContent,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, From)]
+#[from(forward)]
 pub struct TranscriptMessageId(String);
 
 impl TranscriptMessageId {
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-impl From<String> for TranscriptMessageId {
-    fn from(id: String) -> Self {
-        Self(id)
-    }
-}
-
-impl From<&str> for TranscriptMessageId {
-    fn from(id: &str) -> Self {
-        Self(id.to_owned())
     }
 }
 

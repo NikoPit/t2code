@@ -370,10 +370,11 @@ enum RuntimeInput {
 
 pub async fn run(working_dir: PathBuf, harnesses: impl HarnessSet, config: Config) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
-    let keyboard_enhancement_enabled = matches!(
-        crossterm::terminal::supports_keyboard_enhancement(),
-        Ok(true)
-    );
+    let keyboard_enhancement_enabled = cfg!(target_os = "macos")
+        || matches!(
+            crossterm::terminal::supports_keyboard_enhancement(),
+            Ok(true)
+        );
     let result = async {
         if keyboard_enhancement_enabled {
             execute!(
@@ -382,13 +383,6 @@ pub async fn run(working_dir: PathBuf, harnesses: impl HarnessSet, config: Confi
             )?;
         }
         execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
-        #[cfg(target_os = "macos")]
-        execute!(
-            std::io::stdout(),
-            crossterm::event::PushKeyboardEnhancementFlags(
-                crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
-            )
-        )?;
         run_terminal(&mut terminal, working_dir, harnesses, config).await
     }
     .await;
@@ -399,11 +393,6 @@ pub async fn run(working_dir: PathBuf, harnesses: impl HarnessSet, config: Confi
         std::io::stdout(),
         DisableBracketedPaste,
         DisableMouseCapture
-    );
-    #[cfg(target_os = "macos")]
-    let _ = execute!(
-        std::io::stdout(),
-        crossterm::event::PopKeyboardEnhancementFlags
     );
     ratatui::restore();
     result
