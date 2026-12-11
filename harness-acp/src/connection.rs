@@ -1,4 +1,5 @@
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -36,6 +37,42 @@ pub(crate) fn build_transport(
         return factory();
     }
     DynConnectTo::new(AcpAgent::new(config.clone()))
+}
+
+pub(crate) fn is_command_installed(command: &Path) -> bool {
+    let path_var = std::env::var_os("PATH");
+    command_exists_in_path(command, path_var.as_deref())
+}
+
+pub(crate) fn command_exists_in_path(command: &Path, path_var: Option<&OsStr>) -> bool {
+    if command.as_os_str().is_empty() {
+        return false;
+    }
+    if command.components().count() > 1 {
+        return is_executable_file(command);
+    }
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join(command)))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 pub(crate) fn resolve_cwd(working_dir: &Path) -> Result<PathBuf> {
@@ -117,5 +154,60 @@ pub(crate) async fn close_session_if_supported(
                 .block_task(),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_executable(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn detects_commands_by_path_and_in_path_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-agent");
+        create_executable(&bin);
+
+        let non_exec = dir.path().join("plain-file");
+        std::fs::write(&non_exec, "not executable").unwrap();
+
+        let sub_dir = dir.path().join("subdir");
+        std::fs::create_dir(&sub_dir).unwrap();
+
+        let path_env = std::env::join_paths([dir.path()]).unwrap();
+
+        assert!(command_exists_in_path(&bin, None));
+        assert!(!command_exists_in_path(&dir.path().join("missing"), None));
+        assert!(!command_exists_in_path(&sub_dir, None));
+        assert!(!command_exists_in_path(Path::new(""), Some(&path_env)));
+
+        assert!(command_exists_in_path(
+            Path::new("fake-agent"),
+            Some(&path_env)
+        ));
+        assert!(!command_exists_in_path(Path::new("fake-agent"), None));
+        assert!(!command_exists_in_path(
+            Path::new("missing-agent"),
+            Some(&path_env)
+        ));
+
+        #[cfg(unix)]
+        {
+            assert!(!command_exists_in_path(&non_exec, None));
+            assert!(!command_exists_in_path(
+                Path::new("plain-file"),
+                Some(&path_env)
+            ));
+        }
     }
 }

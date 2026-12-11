@@ -41,6 +41,16 @@ mod tests {
     }
 
     #[test]
+    fn delegates_is_installed_to_inner_acp_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = CodexHarness::with_command(
+            dir.path().join("missing-codex-acp"),
+            std::iter::empty::<&str>(),
+        );
+        assert!(!missing.is_installed());
+    }
+
+    #[test]
     fn from_acp_preserves_env_and_applies_codex_identity() {
         let harness = CodexHarness::from_acp(
             AcpHarness::new("/custom/codex-acp")

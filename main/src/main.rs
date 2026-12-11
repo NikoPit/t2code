@@ -27,8 +27,12 @@ async fn main() -> anyhow::Result<()> {
         directory.display()
     );
     let harnesses = HarnessRegistry::default()
-        .with(CodexHarness::default())
-        .with(AntigravityHarness::default())
-        .with(OpenCodeHarness::default());
+        .with_if_installed(CodexHarness::default())
+        .with_if_installed(AntigravityHarness::default())
+        .with_if_installed(OpenCodeHarness::default());
+    ensure!(
+        !harnesses.is_empty(),
+        "no supported harness is installed (install codex-acp, agy, or opencode)"
+    );
     t2code_tui::run(directory, harnesses, Config::load()?).await
 }

@@ -3,7 +3,7 @@ use std::{collections::HashSet, future::Future, path::PathBuf, time::Duration};
 use crate::conversation::ThreadSession;
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
-use t2code_harness::{HarnessId, HarnessSet, HarnessThread};
+use t2code_harness::{HarnessError, HarnessId, HarnessSet, HarnessThread};
 
 /// Result of listing threads for a single harness.
 pub struct HarnessThreadListResult {
@@ -168,6 +168,7 @@ impl crate::App {
         let mut items = Vec::new();
         let mut errors = Vec::new();
         let mut single_error = None;
+        let mut any_not_installed = false;
 
         for entry in results {
             match entry.result {
@@ -179,6 +180,9 @@ impl crate::App {
                     }
                     succeeded_ids.insert(entry.harness_id);
                     items.extend(threads);
+                }
+                Err(error) if HarnessError::is_not_installed(&error) => {
+                    any_not_installed = true;
                 }
                 Err(error) => {
                     if total == 1 {
@@ -192,10 +196,12 @@ impl crate::App {
         if succeeded_ids.is_empty() {
             let message = if let Some(error) = single_error {
                 format!("Could not load threads: {error}")
-            } else if errors.is_empty() {
-                "Could not load threads: No harnesses configured".to_owned()
-            } else {
+            } else if !errors.is_empty() {
                 format!("Could not load threads: {}", errors.join("; "))
+            } else if any_not_installed {
+                "Could not load threads: No harnesses installed".to_owned()
+            } else {
+                "Could not load threads: No harnesses configured".to_owned()
             };
             self.threads.status = Some(ThreadStatus::error(message));
             return false;
@@ -1139,5 +1145,49 @@ mod tests {
         let status = app.threads.status.as_ref().unwrap();
         assert_eq!(status.kind, StatusKind::Error);
         assert!(status.text.contains("Antigravity: Authentication required"));
+    }
+
+    #[test]
+    fn thread_refresh_silently_ignores_not_installed_harnesses() {
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        let ok = app.apply_thread_refresh_results(vec![
+            HarnessThreadListResult {
+                harness_id: HarnessId::from("codex"),
+                display_name: "Codex".to_owned(),
+                result: Ok(vec![thread("codex-1", "workspace")]),
+            },
+            HarnessThreadListResult {
+                harness_id: HarnessId::from("antigravity"),
+                display_name: "Antigravity".to_owned(),
+                result: Err(HarnessError::NotInstalled.into()),
+            },
+        ]);
+        assert!(ok);
+        assert_eq!(app.threads.items.len(), 1);
+        assert!(app.threads.status.is_none());
+    }
+
+    #[test]
+    fn thread_refresh_reports_no_harnesses_installed_when_all_are_missing() {
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        let ok = app.apply_thread_refresh_results(vec![
+            HarnessThreadListResult {
+                harness_id: HarnessId::from("codex"),
+                display_name: "Codex".to_owned(),
+                result: Err(HarnessError::NotInstalled.into()),
+            },
+            HarnessThreadListResult {
+                harness_id: HarnessId::from("antigravity"),
+                display_name: "Antigravity".to_owned(),
+                result: Err(HarnessError::NotInstalled.into()),
+            },
+        ]);
+        assert!(!ok);
+        let status = app.threads.status.as_ref().unwrap();
+        assert_eq!(status.kind, StatusKind::Error);
+        assert_eq!(
+            status.text,
+            "Could not load threads: No harnesses installed"
+        );
     }
 }
