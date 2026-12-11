@@ -17,17 +17,17 @@ pub struct RunUpdate {
     pub event: Option<RunEvent>,
 }
 
-/// Outcome of submitting a prompt to the focused conversation.
+/// Outcome of sending a prompt to the focused conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptSubmission {
     /// No thread was open, or the prompt had neither text nor images.
     Ignored,
-    /// Started a new run and appended the user message under `entry_id`.
-    Started { entry_id: TranscriptMessageId },
-    /// Recorded the user message under `entry_id`, but starting the run failed and logged an error
-    /// to the transcript.
-    StartFailed { entry_id: TranscriptMessageId },
-    /// Queued a follow-up on the active run; once accepted it appears under `entry_id`.
+    /// Sent the prompt to the agent (starting a turn on the current thread) under `entry_id`.
+    Sent { entry_id: TranscriptMessageId },
+    /// Recorded the user message under `entry_id`, but sending it to the agent failed and appended
+    /// an error to the transcript.
+    SendFailed { entry_id: TranscriptMessageId },
+    /// Queued a follow-up on the in-progress turn; once accepted it appears under `entry_id`.
     QueuedFollowUp { entry_id: TranscriptMessageId },
 }
 
@@ -36,8 +36,8 @@ impl PromptSubmission {
     pub fn entry_id(&self) -> Option<&TranscriptMessageId> {
         match self {
             Self::Ignored => None,
-            Self::Started { entry_id }
-            | Self::StartFailed { entry_id }
+            Self::Sent { entry_id }
+            | Self::SendFailed { entry_id }
             | Self::QueuedFollowUp { entry_id } => Some(entry_id),
         }
     }
@@ -45,8 +45,8 @@ impl PromptSubmission {
     pub fn into_entry_id(self) -> Option<TranscriptMessageId> {
         match self {
             Self::Ignored => None,
-            Self::Started { entry_id }
-            | Self::StartFailed { entry_id }
+            Self::Sent { entry_id }
+            | Self::SendFailed { entry_id }
             | Self::QueuedFollowUp { entry_id } => Some(entry_id),
         }
     }
@@ -404,7 +404,7 @@ mod tests {
             app.submit_prompt("first prompt".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap(),
-            PromptSubmission::Started { .. }
+            PromptSubmission::Sent { .. }
         ));
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-0".into(),
@@ -415,7 +415,7 @@ mod tests {
             app.submit_prompt("second prompt".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap(),
-            PromptSubmission::Started { .. }
+            PromptSubmission::Sent { .. }
         ));
         assert_eq!(
             app.conversation
@@ -488,7 +488,7 @@ mod tests {
             app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap(),
-            PromptSubmission::Started { .. }
+            PromptSubmission::Sent { .. }
         ));
 
         assert_eq!(
@@ -1037,7 +1037,7 @@ mod tests {
             app.submit_prompt("  hello\nworld  ".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap(),
-            PromptSubmission::Started { .. }
+            PromptSubmission::Sent { .. }
         ));
         assert!(
             app.submit_prompt("second".to_owned(), Vec::new(), &harness)
@@ -1172,7 +1172,7 @@ mod tests {
             app.submit_prompt("Turn 1".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap(),
-            PromptSubmission::Started { .. }
+            PromptSubmission::Sent { .. }
         ));
         app.apply_run_event(RunEvent::AssistantTextDelta {
             item_id: "assistant-1".into(),
@@ -1188,7 +1188,7 @@ mod tests {
             app.submit_prompt("Turn 2".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap(),
-            PromptSubmission::Started { .. }
+            PromptSubmission::Sent { .. }
         ));
         app.apply_run_event(RunEvent::AssistantTextDelta {
             item_id: "assistant-1".into(),
@@ -1211,7 +1211,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_failure_returns_start_failed_and_appends_error_to_transcript() {
+    async fn send_failure_returns_send_failed_and_appends_error_to_transcript() {
         struct StartFailingHarness(TestHarness);
 
         #[async_trait::async_trait]
@@ -1276,8 +1276,8 @@ mod tests {
             .submit_prompt("hello".to_owned(), Vec::new(), &harness)
             .await
             .unwrap();
-        let PromptSubmission::StartFailed { entry_id } = submission else {
-            panic!("expected StartFailed, got {submission:?}");
+        let PromptSubmission::SendFailed { entry_id } = submission else {
+            panic!("expected SendFailed, got {submission:?}");
         };
 
         let session = app.conversation.focused_session().expect("thread is open");

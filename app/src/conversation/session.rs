@@ -333,7 +333,7 @@ impl ThreadSession {
         {
             Ok(run) => {
                 self.active_run = Some(run);
-                Ok(PromptSubmission::Started { entry_id })
+                Ok(PromptSubmission::Sent { entry_id })
             }
             Err(error) => {
                 self.status = None;
@@ -343,7 +343,7 @@ impl ThreadSession {
                         text: error.to_string(),
                     },
                 );
-                Ok(PromptSubmission::StartFailed { entry_id })
+                Ok(PromptSubmission::SendFailed { entry_id })
             }
         }
     }

@@ -95,9 +95,10 @@ impl App {
         self.apply_run_update(Some(event));
     }
 
-    /// Submits a prompt or queues a follow-up for the focused conversation.
+    /// Sends a prompt to the focused thread's agent.
     ///
-    /// Follow-ups stay pending until the run reports that the backend accepted them.
+    /// When the agent is idle, this dispatches the prompt as a new turn on the current thread.
+    /// When a turn is already active, it queues the prompt as a follow-up until accepted.
     pub async fn submit_prompt(
         &mut self,
         prompt: String,
