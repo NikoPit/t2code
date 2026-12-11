@@ -2595,8 +2595,6 @@ dependencies = [
 name = "t2code-harness-antigravity"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "t2code-harness",
  "t2code-harness-acp",
  "tempfile",
@@ -2607,8 +2605,6 @@ dependencies = [
 name = "t2code-harness-codex"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
  "t2code-harness",
  "t2code-harness-acp",
  "tempfile",
