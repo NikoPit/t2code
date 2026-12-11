@@ -10,6 +10,7 @@ t2code-app.workspace = true
 t2code-config.workspace = true
 t2code-harness.workspace = true
 t2code-harness-antigravity.workspace = true
+t2code-harness-claude-code.workspace = true
 t2code-harness-codex.workspace = true
 t2code-harness-command-code.workspace = true
 t2code-harness-hermes.workspace = true
