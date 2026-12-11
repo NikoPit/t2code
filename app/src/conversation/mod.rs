@@ -666,6 +666,7 @@ mod tests {
             std::env::temp_dir(),
             crate::Config {
                 auto_approve_requests: true,
+                ..crate::Config::default()
             },
         );
         app.conversation.open(test_thread(), Vec::new());

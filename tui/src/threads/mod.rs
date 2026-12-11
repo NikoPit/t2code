@@ -38,6 +38,8 @@ pub(super) struct ThreadListView {
     pub(super) pending_delete: Option<HarnessThread>,
     pub(super) models: models::ModelPickerView,
     pub(super) order: Option<Vec<ThreadKey>>,
+    /// Shows threads beyond the per-directory limit.
+    pub(super) show_all: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -93,17 +95,18 @@ impl ThreadListView {
             areas[0],
         );
 
-        let groups = thread_groups(app, self.order.as_deref());
+        let groups = thread_groups(app, self);
         let selected_index = groups
             .iter()
-            .flat_map(|(_, indices)| indices)
+            .flat_map(|group| &group.threads)
             .nth(self.selected)
             .copied();
         let mut lines = Vec::new();
         let mut selected_row = 0;
         let group_count = groups.len();
-        for (group_index, (directory, thread_indices)) in groups.into_iter().enumerate() {
-            let heading = directory
+        for (group_index, group) in groups.into_iter().enumerate() {
+            let heading = group
+                .directory
                 .as_deref()
                 .map(display_path)
                 .unwrap_or_else(|| "Unknown working directory".to_owned());
@@ -114,7 +117,7 @@ impl ThreadListView {
                 lines.push(Line::from(Span::styled(line, heading_style)));
             }
 
-            for index in thread_indices {
+            for index in group.threads {
                 let thread = &threads.items[index];
                 let selected = Some(index) == selected_index;
                 if selected {
@@ -173,6 +176,9 @@ impl ThreadListView {
                     row.push(Span::styled(label, label_style));
                 }
                 lines.push(Line::from(row));
+            }
+            if group.overflow > 0 {
+                lines.push(overflow_line(group.overflow, self.show_all));
             }
             if group_index + 1 < group_count {
                 lines.push(Line::default());
@@ -241,10 +247,18 @@ impl ThreadListView {
     }
 }
 
-fn thread_groups(app: &App, order: Option<&[ThreadKey]>) -> Vec<(Option<PathBuf>, Vec<usize>)> {
-    let mut groups = Vec::<(Option<std::path::PathBuf>, Vec<usize>)>::new();
+struct ThreadGroup {
+    directory: Option<PathBuf>,
+    /// Indices into the backing thread list, in display order.
+    threads: Vec<usize>,
+    /// Threads beyond the per-directory limit, hidden unless all threads are shown.
+    overflow: usize,
+}
+
+fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
+    let mut groups = Vec::<(Option<PathBuf>, Vec<usize>)>::new();
     let mut indices = (0..app.threads().items().len()).collect::<Vec<_>>();
-    if let Some(order) = order {
+    if let Some(order) = view.order.as_deref() {
         indices.sort_by_key(|index| {
             let thread = &app.threads().items()[*index];
             order
@@ -265,17 +279,70 @@ fn thread_groups(app: &App, order: Option<&[ThreadKey]>) -> Vec<(Option<PathBuf>
             groups.push((directory, vec![index]));
         }
     }
+
+    let limit = app.config().threads_per_directory;
     groups
+        .into_iter()
+        .map(|(directory, indices)| {
+            let mut threads = Vec::new();
+            let mut overflow = 0;
+            let mut shown = 0;
+            for index in indices {
+                if always_shown(app, &app.threads().items()[index]) {
+                    threads.push(index);
+                } else if limit == 0 || shown < limit {
+                    shown += 1;
+                    threads.push(index);
+                } else {
+                    overflow += 1;
+                    if view.show_all {
+                        threads.push(index);
+                    }
+                }
+            }
+            ThreadGroup {
+                directory,
+                threads,
+                overflow,
+            }
+        })
+        .collect()
+}
+
+/// Threads that need attention or are focused never collapse.
+fn always_shown(app: &App, thread: &HarnessThread) -> bool {
+    let conversations = app.conversation();
+    conversations.thread_is_running(thread)
+        || conversations.thread_has_unread_completion(thread)
+        || conversations
+            .focused_session()
+            .and_then(|session| session.current_thread.as_ref())
+            .is_some_and(|current| current.same_thread(thread))
 }
 
 fn displayed_threads<'a>(
     app: &'a App,
-    order: Option<&[ThreadKey]>,
-) -> impl Iterator<Item = &'a HarnessThread> {
-    thread_groups(app, order)
+    view: &ThreadListView,
+) -> impl Iterator<Item = &'a HarnessThread> + use<'a> {
+    thread_groups(app, view)
         .into_iter()
-        .flat_map(|(_, indices)| indices)
+        .flat_map(|group| group.threads)
         .map(|index| &app.threads().items()[index])
+}
+
+fn overflow_line(overflow: usize, show_all: bool) -> Line<'static> {
+    let muted = Style::default().fg(Color::DarkGray);
+    let (text, action) = if show_all {
+        (String::new(), " show less")
+    } else {
+        let noun = if overflow == 1 { "thread" } else { "threads" };
+        (format!("+ {overflow} more {noun} "), " show all")
+    };
+    Line::from(vec![
+        Span::styled(format!("    {text}("), muted),
+        Span::styled("a", muted.add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{action})"), muted),
+    ])
 }
 
 fn draw_delete_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread: &HarnessThread) {
@@ -819,6 +886,118 @@ mod tests {
         assert!(!text.contains("ctrl+c quit"));
         assert!(!text.contains("Ask Codex"));
         assert!(!text.contains("shift+enter"));
+    }
+
+    fn numbered_threads(count: usize, working_dir: &std::path::Path) -> Vec<HarnessThread> {
+        (0..count)
+            .map(|index| HarnessThread {
+                id: format!("thread-{index}"),
+                name: Some(format!("Thread {index}")),
+                working_dir: Some(working_dir.to_owned()),
+                ..test_thread()
+            })
+            .collect()
+    }
+
+    fn screen_text(ui: &mut Tui, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn threads_beyond_the_directory_limit_collapse_until_a_is_pressed() {
+        let harness = TestHarness::default();
+        let first = std::path::PathBuf::from("work/first");
+        let second = std::path::PathBuf::from("work/second");
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        let mut threads = numbered_threads(8, &first);
+        threads.push(HarnessThread {
+            id: "other".to_owned(),
+            name: Some("Other".to_owned()),
+            working_dir: Some(second),
+            ..test_thread()
+        });
+        threads_mut(&mut ui.app).items = threads.clone();
+        // The focused thread stays visible even beyond the limit.
+        ui.app.open_loaded_thread(threads[7].clone(), Vec::new());
+
+        let text = screen_text(&mut ui, 60, 20);
+        assert!(text.iter().any(|line| line.ends_with("Thread 4")));
+        assert!(!text.iter().any(|line| line.ends_with("Thread 5")));
+        assert!(!text.iter().any(|line| line.ends_with("Thread 6")));
+        assert!(text.iter().any(|line| line.ends_with("Thread 7")));
+        assert!(text.contains(&"    + 2 more threads (a show all)".to_owned()));
+        assert!(text.iter().any(|line| line.ends_with("Other")));
+
+        for _ in 0..10 {
+            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        }
+        assert_eq!(ui.selected_thread().unwrap().id, "other");
+        assert_eq!(ui.threads.selected, 6);
+        for _ in 0..2 {
+            dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        }
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-4");
+
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-4");
+        let text = screen_text(&mut ui, 60, 20);
+        assert!(text.iter().any(|line| line.ends_with("Thread 5")));
+        assert!(text.iter().any(|line| line.ends_with("Thread 6")));
+        assert!(text.contains(&"    (a show less)".to_owned()));
+        assert!(!text.iter().any(|line| line.contains("more threads")));
+        for _ in 0..10 {
+            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        }
+        assert_eq!(ui.selected_thread().unwrap().id, "other");
+
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "other");
+        assert!(
+            screen_text(&mut ui, 60, 20).contains(&"    + 2 more threads (a show all)".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_zero_directory_limit_shows_every_thread() {
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config {
+                threads_per_directory: 0,
+                ..t2code_app::Config::default()
+            },
+        );
+        threads_mut(&mut ui.app).items = numbered_threads(8, &std::env::temp_dir());
+        let text = screen_text(&mut ui, 60, 16);
+        assert!(text.iter().any(|line| line.ends_with("Thread 7")));
+        assert!(!text.iter().any(|line| line.contains("(a show")));
+    }
+
+    #[test]
+    fn a_single_hidden_thread_uses_the_singular_label() {
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        threads_mut(&mut ui.app).items = numbered_threads(6, &std::env::temp_dir());
+        let text = screen_text(&mut ui, 60, 16);
+        assert!(text.contains(&"    + 1 more thread (a show all)".to_owned()));
     }
 
     #[test]
