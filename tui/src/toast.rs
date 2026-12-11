@@ -91,8 +91,9 @@ impl Toasts {
         if area.width < 8 || area.height == 0 {
             return;
         }
+        let right_margin = u16::from(area.width >= 20);
         let mut cursor_y = if area.height > 2 { area.y + 1 } else { area.y };
-        let max_box_width = area.width.min(MAX_TOAST_WIDTH);
+        let max_box_width = area.width.saturating_sub(right_margin).min(MAX_TOAST_WIDTH);
 
         let entries = quit_pending
             .then_some((ToastKind::Warning, "Press Ctrl+C again to quit"))
@@ -106,8 +107,8 @@ impl Toasts {
             .take(MAX_VISIBLE_TOASTS);
 
         for (kind, message) in entries {
-            // Layout per line: " " + "! " (or "  ") + message + padding + " ▎"
-            let chrome_width = 5;
+            // Layout per line: " ▎ " + message
+            let chrome_width = 3;
             let max_text_width = max_box_width.saturating_sub(chrome_width).max(1);
             let wrapped = wrap_toast_message(message, max_text_width);
             let text_width = wrapped
@@ -121,7 +122,7 @@ impl Toasts {
                 break;
             }
             let rect = Rect::new(
-                area.right().saturating_sub(box_width),
+                area.right().saturating_sub(right_margin + box_width),
                 cursor_y,
                 box_width,
                 box_height,
@@ -135,23 +136,12 @@ impl Toasts {
             let text_style = Style::default().fg(color);
             let lines = wrapped
                 .into_iter()
-                .enumerate()
-                .map(|(index, line)| {
-                    let line_width = UnicodeWidthStr::width(line.as_str()) as u16;
-                    let pad = usize::from(text_width.saturating_sub(line_width));
-                    let mut spans = vec![Span::raw(" ")];
-                    if index == 0 {
-                        spans.push(Span::styled("! ", accent_style));
-                    } else {
-                        spans.push(Span::raw("  "));
-                    }
-                    spans.push(Span::styled(line, text_style));
-                    if pad > 0 {
-                        spans.push(Span::raw(" ".repeat(pad)));
-                    }
-                    spans.push(Span::raw(" "));
-                    spans.push(Span::styled("▎", accent_style));
-                    Line::from(spans)
+                .map(|line| {
+                    Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled("▎ ", accent_style),
+                        Span::styled(line, text_style),
+                    ])
                 })
                 .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(Text::from(lines)), rect);
@@ -222,13 +212,17 @@ mod tests {
             .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("! Press Ctrl+C again to quit ▎"));
-        assert!(text.contains("! Could not create thread."));
-        assert!(text.contains("The worktree was kept at"));
-        assert_eq!(buffer[(79, 1)].symbol(), "▎");
-        assert_eq!(buffer[(79, 1)].fg, Color::Yellow);
-        assert_eq!(buffer[(79, 3)].symbol(), "▎");
-        assert_eq!(buffer[(79, 3)].fg, Color::Red);
+        assert!(text.contains("▎ Press Ctrl+C again to quit"));
+        assert!(text.contains("▎ Could not create thread. The worktree was kept at"));
+        assert!(text.contains("▎ /tmp/example/worktree"));
+        let quit_bar_x = (0..80)
+            .find(|&x| buffer[(x, 1)].symbol() == "▎")
+            .expect("quit toast bar rendered");
+        assert_eq!(buffer[(quit_bar_x, 1)].fg, Color::Yellow);
+        let error_bar_x = (0..80)
+            .find(|&x| buffer[(x, 3)].symbol() == "▎")
+            .expect("error toast bar rendered");
+        assert_eq!(buffer[(error_bar_x, 3)].fg, Color::Red);
     }
 
     #[test]
