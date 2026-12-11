@@ -4,6 +4,7 @@ members = [
     "harness",
     "harness-acp",
     "harness-antigravity",
+    "harness-claude-code",
     "harness-codex",
     "harness-command-code",
     "harness-hermes",
@@ -24,6 +25,7 @@ edition = "2024"
 t2code-harness = { path = "harness", version = "0.1.0" }
 t2code-harness-acp = { path = "harness-acp", version = "0.1.0" }
 t2code-harness-antigravity = { path = "harness-antigravity", version = "0.1.0" }
+t2code-harness-claude-code = { path = "harness-claude-code", version = "0.1.0" }
 t2code-harness-codex = { path = "harness-codex", version = "0.1.0" }
 t2code-harness-command-code = { path = "harness-command-code", version = "0.1.0" }
 t2code-harness-hermes = { path = "harness-hermes", version = "0.1.0" }

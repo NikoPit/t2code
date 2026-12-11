@@ -2530,6 +2530,7 @@ dependencies = [
  "t2code-config",
  "t2code-harness",
  "t2code-harness-antigravity",
+ "t2code-harness-claude-code",
  "t2code-harness-codex",
  "t2code-harness-command-code",
  "t2code-harness-hermes",
@@ -2598,6 +2599,16 @@ dependencies = [
 
 [[package]]
 name = "t2code-harness-antigravity"
+version = "0.1.0"
+dependencies = [
+ "t2code-harness",
+ "t2code-harness-acp",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "t2code-harness-claude-code"
 version = "0.1.0"
 dependencies = [
  "t2code-harness",
