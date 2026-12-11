@@ -63,6 +63,15 @@ impl TranscriptEntry {
     }
 }
 
+/// Sort priority for threads in the thread list, from highest to lowest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThreadOrderPriority {
+    WaitingForApproval,
+    Unread,
+    Running,
+    Other,
+}
+
 pub struct Conversation {
     pub(super) unread_threads: super::unread_thread_store::UnreadThreadStore,
     pub(super) sessions: HashMap<SessionId, ThreadSession>,
@@ -139,6 +148,19 @@ impl Conversation {
     /// An ended run may have succeeded, failed, been cancelled, or disconnected.
     pub fn thread_has_unread_completion(&self, thread: &HarnessThread) -> bool {
         !self.thread_is_running(thread) && self.unread_threads.contains(thread)
+    }
+
+    /// Returns the thread list sort priority for `thread`.
+    pub fn thread_order_priority(&self, thread: &HarnessThread) -> ThreadOrderPriority {
+        if self.thread_is_waiting_for_approval(thread) {
+            ThreadOrderPriority::WaitingForApproval
+        } else if self.thread_has_unread_completion(thread) {
+            ThreadOrderPriority::Unread
+        } else if self.thread_is_running(thread) {
+            ThreadOrderPriority::Running
+        } else {
+            ThreadOrderPriority::Other
+        }
     }
 
     /// Clears the focused thread's `(Unread)` status and saves that it has been viewed.

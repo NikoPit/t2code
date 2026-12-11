@@ -207,11 +207,7 @@ impl Tui {
     }
 
     fn update_thread_order(&mut self) {
-        let current = self
-            .app
-            .threads()
-            .items()
-            .iter()
+        let current = displayed_threads(&self.app, None)
             .map(ThreadKey::from)
             .collect::<Vec<_>>();
         let Some(order) = &mut self.threads.order else {

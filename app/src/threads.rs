@@ -271,13 +271,13 @@ impl crate::App {
             }
         }
         pending.sort_by_key(|(session_id, _)| std::cmp::Reverse(*session_id));
-        self.threads.items = group_threads_by_directory(
-            pending
-                .into_iter()
-                .map(|(_, thread)| thread)
-                .chain(items)
-                .collect(),
-        );
+        let mut threads = pending
+            .into_iter()
+            .map(|(_, thread)| thread)
+            .chain(items)
+            .collect::<Vec<_>>();
+        threads.sort_by_key(|thread| self.conversation.thread_order_priority(thread));
+        self.threads.items = group_threads_by_directory(threads);
     }
 
     pub fn open_created_thread(&mut self, thread: HarnessThread) {
@@ -1188,6 +1188,85 @@ mod tests {
         assert_eq!(
             status.text,
             "Could not load threads: No harnesses installed"
+        );
+    }
+
+    #[tokio::test]
+    async fn thread_refresh_orders_by_status_priority_before_directory_grouping() {
+        use t2code_harness::{ApprovalRequest, RunEvent, RunOutcome};
+
+        let harness = TestHarness::default();
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+
+        let other_dir_idle = thread("other-idle", "dir-other");
+        let running_dir_idle = thread("running-dir-idle", "dir-running");
+        let running_dir_running = thread("running-dir-running", "dir-running");
+        let unread_dir_idle = thread("unread-dir-idle", "dir-unread");
+        let unread_dir_unread = thread("unread-dir-unread", "dir-unread");
+        let approval_dir_idle = thread("approval-dir-idle", "dir-approval");
+        let approval_dir_running = thread("approval-dir-running", "dir-approval");
+        let approval_dir_unread = thread("approval-dir-unread", "dir-approval");
+        let approval_dir_waiting = thread("approval-dir-waiting", "dir-approval");
+
+        for unread in [&unread_dir_unread, &approval_dir_unread] {
+            app.conversation.open(unread.clone(), Vec::new());
+            assert!(
+                app.submit_prompt("work".to_owned(), Vec::new(), &harness)
+                    .await
+            );
+            app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        }
+        for running in [&running_dir_running, &approval_dir_running] {
+            app.conversation.open(running.clone(), Vec::new());
+            assert!(
+                app.submit_prompt("work".to_owned(), Vec::new(), &harness)
+                    .await
+            );
+        }
+        app.conversation
+            .open(approval_dir_waiting.clone(), Vec::new());
+        assert!(
+            app.submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+        );
+        app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval-1".to_owned(),
+            description: "Run command".to_owned(),
+        }));
+
+        assert!(
+            app.apply_thread_refresh_results(test_refresh_result(Ok(vec![
+                other_dir_idle,
+                running_dir_idle,
+                running_dir_running,
+                unread_dir_idle,
+                unread_dir_unread,
+                approval_dir_idle,
+                approval_dir_running,
+                approval_dir_unread,
+                approval_dir_waiting,
+            ])))
+        );
+
+        let ids = app
+            .threads
+            .items
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "approval-dir-waiting",
+                "approval-dir-unread",
+                "approval-dir-running",
+                "approval-dir-idle",
+                "unread-dir-unread",
+                "unread-dir-idle",
+                "running-dir-running",
+                "running-dir-idle",
+                "other-idle",
+            ]
         );
     }
 }

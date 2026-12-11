@@ -7,7 +7,7 @@ use ratatui::{
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
-use t2code_app::{App, WorktreeMode};
+use t2code_app::{App, WorktreeMode, conversation::ThreadOrderPriority};
 use t2code_harness::{HarnessId, HarnessThread};
 
 use super::HarnessDescriptor;
@@ -135,14 +135,13 @@ impl ThreadListView {
                 let marker = if selected { "› " } else { "  " };
                 let initial_indent = format!("  {marker}");
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
-                let status = if conversations.thread_is_waiting_for_approval(thread) {
-                    Some(("(Waiting for approval)", Color::Yellow))
-                } else if conversations.thread_is_running(thread) {
-                    Some(("(Running)", Color::Green))
-                } else if conversations.thread_has_unread_completion(thread) {
-                    Some(("(Unread)", Color::Blue))
-                } else {
-                    None
+                let status = match conversations.thread_order_priority(thread) {
+                    ThreadOrderPriority::WaitingForApproval => {
+                        Some(("(Waiting for approval)", Color::Yellow))
+                    }
+                    ThreadOrderPriority::Unread => Some(("(Unread)", Color::Blue)),
+                    ThreadOrderPriority::Running => Some(("(Running)", Color::Green)),
+                    ThreadOrderPriority::Other => None,
                 };
                 let status = status.filter(|(label, _)| {
                     areas[1].width >= prefix_width + UnicodeWidthStr::width(*label) as u16 + 2
@@ -251,6 +250,11 @@ fn thread_groups(app: &App, order: Option<&[ThreadKey]>) -> Vec<(Option<PathBuf>
                 .iter()
                 .position(|key| key == &ThreadKey::from(thread))
                 .unwrap_or(usize::MAX)
+        });
+    } else {
+        indices.sort_by_key(|index| {
+            app.conversation()
+                .thread_order_priority(&app.threads().items()[*index])
         });
     }
     for index in indices {
@@ -658,6 +662,153 @@ mod tests {
         assert_eq!(ui.selected_thread().unwrap().id, "first");
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "second");
+    }
+
+    #[tokio::test]
+    async fn thread_list_orders_by_status_priority_and_keeps_order_until_reopened() {
+        use t2code_harness::{ApprovalRequest, RunEvent, RunOutcome};
+
+        let repository = git_repository();
+        let source = repository.path().canonicalize().unwrap();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(
+            source.clone(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.app.toggle_worktrees().unwrap();
+
+        let source_idle = HarnessThread {
+            id: "source-idle".to_owned(),
+            name: Some("Source idle".to_owned()),
+            working_dir: Some(source.clone()),
+            ..test_thread()
+        };
+        let worktree_unread = HarnessThread {
+            id: "worktree-unread".to_owned(),
+            name: Some("Worktree unread".to_owned()),
+            ..ui.app.prepare_thread_creation(&harness).await.unwrap()
+        };
+        let running_dir = source.join("running-dir");
+        let running_thread = HarnessThread {
+            id: "running-thread".to_owned(),
+            name: Some("Running thread".to_owned()),
+            working_dir: Some(running_dir.clone()),
+            ..test_thread()
+        };
+        let running_dir_idle = HarnessThread {
+            id: "running-dir-idle".to_owned(),
+            name: Some("Running dir idle".to_owned()),
+            working_dir: Some(running_dir),
+            ..test_thread()
+        };
+        let approval_dir = source.join("approval-dir");
+        let approval_thread = HarnessThread {
+            id: "approval-thread".to_owned(),
+            name: Some("Approval thread".to_owned()),
+            working_dir: Some(approval_dir),
+            ..test_thread()
+        };
+        let idle_dir = source.join("idle-dir");
+        let idle_thread = HarnessThread {
+            id: "idle-thread".to_owned(),
+            name: Some("Idle thread".to_owned()),
+            working_dir: Some(idle_dir),
+            ..test_thread()
+        };
+
+        ui.app
+            .open_loaded_thread(worktree_unread.clone(), Vec::new());
+        assert!(
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+        );
+        ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Succeeded)));
+
+        ui.app
+            .open_loaded_thread(running_thread.clone(), Vec::new());
+        assert!(
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+        );
+        let running_session = ui.app.conversation().focused_id().unwrap();
+
+        ui.app
+            .open_loaded_thread(approval_thread.clone(), Vec::new());
+        assert!(
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+        );
+        ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval-1".to_owned(),
+            description: "Run command".to_owned(),
+        })));
+
+        let listed = vec![
+            idle_thread.clone(),
+            running_dir_idle.clone(),
+            running_thread.clone(),
+            source_idle.clone(),
+            worktree_unread.clone(),
+            approval_thread.clone(),
+        ];
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed.clone())));
+
+        let displayed = |ui: &Tui| {
+            displayed_threads(&ui.app, ui.threads.order.as_deref())
+                .map(|thread| thread.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            displayed(&ui),
+            [
+                "approval-thread",
+                "worktree-unread",
+                "source-idle",
+                "running-thread",
+                "running-dir-idle",
+                "idle-thread",
+            ]
+        );
+
+        // Status changes and refreshes while the menu stays open keep the frozen order.
+        ui.apply_session_run_update(t2code_app::conversation::RunUpdate {
+            session_id: running_session,
+            event: Some(RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-2".to_owned(),
+                description: "Approve running thread".to_owned(),
+            })),
+        });
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed.clone())));
+        assert_eq!(
+            displayed(&ui),
+            [
+                "approval-thread",
+                "worktree-unread",
+                "source-idle",
+                "running-thread",
+                "running-dir-idle",
+                "idle-thread",
+            ]
+        );
+
+        // Reopening the menu reorders using the latest statuses.
+        ui.show_threads();
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed)));
+        assert_eq!(
+            displayed(&ui),
+            [
+                "running-thread",
+                "running-dir-idle",
+                "approval-thread",
+                "worktree-unread",
+                "source-idle",
+                "idle-thread",
+            ]
+        );
     }
 
     #[tokio::test]
