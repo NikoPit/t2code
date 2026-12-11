@@ -10,7 +10,7 @@ use t2code_app::conversation::TranscriptContent;
 use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage, TranscriptMessageId};
 
 use super::super::{Screen, Tui};
-use super::{ConversationView, PendingImage};
+use super::{ConversationView, ElicitationCommand, PendingImage};
 
 pub(super) fn load_clipboard_image(
     picker: Option<Picker>,
@@ -158,15 +158,21 @@ impl Tui {
                 }
                 _ => self.conversation.selection.mouse(mouse),
             },
-            Event::Paste(text)
-                if self
+            Event::Paste(text) => {
+                let session = self
                     .app
                     .conversation()
                     .focused_session()
-                    .expect("thread is open")
-                    .approvals
-                    .is_empty() =>
-            {
+                    .expect("thread is open");
+                if !session.approvals.is_empty() {
+                    return;
+                }
+                if let Some(request) = session.elicitations.front().cloned() {
+                    if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
+                        state.handle_paste(&request, &text);
+                    }
+                    return;
+                }
                 if text.is_empty() {
                     self.paste_image(true);
                 } else {
@@ -187,7 +193,23 @@ impl Tui {
             self.conversation.selection.clear();
             return;
         }
+        let (has_approval, has_elicitation) = {
+            let session = self
+                .app
+                .conversation()
+                .focused_session()
+                .expect("thread is open");
+            (
+                !session.approvals.is_empty(),
+                !session.elicitations.is_empty(),
+            )
+        };
+
         if key.code == KeyCode::Esc {
+            if !has_approval && has_elicitation {
+                self.handle_elicitation_key(key).await;
+                return;
+            }
             if !self.app.cancel_run() {
                 self.show_threads();
             }
@@ -213,7 +235,8 @@ impl Tui {
             return;
         }
 
-        if key.code == KeyCode::Left
+        if !has_elicitation
+            && key.code == KeyCode::Left
             && key.modifiers.is_empty()
             && self
                 .conversation
@@ -226,15 +249,13 @@ impl Tui {
             return;
         }
 
-        if !self
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open")
-            .approvals
-            .is_empty()
-        {
+        if has_approval {
             self.handle_approval_key(key).await;
+            return;
+        }
+
+        if has_elicitation {
+            self.handle_elicitation_key(key).await;
             return;
         }
 
@@ -367,6 +388,39 @@ impl Tui {
         ) {
             let id = approval.id.clone();
             self.app.respond_to_approval(id, decision).await;
+        }
+    }
+
+    async fn handle_elicitation_key(&mut self, key: KeyEvent) {
+        if self.handle_history_scroll_key(key.code) {
+            return;
+        }
+        let Some(request) = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open")
+            .elicitations
+            .front()
+            .cloned()
+        else {
+            return;
+        };
+        let command = self
+            .conversation
+            .sync_elicitation(Some(&request))
+            .and_then(|state| state.handle_key(&request, key));
+        match command {
+            Some(ElicitationCommand::Respond(action)) => {
+                self.app.respond_to_elicitation(request.id, action).await;
+            }
+            Some(ElicitationCommand::OpenUrl(url)) => {
+                let result = open::that(&url).map_err(|error| error.to_string());
+                if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
+                    state.mark_url_opened(result);
+                }
+            }
+            None => {}
         }
     }
 

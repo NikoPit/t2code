@@ -137,6 +137,8 @@ impl ThreadListView {
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
                 let status = if conversations.thread_is_waiting_for_approval(thread) {
                     Some(("(Waiting for approval)", Color::Yellow))
+                } else if conversations.thread_is_waiting_for_input(thread) {
+                    Some(("(Waiting for input)", Color::Yellow))
                 } else if conversations.thread_is_running(thread) {
                     Some(("(Running)", Color::Green))
                 } else if conversations.thread_has_unread_completion(thread) {

@@ -135,6 +135,14 @@ impl Conversation {
         })
     }
 
+    pub fn thread_is_waiting_for_input(&self, thread: &HarnessThread) -> bool {
+        self.sessions.values().any(|session| {
+            session.active_run.is_some()
+                && !session.elicitations.is_empty()
+                && session.matches_thread(thread)
+        })
+    }
+
     /// Whether an ended run has an unviewed result and should display `(Unread)`.
     /// An ended run may have succeeded, failed, been cancelled, or disconnected.
     pub fn thread_has_unread_completion(&self, thread: &HarnessThread) -> bool {
@@ -1143,5 +1151,67 @@ mod tests {
         assert_eq!(transcript[3].primary_text(), "First reply");
         assert_eq!(transcript[4].primary_text(), "Turn 2");
         assert_eq!(transcript[5].primary_text(), "Second reply");
+    }
+
+    #[tokio::test]
+    async fn elicitation_lifecycle_tracks_waiting_status_and_responses() {
+        use t2code_harness::{
+            ElicitationAction, ElicitationForm, ElicitationMode, ElicitationRequest,
+        };
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        let mut app = conversation_app();
+        let (_events, receiver) = mpsc::channel(1);
+        let (approvals, _approval_rx) = mpsc::channel(1);
+        let (elicitations, mut elicitation_rx) = mpsc::channel(1);
+        let (follow_ups, _follow_up_rx) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        app.conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .active_run = Some(
+            RunHandle::new(receiver, cancel, approvals, follow_ups).with_elicitations(elicitations),
+        );
+
+        app.apply_run_event(RunEvent::ElicitationRequired(ElicitationRequest {
+            id: "elicit-1".to_owned(),
+            message: "Pick a branch".to_owned(),
+            mode: ElicitationMode::Form(ElicitationForm {
+                title: None,
+                description: None,
+                fields: Vec::new(),
+            }),
+        }));
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .as_ref(),
+            Some(&AgentStatus::WaitingForInput)
+        );
+        assert!(!AgentStatus::WaitingForInput.show_spinner());
+
+        app.respond_to_elicitation("elicit-1".to_owned(), ElicitationAction::Decline)
+            .await;
+        let response = elicitation_rx.try_recv().unwrap();
+        assert_eq!(response.id, "elicit-1");
+        assert_eq!(response.action, ElicitationAction::Decline);
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .elicitations
+                .is_empty()
+        );
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .as_ref(),
+            Some(&AgentStatus::Working)
+        );
     }
 }

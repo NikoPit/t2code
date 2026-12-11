@@ -1,9 +1,15 @@
+mod elicitation;
 mod error;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
 
+pub use elicitation::{
+    ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm, ElicitationMode,
+    ElicitationOption, ElicitationRequest, ElicitationResponse, ElicitationStringFormat,
+    ElicitationUrl, ElicitationValue,
+};
 pub use error::HarnessError;
 
 use std::{
@@ -222,6 +228,7 @@ pub enum AgentStatus {
     Starting,
     Working,
     WaitingForApproval,
+    WaitingForInput,
     Cancelling,
     Cancelled,
     Error(String),
@@ -234,6 +241,7 @@ impl AgentStatus {
             Self::Starting => "Starting",
             Self::Working => "Working",
             Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForInput => "Waiting for input",
             Self::Cancelling => "Cancelling",
             Self::Cancelled => "Cancelled",
             Self::Error(text) => text,
@@ -244,7 +252,9 @@ impl AgentStatus {
     pub fn show_spinner(&self) -> bool {
         match self {
             Self::Starting | Self::Working | Self::Cancelling => true,
-            Self::WaitingForApproval | Self::Cancelled | Self::Error(_) => false,
+            Self::WaitingForApproval | Self::WaitingForInput | Self::Cancelled | Self::Error(_) => {
+                false
+            }
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
     }
@@ -287,6 +297,10 @@ pub enum RunEvent {
     ApprovalResolved {
         id: String,
     },
+    ElicitationRequired(ElicitationRequest),
+    ElicitationResolved {
+        id: String,
+    },
     Finished(RunOutcome),
 }
 
@@ -301,6 +315,7 @@ pub struct RunHandle {
     events: mpsc::Receiver<RunEvent>,
     cancel: CancellationToken,
     approvals: mpsc::Sender<ApprovalResponse>,
+    elicitations: mpsc::Sender<ElicitationResponse>,
     follow_ups: mpsc::Sender<FollowUpRequest>,
 }
 
@@ -312,12 +327,21 @@ impl RunHandle {
         approvals: mpsc::Sender<ApprovalResponse>,
         follow_ups: mpsc::Sender<FollowUpRequest>,
     ) -> Self {
+        let (elicitations, _) = mpsc::channel(1);
         Self {
             events,
             cancel,
             approvals,
+            elicitations,
             follow_ups,
         }
+    }
+
+    /// Attaches a channel for delivering elicitation responses to the backend.
+    #[must_use]
+    pub fn with_elicitations(mut self, elicitations: mpsc::Sender<ElicitationResponse>) -> Self {
+        self.elicitations = elicitations;
+        self
     }
 
     pub async fn next_event(&mut self) -> Option<RunEvent> {
@@ -350,6 +374,13 @@ impl RunHandle {
     pub async fn respond(&self, id: String, decision: ApprovalDecision) -> Result<()> {
         self.approvals
             .send(ApprovalResponse { id, decision })
+            .await
+            .map_err(|_| anyhow::anyhow!("the run has already ended"))
+    }
+
+    pub async fn respond_elicitation(&self, id: String, action: ElicitationAction) -> Result<()> {
+        self.elicitations
+            .send(ElicitationResponse { id, action })
             .await
             .map_err(|_| anyhow::anyhow!("the run has already ended"))
     }
