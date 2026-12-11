@@ -14,6 +14,7 @@ use std::{
 use anyhow::Result;
 use async_trait::async_trait;
 use derive_more::{AsRef, Display, From};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -32,7 +33,8 @@ pub struct PromptImage {
     pub data: std::sync::Arc<[u8]>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelSettings {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -59,7 +61,7 @@ pub struct ModelCatalog {
 }
 
 /// Identifies a registered harness (for example, `"codex"` or `"antigravity"`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, From)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, From, Serialize, Deserialize)]
 #[as_ref(str)]
 #[from(forward)]
 pub struct HarnessId(String);
