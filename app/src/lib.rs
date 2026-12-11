@@ -95,10 +95,6 @@ impl App {
         &self.conversation
     }
 
-    pub fn set_thread_status(&mut self, status: Option<threads::ThreadStatus>) {
-        self.threads.status = status;
-    }
-
     pub fn mark_focused_completion_seen(&mut self) {
         self.conversation.mark_focused_completion_seen();
     }
@@ -106,7 +102,7 @@ impl App {
     pub fn focus_thread(&mut self, thread: &t2code_harness::HarnessThread) -> bool {
         let focused = self.conversation.focus_thread(thread);
         if focused {
-            self.threads.status = None;
+            self.threads.loading = None;
         }
         focused
     }
@@ -117,7 +113,7 @@ impl App {
         messages: Vec<t2code_harness::ThreadMessage>,
     ) {
         self.conversation.open(thread, messages);
-        self.threads.status = None;
+        self.threads.loading = None;
     }
 
     pub fn take_unread_thread_store_error(&mut self) -> Option<anyhow::Error> {
@@ -212,6 +208,6 @@ mod tests {
             &*harness.loaded_threads.lock().unwrap(),
             &[(working_dir, "thread-1".to_owned())]
         );
-        assert!(app.threads.status.is_none());
+        assert!(app.threads.loading.is_none());
     }
 }

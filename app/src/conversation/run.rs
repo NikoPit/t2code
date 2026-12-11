@@ -95,7 +95,8 @@ impl App {
         self.apply_run_update(Some(event));
     }
 
-    /// Returns whether the prompt was accepted for dispatch.
+    /// Returns `Ok(true)` when the prompt was accepted for dispatch, `Ok(false)` when nothing was
+    /// submitted (no open thread or empty input), or `Err` when dispatch failed before starting.
     ///
     /// Follow-ups stay pending until the run reports that the backend accepted them.
     pub async fn submit_prompt(
@@ -103,9 +104,9 @@ impl App {
         prompt: String,
         images: Vec<PromptImage>,
         harnesses: &(impl HarnessSet + ?Sized),
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let Some(session) = self.conversation.focused_session() else {
-            return false;
+            return Ok(false);
         };
         let working_dir = session
             .current_thread
@@ -116,33 +117,30 @@ impl App {
             .current_thread
             .as_ref()
             .map(|thread| thread.harness_id.clone());
-        let harness = match harnesses.resolve_harness(harness_id.as_ref()) {
-            Ok(harness) => harness,
-            Err(error) => {
-                if let Some(session) = self.conversation.focused_session_mut() {
-                    session.status = Some(AgentStatus::Error(error.to_string()));
-                }
-                return false;
-            }
-        };
+        let harness = harnesses.resolve_harness(harness_id.as_ref())?;
         let session = self
             .conversation
             .focused_session_mut()
             .expect("focused session remains available");
         let accepted = session
             .submit_prompt(working_dir, prompt, images, harness)
-            .await;
+            .await?;
         if accepted {
             self.threads.upsert_session_thread(session);
             self.conversation.mark_focused_completion_seen();
         }
-        accepted
+        Ok(accepted)
     }
 
-    pub async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
+    pub async fn respond_to_approval(
+        &mut self,
+        id: String,
+        decision: ApprovalDecision,
+    ) -> anyhow::Result<()> {
         if let Some(session) = self.conversation.focused_session_mut() {
-            session.respond_to_approval(id, decision).await;
+            session.respond_to_approval(id, decision).await?;
         }
+        Ok(())
     }
 
     pub fn cancel_run(&mut self) -> bool {

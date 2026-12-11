@@ -38,7 +38,6 @@ pub(super) struct ConversationView {
     input_area: Option<Rect>,
     pub(super) pending_images: Vec<PendingImage>,
     pub(super) sent_image_previews: HashMap<SessionId, HashMap<TranscriptMessageId, Vec<Protocol>>>,
-    pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: usize,
     pub(super) full_activity_details: bool,
     pub(super) expanded_activity_groups: bool,
@@ -71,6 +70,7 @@ struct RenderedTranscript {
 struct TranscriptRenderCache {
     key: Option<(u16, bool, bool)>,
     transcript_len: usize,
+    extra_lines: usize,
     dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
@@ -86,7 +86,6 @@ impl Default for ConversationView {
             input_area: None,
             pending_images: Vec::new(),
             sent_image_previews: HashMap::new(),
-            image_paste_error: None,
             history_scroll: 0,
             full_activity_details: false,
             expanded_activity_groups: false,
@@ -114,6 +113,7 @@ impl ConversationView {
         self.transcript_cache.dirty = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
         frame: &mut ratatui::Frame<'_>,
@@ -121,7 +121,6 @@ impl ConversationView {
         session_id: SessionId,
         location: ConversationLocation<'_>,
         spinner_frame: usize,
-        quit_pending: bool,
         harness_name: &str,
         model_settings: &ModelSettings,
         model_display_name: Option<&str>,
@@ -131,12 +130,6 @@ impl ConversationView {
             .approvals
             .front()
             .map(|request| ApprovalPrompt::new(&request.description, frame.area().width));
-        let status = conversation
-            .status
-            .as_ref()
-            .filter(|status| !matches!(status, AgentStatus::WaitingForApproval));
-        let status_height =
-            u16::from(quit_pending || status.is_some() || self.image_paste_error.is_some());
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let command_input = self.input.lines().join("\n");
@@ -146,7 +139,7 @@ impl ConversationView {
         let max_composer_height = frame
             .area()
             .height
-            .saturating_sub(status_height + pending_height + footer_height + 1);
+            .saturating_sub(pending_height + footer_height + 1);
         let composer_height = if let Some(approval) = &approval {
             approval.height().min(max_composer_height)
         } else {
@@ -163,43 +156,35 @@ impl ConversationView {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(1),
-                Constraint::Length(status_height),
                 Constraint::Length(pending_height),
                 Constraint::Length(composer_height),
                 Constraint::Length(footer_height),
             ])
             .split(frame.area());
 
-        self.draw_transcript(frame, areas[0], conversation, session_id);
-        if quit_pending {
-            super::status::draw_quit_confirmation(frame, areas[1]);
-        } else if let Some(error) = &self.image_paste_error {
-            super::status::draw_error(frame, areas[1], &format!("Image paste failed: {error}"));
-        } else if let Some(status) = status {
-            super::status::draw_run(frame, areas[1], status, spinner_frame);
-        }
+        self.draw_transcript(frame, areas[0], conversation, session_id, spinner_frame);
         if pending_height > 0 {
             frame.render_widget(
                 Paragraph::new(pending_lines).wrap(Wrap { trim: false }),
-                areas[2],
+                areas[1],
             );
         }
         let footer_marker;
         if let Some(approval) = &approval {
-            approval.draw(frame, areas[3]);
+            approval.draw(frame, areas[2]);
             footer_marker = (
                 Rect::new(
-                    areas[3].x,
-                    areas[3].bottom().saturating_sub(1),
-                    2.min(areas[3].width),
-                    areas[4]
+                    areas[2].x,
+                    areas[2].bottom().saturating_sub(1),
+                    2.min(areas[2].width),
+                    areas[3]
                         .bottom()
-                        .saturating_sub(areas[3].bottom().saturating_sub(1)),
+                        .saturating_sub(areas[2].bottom().saturating_sub(1)),
                 ),
                 Color::Yellow,
             );
         } else {
-            let visible_suggestions = suggestion_height.min(areas[3].height.saturating_sub(2));
+            let visible_suggestions = suggestion_height.min(areas[2].height.saturating_sub(2));
             if visible_suggestions > 0 {
                 let items = command_suggestions
                     .iter()
@@ -227,15 +212,15 @@ impl ConversationView {
                     List::new(items)
                         .highlight_symbol("› ")
                         .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
-                    Rect::new(areas[3].x, areas[3].y, areas[3].width, visible_suggestions),
+                    Rect::new(areas[2].x, areas[2].y, areas[2].width, visible_suggestions),
                     &mut ListState::default().with_selected(Some(selected)),
                 );
             }
             let prompt_area = Rect::new(
-                areas[3].x,
-                areas[3].y.saturating_add(visible_suggestions),
-                areas[3].width,
-                areas[3].height.saturating_sub(visible_suggestions),
+                areas[2].x,
+                areas[2].y.saturating_add(visible_suggestions),
+                areas[2].width,
+                areas[2].height.saturating_sub(visible_suggestions),
             );
             let input_area = prompt_area.inner(Margin {
                 horizontal: 0,
@@ -292,7 +277,7 @@ impl ConversationView {
                     input_area.x,
                     input_area.y,
                     2.min(input_area.width),
-                    areas[4].bottom().saturating_sub(input_area.y),
+                    areas[3].bottom().saturating_sub(input_area.y),
                 ),
                 Color::Cyan,
             );
@@ -300,7 +285,7 @@ impl ConversationView {
         }
         draw_footer(
             frame,
-            areas[4],
+            areas[3],
             location.working_dir,
             conversation.current_thread.as_ref(),
             harness_name,
@@ -322,6 +307,7 @@ impl ConversationView {
         area: Rect,
         conversation: &ThreadSession,
         session_id: SessionId,
+        spinner_frame: usize,
     ) {
         let empty_previews = HashMap::new();
         let image_previews = self
@@ -333,10 +319,17 @@ impl ConversationView {
             self.full_activity_details,
             self.expanded_activity_groups,
         );
+        let live_status_line = conversation
+            .status
+            .as_ref()
+            .filter(|status| !matches!(status, AgentStatus::WaitingForApproval))
+            .map(|status| live_status_line(status, spinner_frame));
+        let extra_lines = usize::from(live_status_line.is_some());
         let previous_max_scroll = self.transcript_viewport.map(|(area, _)| {
             self.transcript_cache
                 .lines
                 .len()
+                .saturating_add(self.transcript_cache.extra_lines)
                 .saturating_sub(usize::from(area.height))
         });
         if self.transcript_cache.key != Some(key)
@@ -364,6 +357,7 @@ impl ConversationView {
             self.transcript_cache.transcript_len = conversation.transcript.len();
             self.transcript_cache.dirty = false;
         }
+        self.transcript_cache.extra_lines = extra_lines;
 
         if self.history_scroll > 0
             && let Some(previous_max_scroll) = previous_max_scroll
@@ -374,6 +368,7 @@ impl ConversationView {
                 .transcript_cache
                 .lines
                 .len()
+                .saturating_add(extra_lines)
                 .saturating_sub(usize::from(area.height));
             self.history_scroll = max_scroll.saturating_sub(top);
         }
@@ -383,11 +378,12 @@ impl ConversationView {
             Rc::clone(&self.transcript_cache.content_starts),
             Rc::clone(&self.transcript_cache.source_text),
             Rc::clone(&self.transcript_cache.source_ranges),
+            extra_lines,
             area,
             self.history_scroll,
         );
         self.transcript_viewport = Some((area, scroll));
-        let visible_lines = self
+        let mut visible_lines = self
             .transcript_cache
             .lines
             .iter()
@@ -395,13 +391,19 @@ impl ConversationView {
             .take(usize::from(area.height))
             .cloned()
             .collect::<Vec<_>>();
+        let cached_len = self.transcript_cache.lines.len();
+        if let Some(status_line) = live_status_line
+            && cached_len >= scroll
+            && cached_len - scroll < usize::from(area.height)
+        {
+            visible_lines.push(status_line);
+        }
         let image_rows = transcript_image_rows(&self.transcript_cache.entries, image_previews);
 
         if let Some((hover_x, hover_y)) = self.hover_position
             && area.contains((hover_x, hover_y).into())
         {
             let line_index = scroll + usize::from(hover_y.saturating_sub(area.y));
-            let mut visible_lines = visible_lines;
             if let Some(line) = visible_lines.get_mut(line_index.saturating_sub(scroll))
                 && self.link_at(hover_x, hover_y).is_some()
             {
@@ -732,7 +734,17 @@ fn render_transcript(
                 index += 1;
                 continue;
             }
-            TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
+            TranscriptContent::System { text } => {
+                (text.as_str(), None, Style::default().fg(Color::DarkGray))
+            }
+            TranscriptContent::Error { text } => (
+                text.as_str(),
+                Some((
+                    "▎ ",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Style::default().fg(Color::Red),
+            ),
             TranscriptContent::Activity(_) => unreachable!(),
         };
 
@@ -769,6 +781,21 @@ fn render_transcript(
         source_text,
         source_ranges,
         entries: rendered_entries,
+    }
+}
+
+fn live_status_line(status: &AgentStatus, spinner_frame: usize) -> Line<'static> {
+    let text_style = Style::default().fg(Color::DarkGray);
+    if status.show_spinner() {
+        Line::from(vec![
+            Span::styled(
+                super::spinner_glyph(spinner_frame),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(format!(" {}", status.text()), text_style),
+        ])
+    } else {
+        Line::from(Span::styled(status.text().to_owned(), text_style))
     }
 }
 
@@ -1208,6 +1235,7 @@ mod tests {
             Rc::from(rendered.content_starts),
             Rc::from(rendered.source_text),
             Rc::from(rendered.source_ranges),
+            0,
             ratatui::layout::Rect::new(0, 0, 40, 10),
             0,
         );
@@ -1500,7 +1528,7 @@ mod tests {
     }
 
     #[test]
-    fn run_status_appears_above_composer_and_errors_are_red() {
+    fn run_progress_and_errors_render_in_transcript_with_red_errors() {
         use ratatui::style::Color;
 
         let mut ui = conversation_ui();
@@ -1512,12 +1540,13 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
-        let status_y = 10 - 1 - 3 - 1;
-        let status_text = (0..80)
-            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
-            .collect::<String>();
-        assert!(status_text.starts_with("⠋ Working"));
-        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Cyan);
+        let row_text = |terminal: &Terminal<TestBackend>, y: u16| {
+            (0..80)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert!(row_text(&terminal, 0).starts_with("⠋ Working"));
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Cyan);
         assert!(
             !ui.app
                 .conversation()
@@ -1530,25 +1559,21 @@ mod tests {
 
         apply_run_event(&mut ui, RunEvent::Diagnostic("Codex failed".to_owned()));
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
-        let status_text = (0..80)
-            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
-            .collect::<String>();
-        assert!(status_text.starts_with("Codex failed"));
-        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Red);
+        assert_eq!(row_text(&terminal, 0).trim_end(), "▎ Codex failed");
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Red);
+        assert!(row_text(&terminal, 2).starts_with("⠋ Working"));
 
         apply_run_event(
             &mut ui,
             RunEvent::Finished(RunOutcome::Failed(HarnessError::ThreadBusy)),
         );
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
-        let status_text = (0..80)
-            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
-            .collect::<String>();
         assert_eq!(
-            status_text.trim_end(),
-            "This conversation already has a run in progress."
+            row_text(&terminal, 2).trim_end(),
+            "▎ This conversation already has a run in progress."
         );
-        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Red);
+        assert_eq!(terminal.backend().buffer()[(0, 2)].fg, Color::Red);
+        assert!(!(0..10).any(|y| row_text(&terminal, y).contains("Working")));
     }
 
     #[test]
@@ -2188,6 +2213,7 @@ mod tests {
             ui.app
                 .submit_prompt("first".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         ui.conversation.input.insert_str("next prompt");
         ui.conversation.history_scroll = 5;
@@ -2349,13 +2375,10 @@ mod tests {
                 .pending_follow_ups
                 .is_empty()
         );
-        assert!(matches!(
-            ui.app
-                .conversation()
-                .focused_session()
-                .expect("thread is open")
-                .status,
-            Some(t2code_harness::AgentStatus::Error(_))
-        ));
+        assert_eq!(ui.toasts.items().len(), 1);
+        assert_eq!(
+            ui.toasts.items()[0].message,
+            "Could not send follow-up: turn already completed"
+        );
     }
 }

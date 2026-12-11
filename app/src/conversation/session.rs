@@ -78,6 +78,11 @@ impl ThreadSession {
         })
     }
 
+    fn push_local_entry(&mut self, prefix: &str, content: TranscriptContent) {
+        let id = format!("{prefix}-{}", self.transcript.len()).into();
+        self.transcript.push(TranscriptEntry { id, content });
+    }
+
     fn push_entry(&mut self, entry: TranscriptEntry) {
         let start = self.active_run_transcript_start.min(self.transcript.len());
         if let Some(existing) = self.transcript[start..]
@@ -161,13 +166,10 @@ impl ThreadSession {
                     .find(|pending| pending.id == id)
                 {
                     pending.error = Some(error.to_string());
-                    self.status = Some(AgentStatus::Error(format!(
-                        "Could not send follow-up: {error}"
-                    )));
                 }
             }
             RunEvent::Diagnostic(message) => {
-                self.status = Some(AgentStatus::Error(message));
+                self.push_local_entry("local-error", TranscriptContent::Error { text: message });
             }
             RunEvent::ApprovalRequired(request) => {
                 self.status = Some(AgentStatus::WaitingForApproval);
@@ -185,11 +187,26 @@ impl ThreadSession {
                         pending.error = Some("Run ended before delivery was confirmed".to_owned());
                     }
                 }
-                self.status = match outcome {
-                    RunOutcome::Succeeded => None,
-                    RunOutcome::Failed(error) => Some(AgentStatus::Error(error.to_string())),
-                    RunOutcome::Cancelled => Some(AgentStatus::Cancelled),
-                };
+                match outcome {
+                    RunOutcome::Succeeded => {}
+                    RunOutcome::Failed(error) => {
+                        self.push_local_entry(
+                            "local-error",
+                            TranscriptContent::Error {
+                                text: error.to_string(),
+                            },
+                        );
+                    }
+                    RunOutcome::Cancelled => {
+                        self.push_local_entry(
+                            "local-system",
+                            TranscriptContent::System {
+                                text: "Cancelled".to_owned(),
+                            },
+                        );
+                    }
+                }
+                self.status = None;
                 self.active_run = None;
                 self.active_run_transcript_start = self.transcript.len();
                 self.approvals.clear();
@@ -206,29 +223,34 @@ impl ThreadSession {
         self.active_run = None;
         self.active_run_transcript_start = self.transcript.len();
         self.approvals.clear();
-        self.status = Some(AgentStatus::Error(
-            "Agent disconnected without reporting a result".to_owned(),
-        ));
+        self.status = None;
+        self.push_local_entry(
+            "local-error",
+            TranscriptContent::Error {
+                text: "Agent disconnected without reporting a result".to_owned(),
+            },
+        );
     }
 
-    pub(super) async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
+    pub(super) async fn respond_to_approval(
+        &mut self,
+        id: String,
+        decision: ApprovalDecision,
+    ) -> anyhow::Result<()> {
         let Some(run) = &self.active_run else {
-            return;
+            return Ok(());
         };
         if !self.approvals.iter().any(|approval| approval.id == id) {
-            return;
+            return Ok(());
         }
-        match run.respond(id.clone(), decision).await {
-            Ok(()) => {
-                self.approvals.retain(|approval| approval.id != id);
-                self.status = Some(if self.approvals.is_empty() {
-                    AgentStatus::Working
-                } else {
-                    AgentStatus::WaitingForApproval
-                });
-            }
-            Err(error) => self.status = Some(AgentStatus::Error(error.to_string())),
-        }
+        run.respond(id.clone(), decision).await?;
+        self.approvals.retain(|approval| approval.id != id);
+        self.status = Some(if self.approvals.is_empty() {
+            AgentStatus::Working
+        } else {
+            AgentStatus::WaitingForApproval
+        });
+        Ok(())
     }
 
     pub(super) async fn submit_prompt(
@@ -237,27 +259,23 @@ impl ThreadSession {
         prompt: String,
         images: Vec<PromptImage>,
         harness: &dyn Harness,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         if self.current_thread.is_none() {
-            return false;
+            return Ok(false);
         }
 
         let prompt = prompt.trim().to_owned();
         if prompt.is_empty() && images.is_empty() {
-            return false;
+            return Ok(false);
         }
 
         if self.active_run.is_some() {
             if !self.approvals.is_empty() {
-                self.status = Some(AgentStatus::Custom {
-                    text: "Resolve the pending approval first".to_owned(),
-                    show_spinner: false,
-                });
-                return false;
+                anyhow::bail!("Resolve the pending approval first");
             }
 
             let Some(run) = self.active_run.as_ref() else {
-                return false;
+                return Ok(false);
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
             let id = format!("local-follow-up-{}", self.next_follow_up_id);
@@ -269,13 +287,10 @@ impl ThreadSession {
                         images: images.clone(),
                         error: None,
                     });
-                    return true;
+                    return Ok(true);
                 }
                 Err(error) => {
-                    self.status = Some(AgentStatus::Error(format!(
-                        "Could not queue follow-up: {error}"
-                    )));
-                    return false;
+                    anyhow::bail!("Could not queue follow-up: {error}");
                 }
             }
         }
@@ -314,9 +329,15 @@ impl ThreadSession {
         {
             Ok(run) => self.active_run = Some(run),
             Err(error) => {
-                self.status = Some(AgentStatus::Error(error.to_string()));
+                self.status = None;
+                self.push_local_entry(
+                    "local-error",
+                    TranscriptContent::Error {
+                        text: error.to_string(),
+                    },
+                );
             }
         }
-        true
+        Ok(true)
     }
 }

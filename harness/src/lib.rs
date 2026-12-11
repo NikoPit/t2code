@@ -223,8 +223,6 @@ pub enum AgentStatus {
     Working,
     WaitingForApproval,
     Cancelling,
-    Cancelled,
-    Error(String),
     Custom { text: String, show_spinner: bool },
 }
 
@@ -235,8 +233,6 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::WaitingForApproval => "Waiting for approval",
             Self::Cancelling => "Cancelling",
-            Self::Cancelled => "Cancelled",
-            Self::Error(text) => text,
             Self::Custom { text, .. } => text,
         }
     }
@@ -244,13 +240,9 @@ impl AgentStatus {
     pub fn show_spinner(&self) -> bool {
         match self {
             Self::Starting | Self::Working | Self::Cancelling => true,
-            Self::WaitingForApproval | Self::Cancelled | Self::Error(_) => false,
+            Self::WaitingForApproval => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
-    }
-
-    pub fn is_error(&self) -> bool {
-        matches!(self, Self::Error(_))
     }
 }
 

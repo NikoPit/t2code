@@ -80,10 +80,8 @@ impl Tui {
         match action {
             ThreadAction::ToggleWorktrees => {
                 if let Err(error) = self.app.toggle_worktrees() {
-                    self.app
-                        .set_thread_status(Some(t2code_app::threads::ThreadStatus::error(
-                            format!("Could not toggle worktrees: {error:#}"),
-                        )));
+                    self.toasts
+                        .error(format!("Could not toggle worktrees: {error:#}"));
                 }
                 None
             }
@@ -120,7 +118,6 @@ impl Tui {
             }
             ThreadAction::RequestDelete(thread) => {
                 self.threads.pending_delete = Some(thread);
-                self.app.set_thread_status(None);
                 None
             }
             ThreadAction::Delete(thread) => {
@@ -141,7 +138,6 @@ impl Tui {
             }
             ThreadAction::CancelDelete => {
                 self.threads.pending_delete = None;
-                self.app.set_thread_status(None);
                 None
             }
         }
@@ -150,25 +146,26 @@ impl Tui {
     pub(crate) fn finish_thread_action(&mut self, outcome: ThreadActionOutcome) {
         match outcome {
             ThreadActionOutcome::Created(result) => {
-                if self.app.apply_thread_creation_result(result).is_ok() {
-                    self.open_conversation();
+                match self.app.apply_thread_creation_result(result) {
+                    Ok(()) => self.open_conversation(),
+                    Err(error) => self.toasts.error(format!("{error:#}")),
                 }
             }
             ThreadActionOutcome::Opened { thread, result } => {
-                if self.app.apply_thread_open_result(thread, result).is_ok() {
-                    self.open_conversation();
+                match self.app.apply_thread_open_result(thread, result) {
+                    Ok(()) => self.open_conversation(),
+                    Err(error) => self.toasts.error(error.to_string()),
                 }
             }
             ThreadActionOutcome::Deleted { thread, result } => {
-                if self
-                    .app
-                    .apply_thread_deletion_result(&thread, result)
-                    .is_ok()
-                {
-                    self.threads.selected = self
-                        .threads
-                        .selected
-                        .min(self.displayed_thread_count().saturating_sub(1));
+                match self.app.apply_thread_deletion_result(&thread, result) {
+                    Ok(()) => {
+                        self.threads.selected = self
+                            .threads
+                            .selected
+                            .min(self.displayed_thread_count().saturating_sub(1));
+                    }
+                    Err(error) => self.toasts.error(error.to_string()),
                 }
             }
         }
@@ -202,22 +199,34 @@ impl Tui {
     #[cfg(test)]
     pub(crate) async fn refresh_threads(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
         let selected = self.selected_thread().cloned();
-        if self.app.refresh_threads(harnesses).await {
+        let outcome = self.app.refresh_threads(harnesses).await;
+        if outcome.updated {
             self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
+        }
+        if let Some(error) = outcome.error {
+            self.toasts.error(error);
         }
     }
 
     pub(crate) fn apply_thread_refresh_results(&mut self, results: Vec<HarnessThreadListResult>) {
         let selected = self.selected_thread().cloned();
-        if self.app.apply_thread_refresh_results(results) {
+        let outcome = self.app.apply_thread_refresh_results(results);
+        if outcome.updated {
             self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
+        }
+        if let Some(error) = outcome.error {
+            self.toasts.error(error);
         }
     }
 
     fn update_thread_order(&mut self) {
-        let current = displayed_threads(&self.app, None)
+        let snapshot = super::ThreadListView {
+            show_all: true,
+            ..super::ThreadListView::default()
+        };
+        let current = displayed_threads(&self.app, &snapshot)
             .map(ThreadKey::from)
             .collect::<Vec<_>>();
         let Some(order) = &mut self.threads.order else {
@@ -297,6 +306,9 @@ impl Tui {
             return;
         }
         match key.code {
+            KeyCode::Esc if key.modifiers.is_empty() => {
+                self.toasts.clear();
+            }
             KeyCode::Char('m') if key.modifiers.is_empty() => {
                 self.threads.models.open(
                     self.app.new_thread_harness_id(),

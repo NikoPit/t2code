@@ -44,6 +44,9 @@ pub enum TranscriptContent {
     System {
         text: String,
     },
+    Error {
+        text: String,
+    },
 }
 
 impl TranscriptEntry {
@@ -52,7 +55,8 @@ impl TranscriptEntry {
         match &self.content {
             TranscriptContent::User { text, .. }
             | TranscriptContent::Assistant { text }
-            | TranscriptContent::System { text } => text,
+            | TranscriptContent::System { text }
+            | TranscriptContent::Error { text } => text,
             TranscriptContent::Activity(activity) => match &activity.kind {
                 AgentActivityKind::CommandExecution { command, .. } => command,
                 AgentActivityKind::FileChange { change } => &change.path,
@@ -364,6 +368,7 @@ mod tests {
         assert!(
             app.submit_prompt("first prompt".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-0".into(),
@@ -373,6 +378,7 @@ mod tests {
         assert!(
             app.submit_prompt("second prompt".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         assert_eq!(
             app.conversation
@@ -444,6 +450,7 @@ mod tests {
         assert!(
             app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
 
         assert_eq!(
@@ -483,6 +490,7 @@ mod tests {
         assert!(
             app.submit_prompt("  check this result  ".to_owned(), vec![image], &harness,)
                 .await
+                .unwrap()
         );
         assert!(
             app.conversation
@@ -581,6 +589,7 @@ mod tests {
         assert!(
             app.submit_prompt("please continue".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         let id = backend.await.unwrap();
         assert_eq!(
@@ -619,14 +628,12 @@ mod tests {
                 .as_deref(),
             Some("turn already completed")
         );
-        assert_eq!(
+        assert!(
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .status,
-            Some(AgentStatus::Error(
-                "Could not send follow-up: turn already completed".to_owned()
-            ))
+                .status
+                .is_none()
         );
     }
 
@@ -669,14 +676,23 @@ mod tests {
                 .approvals
                 .is_empty()
         );
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .is_none()
+        );
         assert_eq!(
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .status,
-            Some(AgentStatus::Error(
-                "Agent disconnected without reporting a result".to_owned()
-            ))
+                .transcript
+                .last()
+                .map(|entry| &entry.content),
+            Some(&TranscriptContent::Error {
+                text: "Agent disconnected without reporting a result".to_owned(),
+            })
         );
         assert!(futures_util::FutureExt::now_or_never(app.next_run_event()).is_none());
     }
@@ -829,57 +845,42 @@ mod tests {
     }
 
     #[test]
-    fn failed_run_sets_an_error_status() {
+    fn failed_run_appends_error_to_transcript() {
         let mut app = conversation_app();
         app.apply_run_event(RunEvent::Finished(RunOutcome::Failed(HarnessError::Other(
             "Codex could not resume the thread".to_owned(),
         ))));
 
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(session.status.is_none());
         assert_eq!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .status,
-            Some(AgentStatus::Error(
-                "Codex could not resume the thread".to_owned()
-            ))
-        );
-        assert!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .transcript
-                .is_empty()
+            session.transcript.last().map(|entry| &entry.content),
+            Some(&TranscriptContent::Error {
+                text: "Codex could not resume the thread".to_owned(),
+            })
         );
     }
 
     #[test]
-    fn busy_thread_failure_shows_a_readable_status() {
+    fn busy_thread_failure_appends_readable_error_to_transcript() {
         let mut app = conversation_app();
         app.apply_run_event(RunEvent::Finished(RunOutcome::Failed(
             HarnessError::ThreadBusy,
         )));
 
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(session.status.is_none());
+        assert!(session.active_run.is_none());
         assert_eq!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .status,
-            Some(AgentStatus::Error(
-                "This conversation already has a run in progress.".to_owned()
-            ))
-        );
-        assert!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .active_run
-                .is_none()
+            session.transcript.last().map(|entry| &entry.content),
+            Some(&TranscriptContent::Error {
+                text: "This conversation already has a run in progress.".to_owned(),
+            })
         );
     }
 
     #[test]
-    fn rejected_follow_up_formats_a_known_error_in_pending_state_and_status() {
+    fn rejected_follow_up_formats_a_known_error_in_pending_state() {
         let mut app = conversation_app();
         app.conversation
             .focused_session_mut()
@@ -891,29 +892,18 @@ mod tests {
                 images: Vec::new(),
                 error: None,
             });
+        app.apply_run_event(RunEvent::Status(AgentStatus::Working));
         app.apply_run_event(RunEvent::FollowUpRejected {
             id: "follow-up-1".to_owned(),
             error: HarnessError::Timeout,
         });
 
+        let session = app.conversation.focused_session().expect("thread is open");
         assert_eq!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .pending_follow_ups[0]
-                .error
-                .as_deref(),
+            session.pending_follow_ups[0].error.as_deref(),
             Some("The agent did not respond in time.")
         );
-        assert_eq!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .status,
-            Some(AgentStatus::Error(
-                "Could not send follow-up: The agent did not respond in time.".to_owned()
-            ))
-        );
+        assert_eq!(session.status, Some(AgentStatus::Working));
     }
 
     #[test]
@@ -982,6 +972,7 @@ mod tests {
         assert!(
             !app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         assert!(app.conversation.focused_session().is_none());
 
@@ -989,6 +980,7 @@ mod tests {
         assert!(
             !app.submit_prompt(" \n ".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         assert!(
             app.conversation
@@ -1002,10 +994,12 @@ mod tests {
         assert!(
             app.submit_prompt("  hello\nworld  ".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         assert!(
-            !app.submit_prompt("second".to_owned(), Vec::new(), &harness)
+            app.submit_prompt("second".to_owned(), Vec::new(), &harness)
                 .await
+                .is_err()
         );
         assert_eq!(
             app.conversation
@@ -1059,7 +1053,8 @@ mod tests {
         assert!(!AgentStatus::WaitingForApproval.show_spinner());
 
         app.respond_to_approval("unknown".to_owned(), ApprovalDecision::Allow)
-            .await;
+            .await
+            .unwrap();
         assert!(responses.try_recv().is_err());
         assert_eq!(
             app.conversation
@@ -1071,7 +1066,8 @@ mod tests {
         );
 
         app.respond_to_approval("approval-1".to_owned(), ApprovalDecision::Deny)
-            .await;
+            .await
+            .unwrap();
         let response = responses.try_recv().unwrap();
         assert_eq!(response.id, "approval-1");
         assert!(matches!(response.decision, ApprovalDecision::Deny));
@@ -1095,13 +1091,13 @@ mod tests {
         );
         assert!(AgentStatus::Cancelling.show_spinner());
         app.apply_run_event(RunEvent::Finished(RunOutcome::Cancelled));
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(session.status.is_none());
         assert_eq!(
-            app.conversation
-                .focused_session()
-                .expect("thread is open")
-                .status
-                .as_ref(),
-            Some(&AgentStatus::Cancelled)
+            session.transcript.last().map(|entry| &entry.content),
+            Some(&TranscriptContent::System {
+                text: "Cancelled".to_owned(),
+            })
         );
         assert!(!app.cancel_run());
     }
@@ -1132,6 +1128,7 @@ mod tests {
         assert!(
             app.submit_prompt("Turn 1".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         app.apply_run_event(RunEvent::AssistantTextDelta {
             item_id: "assistant-1".into(),
@@ -1146,6 +1143,7 @@ mod tests {
         assert!(
             app.submit_prompt("Turn 2".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
         );
         app.apply_run_event(RunEvent::AssistantTextDelta {
             item_id: "assistant-1".into(),
