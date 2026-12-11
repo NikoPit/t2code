@@ -1540,4 +1540,57 @@ mod tests {
             assert!(text.contains("Press Ctrl+C again to quit"));
         }
     }
+
+    #[tokio::test]
+    async fn thread_error_clears_on_navigation_esc_and_actions_without_clearing_info_or_scroll() {
+        let repository = git_repository();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(
+            repository.path().to_owned(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.app
+            .set_thread_status(Some(ThreadStatus::error("Could not load threads")));
+
+        dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollDown), &harness).await;
+        assert_eq!(
+            ui.app.threads().status(),
+            Some(&ThreadStatus::error("Could not load threads"))
+        );
+
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(ui.app.threads().status().is_none());
+
+        ui.app
+            .set_thread_status(Some(ThreadStatus::error("Could not load threads")));
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert!(ui.app.threads().status().is_none());
+
+        ui.app
+            .set_thread_status(Some(ThreadStatus::error("Could not load threads")));
+        dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
+        assert!(ui.app.threads().status().is_none());
+
+        ui.app
+            .set_thread_status(Some(ThreadStatus::error("Could not load threads")));
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert!(ui.app.threads().status().is_none());
+
+        ui.app
+            .set_thread_status(Some(ThreadStatus::error("Could not load threads")));
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        assert!(ui.app.threads().status().is_none());
+        assert!(ui.threads.models.is_open());
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+
+        ui.app
+            .set_thread_status(Some(ThreadStatus::info("Loading threads")));
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(
+            ui.app.threads().status(),
+            Some(&ThreadStatus::info("Loading threads"))
+        );
+    }
 }

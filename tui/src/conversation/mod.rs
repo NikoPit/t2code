@@ -2358,4 +2358,164 @@ mod tests {
             Some(t2code_harness::AgentStatus::Error(_))
         ));
     }
+
+    #[tokio::test]
+    async fn conversation_error_clears_on_interaction_and_esc_but_not_on_scroll_or_copy() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        apply_run_event(
+            &mut ui,
+            RunEvent::AssistantMessage {
+                item_id: "assistant-1".into(),
+                text: "hello world".to_owned(),
+            },
+        );
+        apply_run_event(
+            &mut ui,
+            RunEvent::Finished(RunOutcome::Failed(HarnessError::Other(
+                "run failed".to_owned(),
+            ))),
+        );
+        ui.conversation.image_paste_error = Some("no image".to_owned());
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+
+        // Scrolling, activity toggles, text selection, and copying keep the error visible.
+        dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollUp), &harness).await;
+        dispatch(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            &harness,
+        )
+        .await;
+        dispatch(
+            &mut ui,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &harness,
+        )
+        .await;
+        dispatch(
+            &mut ui,
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+                column: 4,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &harness,
+        )
+        .await;
+        assert!(ui.conversation.selection.active());
+        dispatch(
+            &mut ui,
+            Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            &harness,
+        )
+        .await;
+        // First Esc clears the active selection without clearing the error.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(!ui.conversation.selection.active());
+        assert!(ui.conversation.image_paste_error.is_some());
+        assert_eq!(
+            ui.app
+                .conversation()
+                .focused_session()
+                .expect("thread is open")
+                .status,
+            Some(AgentStatus::Error("run failed".to_owned()))
+        );
+
+        // Next Esc dismisses the errors and keeps the conversation open.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert!(ui.conversation.image_paste_error.is_none());
+        assert!(
+            ui.app
+                .conversation()
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .is_none()
+        );
+
+        // Another Esc returns to the threads screen.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+
+        // Typing or pasting text clears errors too.
+        ui.screen = Screen::Conversation;
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .status = Some(AgentStatus::Error("run failed".to_owned()));
+        ui.conversation.image_paste_error = Some("no image".to_owned());
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["a"]);
+        assert!(ui.conversation.image_paste_error.is_none());
+        assert!(
+            ui.app
+                .conversation()
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .is_none()
+        );
+
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .status = Some(AgentStatus::Error("run failed".to_owned()));
+        ui.conversation.image_paste_error = Some("no image".to_owned());
+        dispatch(&mut ui, Event::Paste("hello".to_owned()), &harness).await;
+        assert!(ui.conversation.image_paste_error.is_none());
+        assert!(
+            ui.app
+                .conversation()
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .is_none()
+        );
+
+        // During an active run, typing restores Working and Esc cancels while clearing paste errors.
+        let (_events, receiver) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _) = mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let session = focused_session_mut(&mut ui.app).expect("thread is open");
+        session.active_run = Some(RunHandle::new(
+            receiver,
+            cancel.clone(),
+            approvals,
+            follow_ups,
+        ));
+        session.status = Some(AgentStatus::Error("follow-up failed".to_owned()));
+        dispatch(&mut ui, key(KeyCode::Char('b')), &harness).await;
+        assert_eq!(
+            ui.app
+                .conversation()
+                .focused_session()
+                .expect("thread is open")
+                .status,
+            Some(AgentStatus::Working)
+        );
+
+        ui.conversation.image_paste_error = Some("no image".to_owned());
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(cancel.is_cancelled());
+        assert!(ui.conversation.image_paste_error.is_none());
+        assert_eq!(
+            ui.app
+                .conversation()
+                .focused_session()
+                .expect("thread is open")
+                .status,
+            Some(AgentStatus::Cancelling)
+        );
+    }
 }

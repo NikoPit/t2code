@@ -99,6 +99,21 @@ impl App {
         self.threads.status = status;
     }
 
+    /// Clears the thread status if it is an error and returns whether one was cleared.
+    pub fn clear_thread_error(&mut self) -> bool {
+        if self
+            .threads
+            .status
+            .as_ref()
+            .is_some_and(|status| status.kind == threads::StatusKind::Error)
+        {
+            self.threads.status = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn mark_focused_completion_seen(&mut self) {
         self.conversation.mark_focused_completion_seen();
     }
@@ -213,5 +228,20 @@ mod tests {
             &[(working_dir, "thread-1".to_owned())]
         );
         assert!(app.threads.status.is_none());
+    }
+
+    #[test]
+    fn clear_thread_error_only_clears_error_status() {
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        assert!(!app.clear_thread_error());
+        assert_eq!(
+            app.threads.status,
+            Some(crate::threads::ThreadStatus::info("Loading threads"))
+        );
+
+        app.set_thread_status(Some(crate::threads::ThreadStatus::error("list failed")));
+        assert!(app.clear_thread_error());
+        assert!(app.threads.status.is_none());
+        assert!(!app.clear_thread_error());
     }
 }

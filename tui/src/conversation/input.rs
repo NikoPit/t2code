@@ -74,6 +74,12 @@ fn prepare_image(
 }
 
 impl Tui {
+    fn clear_conversation_error(&mut self) -> bool {
+        let cleared_paste = self.conversation.image_paste_error.take().is_some();
+        let cleared_session = self.app.clear_focused_conversation_error();
+        cleared_paste || cleared_session
+    }
+
     pub(crate) fn open_conversation(&mut self) {
         self.app.mark_focused_completion_seen();
         let sent_image_previews = std::mem::take(&mut self.conversation.sent_image_previews);
@@ -148,6 +154,7 @@ impl Tui {
                         .conversation
                         .remove_pending_image_at(mouse.column, mouse.row)
                     {
+                        self.clear_conversation_error();
                         return;
                     }
                     if let Some(url) = self.conversation.link_at(mouse.column, mouse.row) {
@@ -170,6 +177,7 @@ impl Tui {
                 if text.is_empty() {
                     self.paste_image(true);
                 } else {
+                    self.clear_conversation_error();
                     self.conversation.input.insert_str(text);
                     self.paste_image(false);
                 }
@@ -188,7 +196,9 @@ impl Tui {
             return;
         }
         if key.code == KeyCode::Esc {
-            if !self.app.cancel_run() {
+            if self.app.cancel_run() {
+                self.conversation.image_paste_error = None;
+            } else if !self.clear_conversation_error() {
                 self.show_threads();
             }
             return;
@@ -243,6 +253,7 @@ impl Tui {
         if !suggestions.is_empty() && key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Up => {
+                    self.clear_conversation_error();
                     self.conversation.command_suggestion_selected = self
                         .conversation
                         .command_suggestion_selected
@@ -251,11 +262,13 @@ impl Tui {
                     return;
                 }
                 KeyCode::Down => {
+                    self.clear_conversation_error();
                     self.conversation.command_suggestion_selected =
                         (self.conversation.command_suggestion_selected + 1) % suggestions.len();
                     return;
                 }
                 KeyCode::Tab | KeyCode::Enter => {
+                    self.clear_conversation_error();
                     let index = self
                         .conversation
                         .command_suggestion_selected
@@ -271,6 +284,7 @@ impl Tui {
 
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
             if let Some(completed) = super::commands::complete(&input) {
+                self.clear_conversation_error();
                 self.conversation.set_input_text(completed);
                 return;
             }
@@ -278,6 +292,7 @@ impl Tui {
 
         if key.code == KeyCode::Enter {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.clear_conversation_error();
                 self.conversation.input.insert_newline();
             } else {
                 self.submit_prompt(harnesses).await;
@@ -294,6 +309,7 @@ impl Tui {
                 .all(|line| line.is_empty())
             && self.conversation.remove_last_pending_image()
         {
+            self.clear_conversation_error();
             return;
         }
 
@@ -304,8 +320,9 @@ impl Tui {
 
         if !self.handle_history_scroll_key(key.code)
             && !self.handle_vertical_history_scroll_key(key.code)
+            && self.conversation.input.input(key)
         {
-            self.conversation.input.input(key);
+            self.clear_conversation_error();
         }
     }
 
@@ -339,7 +356,11 @@ impl Tui {
     }
 
     fn paste_image(&mut self, report_error: bool) {
-        self.conversation.image_paste_error = None;
+        if report_error {
+            self.clear_conversation_error();
+        } else {
+            self.conversation.image_paste_error = None;
+        }
         match load_clipboard_image(self.image_picker.clone()) {
             Ok((image, preview)) => self.conversation.add_pasted_image(image, preview),
             Err(error) if report_error => self.conversation.image_paste_error = Some(error),
@@ -366,6 +387,7 @@ impl Tui {
                 .front(),
         ) {
             let id = approval.id.clone();
+            self.conversation.image_paste_error = None;
             self.app.respond_to_approval(id, decision).await;
         }
     }
@@ -373,6 +395,7 @@ impl Tui {
     async fn submit_prompt(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
         let prompt = self.conversation.input.lines().join("\n");
         if let Some(command) = super::commands::parse(&prompt) {
+            self.clear_conversation_error();
             match command {
                 super::commands::Command::Model => {
                     let current_thread = self
@@ -400,6 +423,10 @@ impl Tui {
             }
             return;
         }
+        if prompt.trim().is_empty() && self.conversation.pending_images.is_empty() {
+            return;
+        }
+        self.clear_conversation_error();
         let pending_images = std::mem::take(&mut self.conversation.pending_images);
         let images = pending_images
             .iter()

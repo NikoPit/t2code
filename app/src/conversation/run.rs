@@ -1,7 +1,7 @@
 use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
 use t2code_harness::{AgentStatus, ApprovalDecision, HarnessSet, PromptImage, RunEvent};
 
-use super::{RunUpdate, SessionId};
+use super::{RunUpdate, SessionId, ThreadSession};
 use crate::App;
 
 impl App {
@@ -155,5 +155,12 @@ impl App {
         run.cancel();
         session.status = Some(AgentStatus::Cancelling);
         true
+    }
+
+    /// Clears the focused conversation's error status and returns whether one was cleared.
+    pub fn clear_focused_conversation_error(&mut self) -> bool {
+        self.conversation
+            .focused_session_mut()
+            .is_some_and(ThreadSession::clear_error_status)
     }
 }

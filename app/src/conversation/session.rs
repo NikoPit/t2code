@@ -211,6 +211,24 @@ impl ThreadSession {
         ));
     }
 
+    /// Clears an error status and returns whether one was cleared.
+    /// While a run is active, restores the active run status instead of clearing it.
+    pub(super) fn clear_error_status(&mut self) -> bool {
+        if !self.status.as_ref().is_some_and(AgentStatus::is_error) {
+            return false;
+        }
+        self.status = if self.active_run.is_some() {
+            Some(if self.approvals.is_empty() {
+                AgentStatus::Working
+            } else {
+                AgentStatus::WaitingForApproval
+            })
+        } else {
+            None
+        };
+        true
+    }
+
     pub(super) async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
         let Some(run) = &self.active_run else {
             return;

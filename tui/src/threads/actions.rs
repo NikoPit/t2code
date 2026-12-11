@@ -77,6 +77,7 @@ impl Tui {
         action: ThreadAction,
         harnesses: &'a H,
     ) -> Option<PendingThreadAction<'a>> {
+        self.app.clear_thread_error();
         match action {
             ThreadAction::ToggleWorktrees => {
                 if let Err(error) = self.app.toggle_worktrees() {
@@ -301,22 +302,39 @@ impl Tui {
             return;
         }
         match key.code {
+            KeyCode::Esc if key.modifiers.is_empty() => {
+                self.app.clear_thread_error();
+            }
             KeyCode::Char('m') if key.modifiers.is_empty() => {
+                self.app.clear_thread_error();
                 self.threads.models.open(
                     self.app.new_thread_harness_id(),
                     self.app.new_thread_settings(),
                     ModelPickerTarget::NewThread,
                 );
             }
-            KeyCode::Char('a') if key.modifiers.is_empty() => self.toggle_show_all_threads(),
-            KeyCode::Up => self.threads.move_selection_up(),
-            KeyCode::Down => self
-                .threads
-                .move_selection_down(self.displayed_thread_count()),
-            KeyCode::Char('k') if key.modifiers.is_empty() => self.threads.move_selection_up(),
-            KeyCode::Char('j') if key.modifiers.is_empty() => self
-                .threads
-                .move_selection_down(self.displayed_thread_count()),
+            KeyCode::Char('a') if key.modifiers.is_empty() => {
+                self.app.clear_thread_error();
+                self.toggle_show_all_threads();
+            }
+            KeyCode::Up => {
+                self.app.clear_thread_error();
+                self.threads.move_selection_up();
+            }
+            KeyCode::Down => {
+                self.app.clear_thread_error();
+                self.threads
+                    .move_selection_down(self.displayed_thread_count());
+            }
+            KeyCode::Char('k') if key.modifiers.is_empty() => {
+                self.app.clear_thread_error();
+                self.threads.move_selection_up();
+            }
+            KeyCode::Char('j') if key.modifiers.is_empty() => {
+                self.app.clear_thread_error();
+                self.threads
+                    .move_selection_down(self.displayed_thread_count());
+            }
             _ => {}
         }
     }

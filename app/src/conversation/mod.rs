@@ -1145,4 +1145,71 @@ mod tests {
         assert_eq!(transcript[4].primary_text(), "Turn 2");
         assert_eq!(transcript[5].primary_text(), "Second reply");
     }
+
+    #[test]
+    fn clear_focused_conversation_error_clears_idle_errors_and_restores_active_run_status() {
+        let mut app = conversation_app();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Failed(HarnessError::Other(
+            "run failed".to_owned(),
+        ))));
+        assert!(app.clear_focused_conversation_error());
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .is_none()
+        );
+        assert!(!app.clear_focused_conversation_error());
+
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Cancelled));
+        assert!(!app.clear_focused_conversation_error());
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status,
+            Some(AgentStatus::Cancelled)
+        );
+
+        let (_events, receiver) = mpsc::channel(1);
+        let (approvals, _) = mpsc::channel(1);
+        let (follow_ups, _) = mpsc::channel(1);
+        let session = app
+            .conversation
+            .focused_session_mut()
+            .expect("thread is open");
+        session.active_run = Some(RunHandle::new(
+            receiver,
+            CancellationToken::new(),
+            approvals,
+            follow_ups,
+        ));
+        session.status = Some(AgentStatus::Error("follow-up failed".to_owned()));
+        assert!(app.clear_focused_conversation_error());
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status,
+            Some(AgentStatus::Working)
+        );
+
+        app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval-1".to_owned(),
+            description: "Run tests".to_owned(),
+        }));
+        app.conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .status = Some(AgentStatus::Error("approval failed".to_owned()));
+        assert!(app.clear_focused_conversation_error());
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status,
+            Some(AgentStatus::WaitingForApproval)
+        );
+    }
 }
