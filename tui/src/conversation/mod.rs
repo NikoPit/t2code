@@ -688,15 +688,16 @@ fn render_transcript(
                 source_ranges.push(None);
             }
         }
-        let (text, marker, text_style) = match &entry.content {
+        let (text, (marker, marker_style), repeat_marker, text_style) = match &entry.content {
             TranscriptContent::User { text, .. } => (
                 text.as_str(),
-                Some((
+                (
                     "▎ ",
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
-                )),
+                ),
+                true,
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             TranscriptContent::Assistant { text } => {
@@ -734,33 +735,66 @@ fn render_transcript(
                 index += 1;
                 continue;
             }
-            TranscriptContent::System { text } => {
-                (text.as_str(), None, Style::default().fg(Color::DarkGray))
-            }
+            TranscriptContent::System { text } => (
+                text.as_str(),
+                ("• ", Style::default().fg(Color::DarkGray)),
+                false,
+                Style::default().fg(Color::DarkGray),
+            ),
             TranscriptContent::Error { text } => (
                 text.as_str(),
-                Some((
+                (
                     "▎ ",
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                )),
+                ),
+                true,
                 Style::default().fg(Color::Red),
             ),
             TranscriptContent::Activity(_) => unreachable!(),
         };
 
         let text = strip_ansi_escapes::strip_str(text);
-        let indent = marker.map_or("", |(marker, _)| marker);
+        let marker_width = UnicodeWidthStr::width(marker);
+        let continuation_indent = if repeat_marker {
+            marker.to_owned()
+        } else {
+            " ".repeat(marker_width)
+        };
+        let mut is_first_line = true;
         for text_line in text.lines() {
-            for wrapped_line in wrap_with_indent(text_line, width, indent, indent) {
-                let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
-                let mut spans = Vec::new();
-                if let Some((marker, style)) = marker {
-                    spans.push(Span::styled(marker, style));
-                }
-                spans.push(Span::styled(content.to_owned(), text_style));
-                lines.push(Line::from(spans));
-                content_starts.push(UnicodeWidthStr::width(indent));
+            let first_indent = if is_first_line || repeat_marker {
+                marker
+            } else {
+                continuation_indent.as_str()
+            };
+            for wrapped_line in
+                wrap_with_indent(text_line, width, first_indent, &continuation_indent)
+            {
+                let (use_marker, content) = if is_first_line || repeat_marker {
+                    (
+                        true,
+                        wrapped_line.strip_prefix(marker).unwrap_or(&wrapped_line),
+                    )
+                } else {
+                    (
+                        false,
+                        wrapped_line
+                            .strip_prefix(continuation_indent.as_str())
+                            .unwrap_or(&wrapped_line),
+                    )
+                };
+                let prefix = if use_marker {
+                    Span::styled(marker, marker_style)
+                } else {
+                    Span::raw(continuation_indent.clone())
+                };
+                lines.push(Line::from(vec![
+                    prefix,
+                    Span::styled(content.to_owned(), text_style),
+                ]));
+                content_starts.push(marker_width);
                 source_ranges.push(None);
+                is_first_line = false;
             }
         }
         lines.push(Line::default());
@@ -1574,6 +1608,35 @@ mod tests {
         );
         assert_eq!(terminal.backend().buffer()[(0, 2)].fg, Color::Red);
         assert!(!(0..10).any(|y| row_text(&terminal, y).contains("Working")));
+    }
+
+    #[test]
+    fn system_messages_render_with_dark_gray_dot_and_indented_continuations() {
+        use ratatui::style::Color;
+
+        let mut ui = conversation_ui();
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "system-1".into(),
+                content: TranscriptContent::System {
+                    text: "Cancelled\nsecond line".to_owned(),
+                },
+            });
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+
+        let row_text = |y: u16| {
+            (0..40)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert_eq!(row_text(0).trim_end(), "• Cancelled");
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::DarkGray);
+        assert_eq!(terminal.backend().buffer()[(2, 0)].fg, Color::DarkGray);
+        assert_eq!(row_text(1).trim_end(), "  second line");
+        assert_eq!(terminal.backend().buffer()[(2, 1)].fg, Color::DarkGray);
     }
 
     #[test]
