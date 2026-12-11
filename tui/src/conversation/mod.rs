@@ -943,8 +943,8 @@ mod tests {
     };
     use t2code_harness::{
         ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, ApprovalRequest,
-        FileChangeKind, HarnessError, PromptImage, RunEvent, RunHandle, RunOutcome,
-        test_support::TestHarness,
+        FileChangeKind, HarnessError, PromptImage, RunEvent, RunOutcome, SessionCommand,
+        SessionHandle, test_support::TestHarness,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -1439,16 +1439,16 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         let (_events, receiver) = mpsc::channel(1);
-        let (approvals, mut responses) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = Some(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+            session.turn_active = true;
+        }
 
         for (id, answer, decision) in [
             ("allow", 'y', ApprovalDecision::Allow),
@@ -1477,7 +1477,9 @@ mod tests {
             assert!(session.transcript.is_empty());
 
             dispatch(&mut ui, key(KeyCode::Char(answer)), &harness).await;
-            let response = responses.try_recv().unwrap();
+            let Ok(SessionCommand::Approval(response)) = commands.try_recv() else {
+                panic!("expected Approval command");
+            };
             assert_eq!(response.id, id);
             assert!(matches!(
                 (response.decision, decision),
@@ -2100,16 +2102,16 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
         let (events, receiver) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = Some(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+            session.turn_active = true;
+        }
         drop(events);
 
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
@@ -2203,18 +2205,20 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         let (_events, event_rx) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, mut requests) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            event_rx,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = Some(SessionHandle::new(
+                event_rx,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+            session.turn_active = true;
+        }
         let backend = tokio::spawn(async move {
-            let request = requests.recv().await.unwrap();
+            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
+                panic!("expected FollowUp command");
+            };
             assert_eq!(request.text, "please check this");
             request.id
         });

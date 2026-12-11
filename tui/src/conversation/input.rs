@@ -415,7 +415,7 @@ impl Tui {
             .conversation()
             .focused_session()
             .expect("thread is open");
-        let is_follow_up = session.active_run.is_some();
+        let is_follow_up = session.has_active_turn();
         let transcript_len = session.transcript.len();
         if self.app.submit_prompt(prompt, images, harnesses).await {
             let image_entry_id = if is_follow_up {

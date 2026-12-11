@@ -5,8 +5,8 @@ use std::{
 
 use t2code_harness::{
     ActivityStatus, AgentActivity, AgentStatus, ApprovalDecision, ApprovalRequest, Harness,
-    HarnessThread, ModelSettings, PromptImage, RunEvent, RunHandle, RunOutcome, RunRequest,
-    ThreadEventHandle, ThreadMessage, ThreadMessageContent,
+    HarnessThread, ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
+    ThreadMessage, ThreadMessageContent,
 };
 
 use super::{PendingFollowUp, TranscriptContent, TranscriptEntry, TranscriptMessageId};
@@ -20,8 +20,8 @@ pub struct ThreadSession {
     pub current_thread: Option<HarnessThread>,
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
-    pub active_run: Option<RunHandle>,
-    pub(crate) background_events: Option<ThreadEventHandle>,
+    pub session: Option<SessionHandle>,
+    pub turn_active: bool,
     active_run_transcript_start: usize,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
@@ -37,8 +37,8 @@ impl ThreadSession {
             current_thread: None,
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
-            active_run: None,
-            background_events: None,
+            session: None,
+            turn_active: false,
             active_run_transcript_start: 0,
             status: None,
             approvals: VecDeque::new(),
@@ -70,10 +70,15 @@ impl ThreadSession {
             })
             .collect();
         self.active_run_transcript_start = self.transcript.len();
-        self.background_events = None;
+        self.session = None;
+        self.turn_active = false;
         self.approvals.clear();
         self.pending_follow_ups.clear();
         self.status = None;
+    }
+
+    pub fn has_active_turn(&self) -> bool {
+        self.turn_active && self.session.is_some()
     }
 
     pub(crate) fn has_running_activity(&self) -> bool {
@@ -89,12 +94,11 @@ impl ThreadSession {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.active_run.is_some()
-            || (self.background_events.is_some() && self.has_running_activity())
+        self.has_active_turn() || (self.session.is_some() && self.has_running_activity())
     }
 
     fn sync_background_status(&mut self) {
-        if self.background_events.is_some() && self.has_running_activity() {
+        if self.session.is_some() && self.has_running_activity() {
             self.status = Some(AgentStatus::Custom {
                 text: BACKGROUND_RUNNING_STATUS.to_owned(),
                 show_spinner: true,
@@ -107,12 +111,20 @@ impl ThreadSession {
         }
     }
 
-    pub(super) fn background_disconnected(&mut self) {
-        self.background_events = None;
-        if self.active_run.is_none() {
-            self.approvals.clear();
-            self.sync_background_status();
+    pub(super) fn session_closed(&mut self) {
+        self.session = None;
+        self.turn_active = false;
+        self.approvals.clear();
+        self.sync_background_status();
+    }
+
+    pub(crate) async fn close_session(&mut self) {
+        self.turn_active = false;
+        if let Some(session) = self.session.take() {
+            session.close().await;
         }
+        self.approvals.clear();
+        self.sync_background_status();
     }
 
     pub(crate) fn matches_thread(&self, thread: &HarnessThread) -> bool {
@@ -190,7 +202,7 @@ impl ThreadSession {
                     id: item_id,
                     content: TranscriptContent::Activity(activity),
                 });
-                if self.active_run.is_none() && self.approvals.is_empty() {
+                if !self.has_active_turn() && self.approvals.is_empty() {
                     self.sync_background_status();
                 }
             }
@@ -233,7 +245,7 @@ impl ThreadSession {
             RunEvent::ApprovalResolved { id } => {
                 self.approvals.retain(|request| request.id != id);
                 if self.approvals.is_empty() {
-                    if self.active_run.is_some() {
+                    if self.has_active_turn() {
                         self.status = Some(AgentStatus::Working);
                     } else {
                         self.sync_background_status();
@@ -246,7 +258,7 @@ impl ThreadSession {
                         pending.error = Some("Run ended before delivery was confirmed".to_owned());
                     }
                 }
-                self.active_run = None;
+                self.turn_active = false;
                 self.active_run_transcript_start = self.transcript.len();
                 self.approvals.clear();
                 match outcome {
@@ -271,7 +283,8 @@ impl ThreadSession {
                 pending.error = Some("Run ended before delivery was confirmed".to_owned());
             }
         }
-        self.active_run = None;
+        self.session = None;
+        self.turn_active = false;
         self.active_run_transcript_start = self.transcript.len();
         self.approvals.clear();
         self.status = Some(AgentStatus::Error(
@@ -283,19 +296,15 @@ impl ThreadSession {
         if !self.approvals.iter().any(|approval| approval.id == id) {
             return;
         }
-        let result = if let Some(run) = &self.active_run {
-            run.respond(id.clone(), decision).await
-        } else if let Some(background) = &self.background_events {
-            background.respond(id.clone(), decision).await
-        } else {
+        let Some(session) = &self.session else {
             return;
         };
-        match result {
+        match session.respond(id.clone(), decision).await {
             Ok(()) => {
                 self.approvals.retain(|approval| approval.id != id);
                 if !self.approvals.is_empty() {
                     self.status = Some(AgentStatus::WaitingForApproval);
-                } else if self.active_run.is_some() {
+                } else if self.has_active_turn() {
                     self.status = Some(AgentStatus::Working);
                 } else {
                     self.status = None;
@@ -322,7 +331,7 @@ impl ThreadSession {
             return false;
         }
 
-        if self.active_run.is_some() {
+        if self.has_active_turn() {
             if !self.approvals.is_empty() {
                 self.status = Some(AgentStatus::Custom {
                     text: "Resolve the pending approval first".to_owned(),
@@ -331,12 +340,12 @@ impl ThreadSession {
                 return false;
             }
 
-            let Some(run) = self.active_run.as_ref() else {
+            let Some(session) = self.session.as_ref() else {
                 return false;
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
             let id = format!("local-follow-up-{}", self.next_follow_up_id);
-            match run.queue_follow_up(id.clone(), prompt.clone(), images.clone()) {
+            match session.queue_follow_up(id.clone(), prompt.clone(), images.clone()) {
                 Ok(()) => {
                     self.pending_follow_ups.push(PendingFollowUp {
                         id,
@@ -377,23 +386,30 @@ impl ThreadSession {
             .id
             .clone();
 
-        match harness
-            .start(RunRequest {
-                working_dir: working_dir.clone(),
-                thread_id: thread_id.clone(),
-                prompt,
-                images,
-                model_settings: self.model_settings.clone(),
-            })
-            .await
-        {
-            Ok(run) => {
-                self.active_run = Some(run);
-                if self.background_events.is_none() {
-                    self.background_events =
-                        harness.subscribe_thread(&working_dir, &thread_id).await;
-                }
+        let input = PromptInput {
+            prompt,
+            images,
+            model_settings: self.model_settings.clone(),
+        };
+
+        if let Some(session) = &self.session {
+            if session.send_prompt(input.clone()).await.is_ok() {
+                self.turn_active = true;
+                return true;
             }
+            self.session = None;
+        }
+
+        match harness.open_session(&working_dir, &thread_id).await {
+            Ok(session) => match session.send_prompt(input).await {
+                Ok(()) => {
+                    self.session = Some(session);
+                    self.turn_active = true;
+                }
+                Err(error) => {
+                    self.status = Some(AgentStatus::Error(error.to_string()));
+                }
+            },
             Err(error) => {
                 self.status = Some(AgentStatus::Error(error.to_string()));
             }

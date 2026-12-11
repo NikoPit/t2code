@@ -413,7 +413,7 @@ mod tests {
         threads::ThreadStatus,
     };
     use t2code_harness::{
-        RunHandle,
+        SessionHandle,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -1012,16 +1012,12 @@ mod tests {
         ui.app.open_loaded_thread(thread, Vec::new());
 
         let (_event_tx, events) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            events,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = Some(SessionHandle::new(events, cmd_tx, CancellationToken::new()));
+            session.turn_active = true;
+        }
 
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         for (event, label, color) in [

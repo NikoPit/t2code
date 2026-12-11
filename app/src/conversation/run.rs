@@ -1,78 +1,42 @@
-use futures_util::{
-    StreamExt,
-    future::{Either, pending},
-    stream::FuturesUnordered,
-};
+use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
 use t2code_harness::{AgentStatus, ApprovalDecision, HarnessSet, PromptImage, RunEvent};
 
 use super::{RunUpdate, SessionId};
 use crate::App;
 
-enum EventSource {
-    ActiveRun,
-    BackgroundSession,
-}
-
 impl App {
     pub async fn next_run_event(&mut self) -> Option<RunUpdate> {
         loop {
-            let mut runs = FuturesUnordered::new();
+            let mut sessions = FuturesUnordered::new();
             for (session_id, session) in &mut self.conversation.sessions {
-                let session_id = *session_id;
-                if let Some(run) = session.active_run.as_mut() {
-                    runs.push(Either::Left(async move {
-                        (session_id, EventSource::ActiveRun, run.next_event().await)
-                    }));
-                } else if let Some(background) = session.background_events.as_mut() {
-                    runs.push(Either::Right(async move {
-                        (
-                            session_id,
-                            EventSource::BackgroundSession,
-                            background.next_event().await,
-                        )
-                    }));
+                if let Some(handle) = session.session.as_mut() {
+                    let session_id = *session_id;
+                    sessions.push(async move { (session_id, handle.next_event().await) });
                 }
             }
-            if runs.is_empty() {
+            if sessions.is_empty() {
                 return pending().await;
             }
-            let (session_id, source, event) = runs.next().await?;
-            drop(runs);
-            if matches!(source, EventSource::BackgroundSession) && event.is_none() {
-                if let Some(session) = self.conversation.session_mut(session_id) {
-                    session.background_disconnected();
-                }
+            let (session_id, event) = sessions.next().await?;
+            drop(sessions);
+            if event.is_none()
+                && let Some(session) = self.conversation.session_mut(session_id)
+                && !session.turn_active
+            {
+                session.session_closed();
                 continue;
             }
             let update = RunUpdate { session_id, event };
             if self.config.auto_approve_requests
                 && let Some(RunEvent::ApprovalRequired(request)) = &update.event
                 && let Some(session) = self.conversation.session_mut(session_id)
+                && let Some(handle) = &session.session
+                && handle
+                    .respond(request.id.clone(), ApprovalDecision::Allow)
+                    .await
+                    .is_ok()
             {
-                let approved = match source {
-                    EventSource::ActiveRun => {
-                        if let Some(run) = &session.active_run {
-                            run.respond(request.id.clone(), ApprovalDecision::Allow)
-                                .await
-                                .is_ok()
-                        } else {
-                            false
-                        }
-                    }
-                    EventSource::BackgroundSession => {
-                        if let Some(background) = &session.background_events {
-                            background
-                                .respond(request.id.clone(), ApprovalDecision::Allow)
-                                .await
-                                .is_ok()
-                        } else {
-                            false
-                        }
-                    }
-                };
-                if approved {
-                    continue;
-                }
+                continue;
             }
             return Some(update);
         }
@@ -91,7 +55,7 @@ impl App {
         };
         let thread_id_changed = matches!(event, Some(RunEvent::ThreadIdChanged(_)));
         let finished = matches!(event, Some(RunEvent::Finished(_)) | None);
-        let post_turn_assistant = session.active_run.is_none()
+        let post_turn_assistant = !session.has_active_turn()
             && matches!(
                 event,
                 Some(RunEvent::AssistantMessage { .. } | RunEvent::AssistantTextDelta { .. })
@@ -103,7 +67,7 @@ impl App {
             None => session.run_disconnected(),
         }
         let background_finished =
-            session.active_run.is_none() && was_running && !session.is_running();
+            !session.has_active_turn() && was_running && !session.is_running();
         if thread_id_changed {
             self.threads.upsert_session_thread(session);
         }
@@ -123,10 +87,11 @@ impl App {
     }
 
     pub async fn shutdown(&mut self) {
-        for session in self.conversation.sessions.values_mut() {
-            session.background_events = None;
-            if let Some(run) = &session.active_run {
-                run.cancel();
+        for session in self.conversation.sessions.values() {
+            if session.has_active_turn()
+                && let Some(handle) = &session.session
+            {
+                handle.cancel_turn();
             }
         }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -139,24 +104,8 @@ impl App {
             }
         })
         .await;
-    }
-
-    pub async fn shutdown_with_harnesses(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
-        self.shutdown().await;
-        let threads = self
-            .conversation
-            .sessions
-            .values()
-            .filter_map(|session| session.current_thread.clone())
-            .collect::<Vec<_>>();
-        for thread in threads {
-            let working_dir = thread
-                .working_dir
-                .clone()
-                .unwrap_or_else(|| self.working_dir.clone());
-            if let Ok(harness) = harnesses.resolve_harness(Some(&thread.harness_id)) {
-                let _ = harness.close_thread(&working_dir, &thread.id).await;
-            }
+        for session in self.conversation.sessions.values_mut() {
+            session.close_session().await;
         }
     }
 
@@ -194,34 +143,36 @@ impl App {
                 return false;
             }
         };
-        let session = self
-            .conversation
-            .focused_session_mut()
-            .expect("focused session remains available");
-        let accepted = session
+        let Some(session) = self.conversation.focused_session_mut() else {
+            return false;
+        };
+        let submitted = session
             .submit_prompt(working_dir, prompt, images, harness)
             .await;
-        if accepted {
+        if submitted {
             self.threads.upsert_session_thread(session);
-            self.conversation.mark_focused_completion_seen();
         }
-        accepted
+        submitted
     }
 
     pub async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
-        if let Some(session) = self.conversation.focused_session_mut() {
-            session.respond_to_approval(id, decision).await;
-        }
+        let Some(session) = self.conversation.focused_session_mut() else {
+            return;
+        };
+        session.respond_to_approval(id, decision).await;
     }
 
     pub fn cancel_run(&mut self) -> bool {
         let Some(session) = self.conversation.focused_session_mut() else {
             return false;
         };
-        let Some(run) = &session.active_run else {
+        if !session.has_active_turn() {
+            return false;
+        }
+        let Some(handle) = &session.session else {
             return false;
         };
-        run.cancel();
+        handle.cancel_turn();
         session.status = Some(AgentStatus::Cancelling);
         true
     }
