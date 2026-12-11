@@ -1,0 +1,12 @@
+[package]
+name = "t2code-harness-opencode"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+t2code-harness-acp.workspace = true
+
+[dev-dependencies]
+t2code-harness.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

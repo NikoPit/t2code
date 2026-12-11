@@ -69,7 +69,7 @@ impl ThreadListView {
     }
 
     pub(super) fn draw(
-        &self,
+        &mut self,
         frame: &mut ratatui::Frame<'_>,
         app: &App,
         spinner_frame: usize,
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::Off);
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::On);
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let footer = (0..100)
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
@@ -409,7 +409,7 @@ mod tests {
         ui.threads.pending_delete = None;
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::Off);
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let footer = (0..100)
             .map(|x| terminal.backend().buffer()[(x, 5)].symbol())
             .collect::<String>();
@@ -584,7 +584,7 @@ mod tests {
         ] {
             dispatch(&mut ui, event, &harness).await;
             assert_eq!(ui.selected_thread().unwrap().id, expected);
-            terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+            terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
             assert_eq!(terminal.backend().buffer()[(2, expected_row)].symbol(), "›");
         }
 
@@ -682,7 +682,7 @@ mod tests {
         ui.run_thread_action(action, &harness).await;
         assert!(ui.threads.pending_delete.is_some());
         assert!(ui.app.threads().status.is_none());
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let row_text = |row| {
             (0..80)
                 .map(|x| terminal.backend().buffer()[(x, row)].symbol())
@@ -801,7 +801,7 @@ mod tests {
         );
         threads_mut(&mut ui.app).items.push(test_thread());
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let text = terminal
             .backend()
             .buffer()
@@ -893,7 +893,7 @@ mod tests {
             if let Some(event) = event {
                 ui.apply_run_update(Some(event));
             }
-            terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+            terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
             let buffer = terminal.backend().buffer();
             let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
 
@@ -977,7 +977,7 @@ mod tests {
         );
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         terminal
-            .draw(|frame| crate::draw(frame, &reopened))
+            .draw(|frame| crate::draw(frame, &mut reopened))
             .unwrap();
         assert!(
             terminal
@@ -1013,7 +1013,7 @@ mod tests {
         assert!(ui.app.conversation().thread_has_unread_completion(&thread));
 
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
         let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
         assert_eq!(
@@ -1028,7 +1028,7 @@ mod tests {
             .await;
         ui.show_threads();
         assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         assert!(
             !terminal
                 .backend()
@@ -1128,7 +1128,7 @@ mod tests {
         ];
 
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let rows = (0..12)
             .map(|y| {
                 (0..80)
@@ -1169,7 +1169,7 @@ mod tests {
         });
 
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let row = (0..80)
             .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
             .collect::<String>()
@@ -1196,7 +1196,7 @@ mod tests {
             reasoning_effort: "default".to_owned(),
         });
         let mut terminal = Terminal::new(TestBackend::new(13, 8)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let row_text = |row| {
             (0..13)
                 .map(|x| terminal.backend().buffer()[(x, row)].symbol())
@@ -1220,7 +1220,7 @@ mod tests {
         );
         threads_mut(&mut ui.app).status = Some(ThreadStatus::error("Could not load threads"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
         let buffer = terminal.backend().buffer();
         let status_y = 6;
@@ -1236,7 +1236,7 @@ mod tests {
         threads_mut(&mut ui.app).status = Some(ThreadStatus::error(
             t2code_harness::HarnessError::ThreadInUse.to_string(),
         ));
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
         let status_text = (0..80)
             .map(|x| buffer[(x, status_y)].symbol())
@@ -1259,7 +1259,7 @@ mod tests {
         );
         threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
         let buffer = terminal.backend().buffer();
         let status_text = (0..80).map(|x| buffer[(x, 6)].symbol()).collect::<String>();

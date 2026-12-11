@@ -89,21 +89,6 @@ impl Tui {
             .unwrap_or_else(|| HarnessId::from("test"))
     }
 
-    fn default_harness_name(&self) -> &str {
-        self.harnesses
-            .first()
-            .map(|descriptor| descriptor.display_name.as_str())
-            .unwrap_or("Unknown")
-    }
-
-    fn harness_display_name(&self, harness_id: &HarnessId) -> &str {
-        self.harnesses
-            .iter()
-            .find(|descriptor| descriptor.id == *harness_id)
-            .map(|descriptor| descriptor.display_name.as_str())
-            .unwrap_or_else(|| self.default_harness_name())
-    }
-
     fn spinner_active(&self) -> bool {
         match self.screen {
             Screen::Threads => self
@@ -172,7 +157,7 @@ impl Tui {
             }
             if is_copy_key(key.code, key.modifiers) {
                 if self.screen == Screen::Conversation
-                    && let Some(text) = self.conversation.selection.borrow().text()
+                    && let Some(text) = self.conversation.selection.text()
                 {
                     self.quit_deadline = None;
                     let payload = BASE64_STANDARD.encode(text);
@@ -270,7 +255,6 @@ impl Tui {
         if !self
             .conversation
             .input
-            .borrow()
             .lines()
             .iter()
             .all(|line| line.is_empty())
@@ -280,8 +264,8 @@ impl Tui {
         let Some(pending) = self.app.take_failed_follow_up() else {
             return;
         };
-        self.conversation.input.get_mut().insert_str(&pending.text);
-        self.conversation.history_scroll.set(0);
+        self.conversation.input.insert_str(&pending.text);
+        self.conversation.history_scroll = 0;
     }
 }
 
@@ -302,7 +286,7 @@ fn is_quit_key(event: &Event) -> bool {
     )
 }
 
-fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
+fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
     match ui.screen {
         Screen::Threads => ui.threads.draw(
             frame,
@@ -333,12 +317,28 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 .map(|thread| &thread.harness_id)
                 .filter(|id| !id.is_empty());
             let harness_name = harness_id
-                .map(|id| ui.harness_display_name(id))
-                .unwrap_or_else(|| ui.default_harness_name());
+                .and_then(|id| {
+                    ui.harnesses
+                        .iter()
+                        .find(|descriptor| descriptor.id == *id)
+                        .map(|descriptor| descriptor.display_name.as_str())
+                })
+                .or_else(|| {
+                    ui.harnesses
+                        .first()
+                        .map(|descriptor| descriptor.display_name.as_str())
+                })
+                .unwrap_or("Unknown");
             let location = ConversationLocation {
                 working_dir: worktree_source.as_deref().unwrap_or(working_dir),
                 in_worktree: worktree_source.is_some(),
             };
+            let model_display_name = ui
+                .app
+                .focused_model_settings()
+                .model
+                .as_deref()
+                .and_then(|id| ui.threads.models.display_name(harness_id, id));
             ui.conversation.draw(
                 frame,
                 conversation,
@@ -348,11 +348,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &Tui) {
                 ui.quit_deadline.is_some(),
                 harness_name,
                 ui.app.focused_model_settings(),
-                ui.app
-                    .focused_model_settings()
-                    .model
-                    .as_deref()
-                    .and_then(|id| ui.threads.models.display_name(harness_id, id)),
+                model_display_name,
             );
             ui.threads.models.draw(frame);
         }
@@ -416,7 +412,7 @@ async fn run_terminal(
         .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
     ui.app.load_state(&harnesses)?;
     ui.threads.models.request_refresh();
-    terminal.draw(|frame| draw(frame, &ui))?;
+    terminal.draw(|frame| draw(frame, &mut ui))?;
     let mut input_events = EventStream::new();
     let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
     ui.app.shutdown().await;
@@ -601,7 +597,7 @@ mod tests {
 
         let mut ui = conversation_ui();
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
-        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
 
         apply_run_event(
             &mut ui,
@@ -610,7 +606,7 @@ mod tests {
                 delta: "New answer".to_owned(),
             },
         );
-        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
 
         let text = terminal
             .backend()
@@ -640,7 +636,7 @@ mod tests {
                 },
             });
         let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
-        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         for (kind, column) in [
             (MouseEventKind::Down(MouseButton::Left), 0),
             (MouseEventKind::Drag(MouseButton::Left), 5),
@@ -660,7 +656,7 @@ mod tests {
         }
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert_eq!(ui.screen, Screen::Conversation);
-        assert!(!ui.conversation.selection.borrow().active());
+        assert!(!ui.conversation.selection.active());
     }
 
     #[tokio::test]
@@ -826,12 +822,12 @@ mod tests {
     async fn left_stays_in_the_conversation_when_the_composer_has_text() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        ui.conversation.input.get_mut().insert_str("draft");
+        ui.conversation.input.insert_str("draft");
 
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
 
         assert_eq!(ui.screen, Screen::Conversation);
-        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
+        assert_eq!(ui.conversation.input.lines(), &["draft"]);
     }
 
     #[tokio::test]
@@ -926,7 +922,7 @@ mod tests {
         );
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
-        assert_eq!(ui.conversation.input.borrow().lines(), &["n"]);
+        assert_eq!(ui.conversation.input.lines(), &["n"]);
     }
 
     #[tokio::test]
@@ -953,7 +949,7 @@ mod tests {
         assert!(worktree_dir.starts_with(repository_dir.join(".git/t2code/worktrees")));
 
         let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
-        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let text = terminal
             .backend()
             .buffer()
@@ -966,7 +962,7 @@ mod tests {
         assert!(!text.contains(".git/t2code/worktrees"));
 
         ui.screen = Screen::Threads;
-        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let rows = (0..12)
             .map(|y| {
                 (0..140)
@@ -1007,7 +1003,7 @@ mod tests {
         ui.run_thread_action(threads::ThreadAction::Create, &harness)
             .await;
         let session_id = ui.app.conversation().focused_id().unwrap();
-        ui.conversation.input.get_mut().insert_str("first message");
+        ui.conversation.input.insert_str("first message");
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         // Returning must complete before the backend is allowed to answer.
@@ -1017,7 +1013,7 @@ mod tests {
         assert_eq!(ui.screen, Screen::Threads);
         assert!(ui.threads.refresh_requested);
         assert_eq!(ui.selected_thread().unwrap().id, "new-thread");
-        terminal.draw(|frame| draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let text = terminal
             .backend()
             .buffer()
@@ -1096,7 +1092,7 @@ mod tests {
                 .is_continue()
         );
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
-        assert_eq!(ui.conversation.input.borrow().lines(), &[""]);
+        assert_eq!(ui.conversation.input.lines(), &[""]);
 
         ui.app.open_loaded_thread(test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
@@ -1149,7 +1145,7 @@ mod tests {
         dispatch(&mut ui, quit.clone(), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('x')), &harness).await;
         assert!(ui.quit_deadline.is_none());
-        assert_eq!(ui.conversation.input.borrow().lines(), &["x"]);
+        assert_eq!(ui.conversation.input.lines(), &["x"]);
         dispatch(&mut ui, quit.clone(), &harness).await;
         ui.quit_deadline = Some(Instant::now() - Duration::from_millis(1));
         dispatch(&mut ui, quit.clone(), &harness).await;
@@ -1182,7 +1178,7 @@ mod tests {
                 &harness,
             )
             .await;
-            terminal.draw(|frame| draw(frame, &ui)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
             let buffer = terminal.backend().buffer();
             let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
             let hint_y = if screen == Screen::Conversation {
@@ -1199,7 +1195,7 @@ mod tests {
             };
             assert!(!(0..12).any(|y| row(y).contains(status_text)));
             dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-            terminal.draw(|frame| draw(frame, &ui)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
             let text = terminal
                 .backend()
                 .buffer()
@@ -1239,7 +1235,7 @@ mod tests {
 
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
-        ui.conversation.input.get_mut().insert_str("draft");
+        ui.conversation.input.insert_str("draft");
         ui.conversation.full_activity_details = true;
         for index in 0..20 {
             apply_run_event(
@@ -1251,16 +1247,16 @@ mod tests {
             );
         }
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
-        let mut render_rows = |ui: &Tui| {
+        let mut render_rows = |ui: &mut Tui| {
             terminal.draw(|frame| draw(frame, ui)).unwrap();
             let buffer = terminal.backend().buffer();
             (0..12)
                 .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect::<String>())
                 .collect::<Vec<_>>()
         };
-        let bottom_rows = render_rows(&ui);
+        let bottom_rows = render_rows(&mut ui);
         dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
-        let history_rows = render_rows(&ui);
+        let history_rows = render_rows(&mut ui);
         assert_ne!(history_rows[0], bottom_rows[0]);
 
         apply_run_event(
@@ -1278,7 +1274,7 @@ mod tests {
                 },
             },
         );
-        assert_eq!(render_rows(&ui), history_rows);
+        assert_eq!(render_rows(&mut ui), history_rows);
 
         apply_run_event(
             &mut ui,
@@ -1287,16 +1283,16 @@ mod tests {
                 delta: "Latest reply".to_owned(),
             },
         );
-        assert_eq!(render_rows(&ui), history_rows);
-        assert_eq!(ui.conversation.input.borrow().lines(), &["draft"]);
+        assert_eq!(render_rows(&mut ui), history_rows);
+        assert_eq!(ui.conversation.input.lines(), &["draft"]);
         assert!(ui.conversation.full_activity_details);
 
         dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
-        assert!(ui.conversation.history_scroll.get() > 0);
+        assert!(ui.conversation.history_scroll > 0);
         dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
-        assert_eq!(ui.conversation.history_scroll.get(), 0);
+        assert_eq!(ui.conversation.history_scroll, 0);
         assert!(
-            render_rows(&ui)
+            render_rows(&mut ui)
                 .iter()
                 .any(|row| row.contains("Latest reply"))
         );
@@ -1309,7 +1305,7 @@ mod tests {
             },
         );
         assert!(
-            render_rows(&ui)
+            render_rows(&mut ui)
                 .iter()
                 .any(|row| row.contains("Next reply"))
         );
