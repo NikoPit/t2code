@@ -2532,6 +2532,7 @@ dependencies = [
  "t2code-harness-antigravity",
  "t2code-harness-codex",
  "t2code-harness-mistral-vibe",
+ "t2code-harness-omp",
  "t2code-harness-opencode",
  "t2code-tui",
  "tokio",
@@ -2615,6 +2616,16 @@ dependencies = [
 
 [[package]]
 name = "t2code-harness-mistral-vibe"
+version = "0.1.0"
+dependencies = [
+ "t2code-harness",
+ "t2code-harness-acp",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "t2code-harness-omp"
 version = "0.1.0"
 dependencies = [
  "t2code-harness",
