@@ -98,7 +98,7 @@ impl Tui {
 
     fn spinner_active(&self) -> bool {
         match self.screen {
-            Screen::Threads => self.app.threads().loading().is_some(),
+            Screen::Threads => self.app.threads().active_operation().is_some(),
             Screen::Conversation => matches!(
                 self.app
                     .conversation()
@@ -1181,7 +1181,8 @@ mod tests {
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app).unwrap().status =
             Some(t2code_harness::AgentStatus::Working);
-        threads_mut(&mut ui.app).loading = Some("Loading threads".to_owned());
+        threads_mut(&mut ui.app).active_operation =
+            Some(t2code_app::threads::ThreadOperation::Loading);
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         for screen in [Screen::Conversation, Screen::Threads] {
             ui.screen = screen;

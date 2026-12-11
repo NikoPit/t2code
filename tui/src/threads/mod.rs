@@ -92,14 +92,17 @@ impl ThreadListView {
             "Threads",
             Style::default().add_modifier(Modifier::BOLD),
         )];
-        if let Some(loading) = threads.loading() {
+        if let Some(operation) = threads.active_operation() {
             header.extend([
                 Span::raw("  "),
                 Span::styled(
                     super::spinner_glyph(spinner_frame),
                     Style::default().fg(Color::Cyan),
                 ),
-                Span::styled(format!(" {loading}"), Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!(" {}", operation.label()),
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]);
         }
         frame.render_widget(Paragraph::new(Line::from(header)), areas[0]);
@@ -893,7 +896,7 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
-        threads_mut(&mut ui.app).loading = None;
+        threads_mut(&mut ui.app).active_operation = None;
         threads_mut(&mut ui.app).items.push(thread.clone());
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-2".to_owned(),
@@ -905,7 +908,7 @@ mod tests {
         let action = ui.thread_action_for_event(&request).unwrap();
         ui.run_thread_action(action, &harness).await;
         assert!(ui.threads.pending_delete.is_some());
-        assert!(ui.app.threads().loading.is_none());
+        assert!(ui.app.threads().active_operation.is_none());
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let row_text = |row| {
             (0..80)
@@ -946,7 +949,7 @@ mod tests {
         .await;
         assert!(ui.threads.pending_delete.as_ref() == Some(&thread));
         assert_eq!(ui.threads.selected, 0);
-        assert!(ui.app.threads().loading.is_none());
+        assert!(ui.app.threads().active_operation.is_none());
         let quit = Event::Key(crossterm::event::KeyEvent::new(
             KeyCode::Char('c'),
             KeyModifiers::CONTROL,
@@ -968,7 +971,7 @@ mod tests {
                 },
             ]
         );
-        assert!(ui.app.threads().loading.is_none());
+        assert!(ui.app.threads().active_operation.is_none());
 
         let request = key(KeyCode::Char('d'));
         let action = ui.thread_action_for_event(&request).unwrap();
@@ -1000,7 +1003,7 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
-        threads_mut(&mut ui.app).loading = None;
+        threads_mut(&mut ui.app).active_operation = None;
         threads_mut(&mut ui.app).items.push(thread.clone());
         ui.app.open_loaded_thread(thread.clone(), Vec::new());
 
@@ -1166,7 +1169,7 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
-        threads_mut(&mut ui.app).loading = None;
+        threads_mut(&mut ui.app).active_operation = None;
         threads_mut(&mut ui.app).items.push(thread.clone());
         ui.app.open_loaded_thread(thread, Vec::new());
 
@@ -1558,7 +1561,7 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
-        threads_mut(&mut ui.app).loading = None;
+        threads_mut(&mut ui.app).active_operation = None;
         ui.toasts.error("Could not load threads");
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
@@ -1599,7 +1602,10 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
-        threads_mut(&mut ui.app).loading = Some("Opening Test thread".to_owned());
+        threads_mut(&mut ui.app).active_operation =
+            Some(t2code_app::threads::ThreadOperation::Opening {
+                title: "Test thread".to_owned(),
+            });
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
@@ -1618,7 +1624,10 @@ mod tests {
             t2code_app::Config::default(),
         );
         threads_mut(&mut ui.app).items.push(test_thread());
-        threads_mut(&mut ui.app).loading = Some("Opening Test thread".to_owned());
+        threads_mut(&mut ui.app).active_operation =
+            Some(t2code_app::threads::ThreadOperation::Opening {
+                title: "Test thread".to_owned(),
+            });
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         let (input_tx, mut input_rx) = mpsc::channel(4);
         let mut input_events = stream::poll_fn(|cx| input_rx.poll_recv(cx));

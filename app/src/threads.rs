@@ -21,10 +21,30 @@ pub struct ThreadRefreshOutcome {
     pub error: Option<String>,
 }
 
+/// In-flight thread list operation waiting on a harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadOperation {
+    Loading,
+    Creating,
+    Opening { title: String },
+    Deleting,
+}
+
+impl ThreadOperation {
+    pub fn label(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Loading => "Loading threads".into(),
+            Self::Creating => "Creating thread".into(),
+            Self::Opening { title } => format!("Opening {title}").into(),
+            Self::Deleting => "Deleting thread".into(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Threads {
     pub items: Vec<HarnessThread>,
-    pub loading: Option<String>,
+    pub active_operation: Option<ThreadOperation>,
 }
 
 impl Threads {
@@ -32,15 +52,15 @@ impl Threads {
         &self.items
     }
 
-    pub fn loading(&self) -> Option<&str> {
-        self.loading.as_deref()
+    pub fn active_operation(&self) -> Option<&ThreadOperation> {
+        self.active_operation.as_ref()
     }
 }
 
 impl Threads {
     pub(super) fn new() -> Self {
         Self {
-            loading: Some("Loading threads".to_owned()),
+            active_operation: Some(ThreadOperation::Loading),
             ..Self::default()
         }
     }
@@ -117,10 +137,19 @@ pub async fn list_harness_threads(
     .await
 }
 
+fn thread_title(thread: &HarnessThread) -> &str {
+    thread
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| (!thread.preview.trim().is_empty()).then_some(thread.preview.as_str()))
+        .unwrap_or("New thread")
+}
+
 impl crate::App {
-    /// Records the loading state before a caller starts listing threads.
+    /// Records the loading operation before a caller starts listing threads.
     pub fn mark_threads_loading(&mut self) {
-        self.threads.loading = Some("Loading threads".to_owned());
+        self.threads.active_operation = Some(ThreadOperation::Loading);
     }
 
     /// Lists threads from every harness in `harnesses` and reconciles the results with open
@@ -139,7 +168,7 @@ impl crate::App {
         &mut self,
         results: Vec<HarnessThreadListResult>,
     ) -> ThreadRefreshOutcome {
-        self.threads.loading = None;
+        self.threads.active_operation = None;
         let total = results.len();
         let mut succeeded_ids = HashSet::new();
         let mut items = Vec::new();
@@ -265,17 +294,17 @@ impl crate::App {
         session.pending_listing = true;
         session.model_settings = self.new_thread_settings.clone();
         self.threads.upsert_session_thread(session);
-        self.threads.loading = None;
+        self.threads.active_operation = None;
     }
 
-    /// Records the creating state before a caller asks the harness to create a thread.
+    /// Records the creating operation before a caller asks the harness to create a thread.
     pub fn mark_thread_creation_pending(&mut self) {
-        self.threads.loading = Some("Creating thread".to_owned());
+        self.threads.active_operation = Some(ThreadOperation::Creating);
     }
 
     /// Applies a harness creation result and opens the new thread on success.
     pub fn apply_thread_creation_result(&mut self, result: Result<HarnessThread>) -> Result<()> {
-        self.threads.loading = None;
+        self.threads.active_operation = None;
         match result {
             Ok(thread) => {
                 self.open_created_thread(thread);
@@ -327,18 +356,16 @@ impl crate::App {
         }
     }
 
-    /// Focuses an open thread or records the loading state before a history request.
+    /// Focuses an open thread or records the pending open operation before a history request.
     /// Returns true when the thread was already open.
-    pub fn prepare_thread_open(
-        &mut self,
-        thread: &HarnessThread,
-        loading_text: impl Into<String>,
-    ) -> bool {
+    pub fn prepare_thread_open(&mut self, thread: &HarnessThread) -> bool {
         if self.conversation.focus_thread(thread) {
-            self.threads.loading = None;
+            self.threads.active_operation = None;
             true
         } else {
-            self.threads.loading = Some(loading_text.into());
+            self.threads.active_operation = Some(ThreadOperation::Opening {
+                title: thread_title(thread).to_owned(),
+            });
             false
         }
     }
@@ -349,7 +376,7 @@ impl crate::App {
         thread: HarnessThread,
         result: Result<Vec<t2code_harness::ThreadMessage>>,
     ) -> Result<()> {
-        self.threads.loading = None;
+        self.threads.active_operation = None;
         match result {
             Ok(messages) => {
                 self.open_loaded_thread(thread, messages);
@@ -377,7 +404,7 @@ impl crate::App {
     }
 
     pub async fn prepare_thread_deletion(&mut self, thread: &HarnessThread) {
-        self.threads.loading = Some("Deleting thread".to_owned());
+        self.threads.active_operation = Some(ThreadOperation::Deleting);
         self.shutdown_thread_session(thread).await;
     }
 
@@ -407,13 +434,13 @@ impl crate::App {
         self.conversation.remove_session(session_id);
     }
 
-    /// Applies a harness deletion result to the thread list and loading state.
+    /// Applies a harness deletion result to the thread list and active operation.
     pub fn apply_thread_deletion_result(
         &mut self,
         thread: &HarnessThread,
         result: Result<()>,
     ) -> Result<()> {
-        self.threads.loading = None;
+        self.threads.active_operation = None;
         match result {
             Ok(()) => {
                 self.threads
@@ -430,7 +457,7 @@ impl crate::App {
         thread: HarnessThread,
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> Result<()> {
-        if self.prepare_thread_open(&thread, "Loading conversation") {
+        if self.prepare_thread_open(&thread) {
             return Ok(());
         }
         let working_dir = thread.working_dir.as_deref().unwrap_or(&self.working_dir);
@@ -619,7 +646,7 @@ mod tests {
         assert!(harness.created_working_dirs.lock().unwrap().is_empty());
         assert!(app.threads.items.is_empty());
         assert!(app.conversation.focused_id().is_none());
-        assert!(app.threads.loading().is_none());
+        assert!(app.threads.active_operation().is_none());
         assert!(format!("{error:#}").contains("Could not create the worktrees directory"));
     }
 
@@ -633,7 +660,7 @@ mod tests {
         let error = app.create_thread(&harness).await.unwrap_err();
         assert!(harness.created_working_dirs.lock().unwrap().is_empty());
         assert!(app.conversation.focused_id().is_none());
-        assert!(app.threads.loading().is_none());
+        assert!(app.threads.active_operation().is_none());
         assert!(format!("{error:#}").contains("Could not create worktree"));
     }
 
@@ -648,7 +675,7 @@ mod tests {
         app.toggle_worktrees().unwrap();
         let error = format!("{:#}", app.create_thread(&harness).await.unwrap_err());
         assert!(app.conversation.focused_id().is_none());
-        assert!(app.threads.loading().is_none());
+        assert!(app.threads.active_operation().is_none());
         assert!(error.contains("The worktree was kept at"));
         assert!(error.contains("create failed"));
         let worktrees = repository.path().join(".git/t2code/worktrees");
@@ -866,7 +893,7 @@ mod tests {
         };
         let error = app.create_thread(&create_harness).await.unwrap_err();
         assert_eq!(format!("{error:#}"), "create failed");
-        assert!(app.threads.loading.is_none());
+        assert!(app.threads.active_operation.is_none());
         assert_eq!(
             app.conversation
                 .focused_session()
@@ -905,7 +932,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "load failed");
-        assert!(app.threads.loading.is_none());
+        assert!(app.threads.active_operation.is_none());
         assert_eq!(
             app.conversation
                 .focused_session()
@@ -934,7 +961,7 @@ mod tests {
             outcome.error.as_deref(),
             Some("Could not load threads: list failed")
         );
-        assert!(app.threads.loading.is_none());
+        assert!(app.threads.active_operation.is_none());
         assert_eq!(app.threads.items, vec![test_thread()]);
     }
 
@@ -977,7 +1004,7 @@ mod tests {
             &*harness.deleted_threads.lock().unwrap(),
             &[(PathBuf::from("workspace"), "open-thread".to_owned())]
         );
-        assert!(app.threads.loading.is_none());
+        assert!(app.threads.active_operation.is_none());
     }
 
     #[tokio::test]
@@ -997,7 +1024,7 @@ mod tests {
 
         assert_eq!(app.threads.items, [thread]);
         assert_eq!(error.to_string(), "delete failed");
-        assert!(app.threads.loading.is_none());
+        assert!(app.threads.active_operation.is_none());
     }
 
     #[tokio::test]
@@ -1154,7 +1181,7 @@ mod tests {
         assert!(outcome.updated);
         assert_eq!(app.threads.items.len(), 1);
         assert!(outcome.error.is_none());
-        assert!(app.threads.loading.is_none());
+        assert!(app.threads.active_operation.is_none());
     }
 
     #[test]
@@ -1177,7 +1204,7 @@ mod tests {
             outcome.error.as_deref(),
             Some("Could not load threads: No harnesses installed")
         );
-        assert!(app.threads.loading.is_none());
+        assert!(app.threads.active_operation.is_none());
     }
 
     #[tokio::test]

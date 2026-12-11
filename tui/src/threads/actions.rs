@@ -6,7 +6,7 @@ use t2code_harness::{HarnessSet, HarnessThread, ThreadMessage};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
-use super::{ThreadAction, ThreadKey, displayed_threads, thread_title};
+use super::{ThreadAction, ThreadKey, displayed_threads};
 
 pub(crate) enum ThreadActionOutcome {
     Created(anyhow::Result<HarnessThread>),
@@ -95,11 +95,7 @@ impl Tui {
                 }))
             }
             ThreadAction::Open(thread) => {
-                let name = thread_title(&thread);
-                if self
-                    .app
-                    .prepare_thread_open(&thread, format!("Opening {name}"))
-                {
+                if self.app.prepare_thread_open(&thread) {
                     self.open_conversation();
                     return None;
                 }
