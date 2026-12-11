@@ -1587,9 +1587,9 @@ mod tests {
             .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(full_text.contains("Could not load threads ▎"));
+        assert!(full_text.contains("Could not load threads ▕"));
         assert!(full_text.contains("No threads"));
-        assert_eq!(buffer[(79, 0)].symbol(), "▎");
+        assert_eq!(buffer[(79, 0)].symbol(), "▕");
         assert_eq!(buffer[(79, 0)].fg, Color::Red);
         let header_prefix = (0..8).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
         assert_eq!(header_prefix, "Threads ");
