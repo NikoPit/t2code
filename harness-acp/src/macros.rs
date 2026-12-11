@@ -131,6 +131,14 @@ macro_rules! define_acp_harness {
             > {
                 self.inner.start(request).await
             }
+
+            async fn quota_status(
+                &self,
+            ) -> $crate::__private::anyhow::Result<
+                Option<$crate::__private::t2code_harness::QuotaSnapshot>,
+            > {
+                self.inner.quota_status().await
+            }
         }
     };
 }

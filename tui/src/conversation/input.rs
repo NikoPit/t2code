@@ -397,6 +397,18 @@ impl Tui {
                     );
                     self.conversation.clear_prompt();
                 }
+                super::commands::Command::Quota => {
+                    let harness_id = self
+                        .app
+                        .conversation()
+                        .focused_session()
+                        .and_then(|session| session.current_thread.as_ref())
+                        .map(|thread| thread.harness_id.clone())
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| self.default_harness_id());
+                    self.quota.open(Some(harness_id), &self.app);
+                    self.conversation.clear_prompt();
+                }
             }
             return;
         }

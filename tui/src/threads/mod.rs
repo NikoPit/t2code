@@ -219,15 +219,22 @@ impl ThreadListView {
                 Span::styled("]", shortcut),
             ]);
         }
+        let mut left = vec![self.models.footer(
+            app.new_thread_harness_id(),
+            app.new_thread_settings(),
+            harnesses,
+        )];
+        let active_harness_id = app
+            .new_thread_harness_id()
+            .or_else(|| harnesses.first().map(|descriptor| &descriptor.id));
+        if let Some(badge) = super::quota::footer_badge(app, active_harness_id) {
+            left.push(badge);
+        }
         super::footer::draw_split(
             frame,
             areas[3],
             0,
-            [self.models.footer(
-                app.new_thread_harness_id(),
-                app.new_thread_settings(),
-                harnesses,
-            )],
+            left,
             [
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),

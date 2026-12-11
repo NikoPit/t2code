@@ -1,5 +1,6 @@
 pub mod conversation;
 mod json_store;
+pub mod quota;
 pub mod threads;
 mod unread_thread_store;
 mod worktrees;
@@ -18,6 +19,7 @@ pub struct App {
     working_dir: PathBuf,
     threads: threads::Threads,
     conversation: conversation::Conversation,
+    quotas: quota::Quotas,
     worktree_settings: worktrees::WorktreeSettings,
     new_thread_harness_id: Option<HarnessId>,
     new_thread_settings: ModelSettings,
@@ -31,6 +33,7 @@ impl App {
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
+            quotas: quota::Quotas::default(),
             new_thread_harness_id: None,
             new_thread_settings: ModelSettings::default(),
             config,
@@ -89,6 +92,18 @@ impl App {
 
     pub fn conversation(&self) -> &conversation::Conversation {
         &self.conversation
+    }
+
+    pub fn quotas(&self) -> &quota::Quotas {
+        &self.quotas
+    }
+
+    pub fn mark_quotas_loading(&mut self, harness_ids: impl IntoIterator<Item = HarnessId>) {
+        self.quotas.mark_loading(harness_ids);
+    }
+
+    pub fn apply_quota_results(&mut self, results: Vec<quota::HarnessQuotaResult>) {
+        self.quotas.apply_results(results);
     }
 
     pub fn set_thread_status(&mut self, status: Option<threads::ThreadStatus>) {
