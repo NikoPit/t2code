@@ -419,45 +419,24 @@ fn parse_mcp_tool_name(name: &str) -> Option<(String, String)> {
 }
 
 fn format_diff(diff: &Diff) -> String {
-    let Some(old_text) = diff.old_text.as_deref() else {
-        return diff
-            .new_text
-            .lines()
-            .map(|line| format!("+{line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-    };
-
-    if old_text == diff.new_text {
+    let old_text = diff.old_text.as_deref().unwrap_or("");
+    if diff.old_text.is_some() && old_text == diff.new_text {
         return String::new();
     }
 
-    let old_lines = old_text.lines().collect::<Vec<_>>();
-    let new_lines = diff.new_text.lines().collect::<Vec<_>>();
-
-    let prefix = old_lines
-        .iter()
-        .zip(&new_lines)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let suffix = old_lines[prefix..]
-        .iter()
-        .rev()
-        .zip(new_lines[prefix..].iter().rev())
-        .take_while(|(left, right)| left == right)
-        .count();
-
-    let old_end = old_lines.len() - suffix;
-    let new_end = new_lines.len() - suffix;
-
-    let mut lines = Vec::new();
-    for line in &old_lines[prefix..old_end] {
-        lines.push(format!("-{line}"));
-    }
-    for line in &new_lines[prefix..new_end] {
-        lines.push(format!("+{line}"));
-    }
-    lines.join("\n")
+    similar::TextDiff::from_lines(old_text, &diff.new_text)
+        .iter_all_changes()
+        .filter_map(|change| {
+            let sign = match change.tag() {
+                similar::ChangeTag::Delete => '-',
+                similar::ChangeTag::Insert => '+',
+                similar::ChangeTag::Equal => return None,
+            };
+            let line = change.value().trim_end_matches(['\r', '\n']);
+            Some(format!("{sign}{line}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
@@ -611,6 +590,12 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn formats_multi_hunk_diff_without_unchanged_middle_lines() {
+        let diff = Diff::new("src/lib.rs", "a\nB\nc\nd\nE\nf\n").old_text("a\nb\nc\nd\ne\nf\n");
+        assert_eq!(format_diff(&diff), "-b\n+B\n-e\n+E");
     }
 
     #[test]
