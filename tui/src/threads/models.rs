@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -120,8 +118,7 @@ impl ModelPickerView {
         let mut errors = Vec::new();
         let mut single_error = None;
         let mut default_selection = None;
-        let mut succeeded_harnesses = HashSet::new();
-        let mut not_installed_harnesses = HashSet::new();
+        let mut cached_harness_failed = false;
         let mut any_ok = false;
         let mut any_not_installed = false;
 
@@ -129,7 +126,6 @@ impl ModelPickerView {
             match entry.result {
                 Ok(catalog) if !catalog.models.is_empty() => {
                     any_ok = true;
-                    succeeded_harnesses.insert(entry.harness_id.clone());
                     if default_selection.is_none() {
                         default_selection =
                             Some((entry.harness_id.clone(), catalog.default_settings));
@@ -144,13 +140,14 @@ impl ModelPickerView {
                 }
                 Ok(_) => {
                     any_ok = true;
-                    succeeded_harnesses.insert(entry.harness_id);
                 }
                 Err(error) if HarnessError::is_not_installed(&error) => {
                     any_not_installed = true;
-                    not_installed_harnesses.insert(entry.harness_id);
                 }
                 Err(error) => {
+                    if app.new_thread_harness_id() == Some(&entry.harness_id) {
+                        cached_harness_failed = true;
+                    }
                     if total == 1 {
                         single_error = Some(format!("{error:#}"));
                     }
@@ -163,12 +160,7 @@ impl ModelPickerView {
             self.models = models;
             self.error = None;
             self.harness_errors = errors;
-            self.reconcile_new_thread_selection(
-                app,
-                default_selection,
-                &succeeded_harnesses,
-                &not_installed_harnesses,
-            );
+            self.sync_new_thread_model(app, default_selection, cached_harness_failed);
             if self.is_open() {
                 let (harness_id, settings) = match &self.target {
                     ModelPickerTarget::NewThread => {
@@ -197,69 +189,51 @@ impl ModelPickerView {
         }
     }
 
-    fn reconcile_new_thread_selection(
+    fn sync_new_thread_model(
         &self,
         app: &mut App,
         default_selection: Option<(HarnessId, ModelSettings)>,
-        succeeded_harnesses: &HashSet<HarnessId>,
-        not_installed_harnesses: &HashSet<HarnessId>,
+        cached_harness_failed: bool,
     ) {
         let Some((default_harness_id, default_settings)) = default_selection else {
             return;
         };
-        let current_harness = app.new_thread_harness_id().cloned();
-        let current_settings = app.new_thread_settings().clone();
-        let Some(model_id) = current_settings.model.as_deref() else {
-            app.set_new_thread_harness(Some(default_harness_id));
-            app.set_new_thread_settings(default_settings);
-            return;
-        };
-
-        let matched = match current_harness.as_ref().filter(|id| !id.is_empty()) {
-            Some(harness_id) => self
+        if let (Some(harness_id), Some(model_id)) = (
+            app.new_thread_harness_id(),
+            app.new_thread_settings().model.as_deref(),
+        ) {
+            if let Some(entry) = self
                 .models
                 .iter()
-                .find(|entry| entry.harness_id == *harness_id && entry.model.id == model_id),
-            None => self.models.iter().find(|entry| entry.model.id == model_id),
-        };
-
-        if let Some(entry) = matched {
-            if current_harness.is_none() {
-                app.set_new_thread_harness(Some(entry.harness_id.clone()));
-            }
-            if let Some(effort) = current_settings.reasoning_effort.as_deref() {
-                let valid = if entry.model.reasoning_efforts.is_empty() {
-                    effort == entry.model.default_reasoning_effort
-                } else {
-                    entry
-                        .model
-                        .reasoning_efforts
-                        .iter()
-                        .any(|option| option.effort == effort)
-                };
-                if !valid {
-                    let fallback_effort = (entry.model.default_reasoning_effort != "default")
-                        .then(|| entry.model.default_reasoning_effort.clone());
-                    app.set_new_thread_settings(ModelSettings {
-                        model: Some(entry.model.id.clone()),
-                        reasoning_effort: fallback_effort,
-                    });
+                .find(|entry| entry.harness_id == *harness_id && entry.model.id == model_id)
+            {
+                if let Some(effort) = app.new_thread_settings().reasoning_effort.as_deref() {
+                    let valid = if entry.model.reasoning_efforts.is_empty() {
+                        effort == entry.model.default_reasoning_effort
+                    } else {
+                        entry
+                            .model
+                            .reasoning_efforts
+                            .iter()
+                            .any(|option| option.effort == effort)
+                    };
+                    if !valid {
+                        let fallback_effort = (entry.model.default_reasoning_effort != "default")
+                            .then(|| entry.model.default_reasoning_effort.clone());
+                        app.set_new_thread_settings(ModelSettings {
+                            model: Some(entry.model.id.clone()),
+                            reasoning_effort: fallback_effort,
+                        });
+                    }
                 }
+                return;
             }
-            return;
-        }
-
-        let should_fallback = match current_harness.as_ref().filter(|id| !id.is_empty()) {
-            Some(harness_id) => {
-                succeeded_harnesses.contains(harness_id)
-                    || not_installed_harnesses.contains(harness_id)
+            if cached_harness_failed {
+                return;
             }
-            None => true,
-        };
-        if should_fallback {
-            app.set_new_thread_harness(Some(default_harness_id));
-            app.set_new_thread_settings(default_settings);
         }
+        app.set_new_thread_harness(Some(default_harness_id));
+        app.set_new_thread_settings(default_settings);
     }
 
     /// Returns `true` if the model at `index` can be selected for the current picker target.
