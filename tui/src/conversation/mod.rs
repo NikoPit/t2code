@@ -1504,12 +1504,11 @@ mod tests {
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
 
         for (id, answer, decision) in [
@@ -2195,12 +2194,11 @@ mod tests {
         let (cmd_tx, _commands) = mpsc::unbounded_channel();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         drop(events);
 
@@ -2301,12 +2299,11 @@ mod tests {
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
                 event_rx,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         let backend = tokio::spawn(async move {
             let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {

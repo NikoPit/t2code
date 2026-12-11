@@ -8,7 +8,7 @@ use t2code_harness::{AgentActivity, HarnessId, HarnessThread, RunEvent, ThreadMe
 mod run;
 mod session;
 
-pub use session::ThreadSession;
+pub use session::{SessionState, ThreadSession};
 
 pub type SessionId = u64;
 
@@ -177,7 +177,7 @@ impl Conversation {
 
     pub fn thread_is_waiting_for_approval(&self, thread: &HarnessThread) -> bool {
         self.sessions.values().any(|session| {
-            session.session.is_some()
+            session.session.is_connected()
                 && !session.approvals.is_empty()
                 && session.matches_thread(thread)
         })
@@ -508,12 +508,11 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         app.apply_run_event(RunEvent::Status(AgentStatus::Working));
         let image = PromptImage {
@@ -619,12 +618,11 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         let backend = tokio::spawn(async move {
             let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
@@ -695,12 +693,11 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         app.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
@@ -763,12 +760,11 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = SessionState::InTurn(SessionHandle::new(
                 event_rx,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         event_tx
             .send(RunEvent::ApprovalRequired(ApprovalRequest {
@@ -819,12 +815,11 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = SessionState::InTurn(SessionHandle::new(
                 receiver_a,
                 cmd_a,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
 
         app.conversation.open(thread_b.clone(), Vec::new());
@@ -836,12 +831,11 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = SessionState::InTurn(SessionHandle::new(
                 receiver_b,
                 cmd_b,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         assert_ne!(session_a, session_b);
 
@@ -1090,12 +1084,11 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
@@ -1242,12 +1235,11 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = SessionState::InTurn(SessionHandle::new(
                 event_rx,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
 
         app.apply_run_event(RunEvent::Activity {

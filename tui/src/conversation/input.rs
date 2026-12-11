@@ -132,6 +132,9 @@ impl Tui {
     ) {
         if self.threads.models.is_open() {
             self.threads.models.handle_event(event, &mut self.app);
+            if let Some(error) = self.threads.models.take_save_error() {
+                self.toasts.error(error);
+            }
             return;
         }
         match event {

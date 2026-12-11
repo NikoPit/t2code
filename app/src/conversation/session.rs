@@ -13,6 +13,62 @@ use super::{
     PendingFollowUp, PromptSubmission, TranscriptContent, TranscriptEntry, TranscriptMessageId,
 };
 
+/// Backend session handle plus whether a prompt turn is running on it.
+#[derive(Default)]
+pub enum SessionState {
+    /// No backend session.
+    #[default]
+    Disconnected,
+    /// Session is open and no turn is running. Background tasks may still run.
+    Idle(SessionHandle),
+    /// A prompt turn is running.
+    InTurn(SessionHandle),
+}
+
+impl SessionState {
+    pub fn handle(&self) -> Option<&SessionHandle> {
+        match self {
+            Self::Disconnected => None,
+            Self::Idle(handle) | Self::InTurn(handle) => Some(handle),
+        }
+    }
+
+    pub fn handle_mut(&mut self) -> Option<&mut SessionHandle> {
+        match self {
+            Self::Disconnected => None,
+            Self::Idle(handle) | Self::InTurn(handle) => Some(handle),
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        !matches!(self, Self::Disconnected)
+    }
+
+    /// Marks a turn as started. Does nothing when disconnected.
+    pub fn enter_turn(&mut self) {
+        *self = match std::mem::take(self) {
+            Self::Idle(handle) => Self::InTurn(handle),
+            other => other,
+        };
+    }
+
+    /// Marks the running turn as finished. Does nothing unless a turn is running.
+    pub fn finish_turn(&mut self) {
+        *self = match std::mem::take(self) {
+            Self::InTurn(handle) => Self::Idle(handle),
+            other => other,
+        };
+    }
+
+    /// Resets to disconnected and returns the old handle so the caller can close it.
+    pub fn disconnect(&mut self) -> Option<SessionHandle> {
+        match std::mem::take(self) {
+            Self::Disconnected => None,
+            Self::Idle(handle) | Self::InTurn(handle) => Some(handle),
+        }
+    }
+}
+
 pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
     pub(crate) pending_listing: bool,
@@ -20,8 +76,7 @@ pub struct ThreadSession {
     pub current_thread: Option<HarnessThread>,
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
-    pub session: Option<SessionHandle>,
-    pub turn_active: bool,
+    pub session: SessionState,
     active_run_transcript_start: usize,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
@@ -37,8 +92,7 @@ impl ThreadSession {
             current_thread: None,
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
-            session: None,
-            turn_active: false,
+            session: SessionState::Disconnected,
             active_run_transcript_start: 0,
             status: None,
             approvals: VecDeque::new(),
@@ -70,15 +124,14 @@ impl ThreadSession {
             })
             .collect();
         self.active_run_transcript_start = self.transcript.len();
-        self.session = None;
-        self.turn_active = false;
+        self.session = SessionState::Disconnected;
         self.approvals.clear();
         self.pending_follow_ups.clear();
         self.status = None;
     }
 
     pub fn has_active_turn(&self) -> bool {
-        self.turn_active && self.session.is_some()
+        matches!(self.session, SessionState::InTurn(_))
     }
 
     pub(crate) fn has_running_activity(&self) -> bool {
@@ -94,11 +147,11 @@ impl ThreadSession {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.has_active_turn() || (self.session.is_some() && self.has_running_activity())
+        self.has_active_turn() || (self.session.is_connected() && self.has_running_activity())
     }
 
     fn sync_background_status(&mut self) {
-        if self.session.is_some() && self.has_running_activity() {
+        if self.session.is_connected() && self.has_running_activity() {
             self.status = Some(AgentStatus::RunningInBackground);
         } else if matches!(self.status, Some(AgentStatus::RunningInBackground)) {
             self.status = None;
@@ -106,15 +159,13 @@ impl ThreadSession {
     }
 
     pub(super) fn session_closed(&mut self) {
-        self.session = None;
-        self.turn_active = false;
+        self.session = SessionState::Disconnected;
         self.approvals.clear();
         self.sync_background_status();
     }
 
     pub(crate) async fn close_session(&mut self) {
-        self.turn_active = false;
-        if let Some(session) = self.session.take() {
+        if let Some(session) = self.session.disconnect() {
             session.close().await;
         }
         self.approvals.clear();
@@ -254,7 +305,7 @@ impl ThreadSession {
                         pending.error = Some("Run ended before delivery was confirmed".to_owned());
                     }
                 }
-                self.turn_active = false;
+                self.session.finish_turn();
                 self.status = None;
                 match outcome {
                     RunOutcome::Succeeded => {
@@ -289,8 +340,7 @@ impl ThreadSession {
                 pending.error = Some("Run ended before delivery was confirmed".to_owned());
             }
         }
-        self.session = None;
-        self.turn_active = false;
+        self.session = SessionState::Disconnected;
         self.active_run_transcript_start = self.transcript.len();
         self.approvals.clear();
         self.status = None;
@@ -307,7 +357,7 @@ impl ThreadSession {
         id: String,
         decision: ApprovalDecision,
     ) -> anyhow::Result<()> {
-        let Some(session) = &self.session else {
+        let Some(session) = self.session.handle() else {
             return Ok(());
         };
         if !self.approvals.iter().any(|approval| approval.id == id) {
@@ -347,7 +397,7 @@ impl ThreadSession {
                 anyhow::bail!("Resolve the pending approval first");
             }
 
-            let Some(session) = self.session.as_ref() else {
+            let Some(session) = self.session.handle() else {
                 return Ok(PromptSubmission::Ignored);
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
@@ -398,12 +448,12 @@ impl ThreadSession {
             model_settings: self.model_settings.clone(),
         };
 
-        if let Some(session) = &self.session {
+        if let Some(session) = self.session.handle() {
             if session.send_prompt(input.clone()).await.is_ok() {
-                self.turn_active = true;
+                self.session.enter_turn();
                 return Ok(PromptSubmission::Sent { entry_id });
             }
-            self.session = None;
+            self.session = SessionState::Disconnected;
         }
 
         let start_result = match harness.open_session(&working_dir, &thread_id).await {
@@ -416,8 +466,7 @@ impl ThreadSession {
 
         match start_result {
             Ok(session) => {
-                self.session = Some(session);
-                self.turn_active = true;
+                self.session = SessionState::InTurn(session);
                 Ok(PromptSubmission::Sent { entry_id })
             }
             Err(error) => {

@@ -155,6 +155,9 @@ impl Tui {
                 && key.modifiers == KeyModifiers::CONTROL
             {
                 self.threads.models.handle_event(event, &mut self.app);
+                if let Some(error) = self.threads.models.take_save_error() {
+                    self.toasts.error(error);
+                }
                 return ControlFlow::Continue(());
             }
             if is_copy_key(key.code, key.modifiers) {
@@ -749,12 +752,11 @@ mod tests {
         let (cmd_tx, _commands) = mpsc::unbounded_channel();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
 
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
@@ -801,12 +803,11 @@ mod tests {
         let (cmd_tx, _commands) = mpsc::unbounded_channel();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
         ui.app.apply_run_event(RunEvent::ApprovalRequired(
             t2code_harness::ApprovalRequest {
@@ -1070,12 +1071,11 @@ mod tests {
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = Some(SessionHandle::new(
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
                 receiver,
                 cmd_tx,
                 CancellationToken::new(),
             ));
-            session.turn_active = true;
         }
 
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
@@ -1122,8 +1122,11 @@ mod tests {
         let shutdown = CancellationToken::new();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = Some(SessionHandle::new(receiver, cmd_tx, shutdown.clone()));
-            session.turn_active = true;
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                shutdown.clone(),
+            ));
         }
         let producer = tokio::spawn(async move {
             let mut saw_cancel = false;
@@ -1157,12 +1160,12 @@ mod tests {
         assert!(producer.await.unwrap());
         assert!(shutdown.is_cancelled());
         assert!(
-            ui.app
+            !ui.app
                 .conversation()
                 .focused_session()
                 .expect("thread is open")
                 .session
-                .is_none()
+                .is_connected()
         );
     }
 

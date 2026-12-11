@@ -9,7 +9,7 @@ impl App {
         loop {
             let mut sessions = FuturesUnordered::new();
             for (session_id, session) in &mut self.conversation.sessions {
-                if let Some(handle) = session.session.as_mut() {
+                if let Some(handle) = session.session.handle_mut() {
                     let session_id = *session_id;
                     sessions.push(async move { (session_id, handle.next_event().await) });
                 }
@@ -21,7 +21,7 @@ impl App {
             drop(sessions);
             if event.is_none()
                 && let Some(session) = self.conversation.session_mut(session_id)
-                && !session.turn_active
+                && !session.has_active_turn()
             {
                 session.session_closed();
                 continue;
@@ -30,7 +30,7 @@ impl App {
             if self.config.auto_approve_requests
                 && let Some(RunEvent::ApprovalRequired(request)) = &update.event
                 && let Some(session) = self.conversation.session_mut(session_id)
-                && let Some(handle) = &session.session
+                && let Some(handle) = session.session.handle()
                 && handle
                     .respond(request.id.clone(), ApprovalDecision::Allow)
                     .await
@@ -89,7 +89,7 @@ impl App {
     pub async fn shutdown(&mut self) {
         for session in self.conversation.sessions.values() {
             if session.has_active_turn()
-                && let Some(handle) = &session.session
+                && let Some(handle) = session.session.handle()
             {
                 handle.cancel_turn();
             }
@@ -167,7 +167,7 @@ impl App {
         if !session.has_active_turn() {
             return false;
         }
-        let Some(handle) = &session.session else {
+        let Some(handle) = session.session.handle() else {
             return false;
         };
         handle.cancel_turn();
