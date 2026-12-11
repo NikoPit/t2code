@@ -782,11 +782,9 @@ mod tests {
         HarnessDescriptor, Screen, Tui,
         test_support::{dispatch, key, mouse_scroll, test_harnesses, test_refresh_results},
     };
-    use std::collections::VecDeque;
     use std::sync::Arc;
 
     use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
-    use futures_util::stream;
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_harness::{Harness, HarnessRegistry, HarnessThread, test_support::TestHarness};
 
@@ -1204,63 +1202,48 @@ mod tests {
 
     #[tokio::test]
     async fn model_and_effort_picker_updates_footer_and_creates_with_that_selection() {
-        for redraw in [false, true] {
-            let harness = TestHarness::default();
-            let mut ui = ui_with_models(&harness).await;
-            assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
-            dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
-            let text = render(&ui, 100, 14);
-            assert!(!text.contains("Choose a model"));
-            assert!(!text.contains("Enter Confirm"));
-            assert!(text.contains("[m]"));
-            assert!(text.contains("Test Test model"));
-            assert!(text.contains("Test Other model"));
-            assert_selection_style(&ui);
-            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
-            dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-            let text = render(&ui, 100, 14);
-            assert!(!text.contains("reasoning effort"));
-            assert!(!text.contains("Enter Confirm"));
-            assert!(text.contains("› medium"));
-            assert!(text.contains("medium  medium reasoning"));
-            assert!(text.contains("high    high reasoning"));
-            assert!(text.contains("Test Test model low [m]"));
-            assert_selection_style(&ui);
-            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
-            dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-            assert!(!ui.threads.models.is_open());
-            assert!(render(&ui, 100, 14).contains("Test Other model high [m]"));
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        let text = render(&ui, 100, 14);
+        assert!(!text.contains("Choose a model"));
+        assert!(!text.contains("Enter Confirm"));
+        assert!(text.contains("[m]"));
+        assert!(text.contains("Test Test model"));
+        assert!(text.contains("Test Other model"));
+        assert_selection_style(&ui);
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        let text = render(&ui, 100, 14);
+        assert!(!text.contains("reasoning effort"));
+        assert!(!text.contains("Enter Confirm"));
+        assert!(text.contains("› medium"));
+        assert!(text.contains("medium  medium reasoning"));
+        assert!(text.contains("high    high reasoning"));
+        assert!(text.contains("Test Test model low [m]"));
+        assert_selection_style(&ui);
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(!ui.threads.models.is_open());
+        assert!(render(&ui, 100, 14).contains("Test Other model high [m]"));
 
-            if redraw {
-                let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
-                ui.execute_thread_action(
-                    super::super::ThreadAction::Create,
-                    &harness,
-                    &mut terminal,
-                    &mut stream::pending(),
-                    &mut VecDeque::new(),
-                )
+        dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert!(
+            ui.app
+                .submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap();
-            } else {
-                dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
-            }
-            assert_eq!(ui.screen, Screen::Conversation);
-            assert!(
-                ui.app
-                    .submit_prompt("hello".to_owned(), Vec::new(), &harness)
-                    .await
-            );
-            let expected = ModelSettings {
-                model: Some("other-model".to_owned()),
-                reasoning_effort: Some("high".to_owned()),
-            };
-            assert_eq!(
-                harness.created_settings.lock().unwrap().as_slice(),
-                std::slice::from_ref(&expected)
-            );
-            assert_eq!(*harness.started_settings.lock().unwrap(), [expected]);
-        }
+        );
+        let expected = ModelSettings {
+            model: Some("other-model".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        assert_eq!(
+            harness.created_settings.lock().unwrap().as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(*harness.started_settings.lock().unwrap(), [expected]);
     }
 
     #[tokio::test]
@@ -1271,7 +1254,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         for code in ['n', 'd', 'w'] {
             let event = key(KeyCode::Char(code));
-            assert!(!ui.is_thread_action_event(&event));
+            assert!(ui.thread_action_for_event(&event).is_none());
             dispatch(&mut ui, event, &harness).await;
         }
         assert!(harness.created_settings.lock().unwrap().is_empty());
