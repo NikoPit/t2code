@@ -121,7 +121,7 @@ impl Toasts {
             .take(MAX_VISIBLE_TOASTS);
 
         for (kind, message) in entries {
-            // Layout per line: " " + message + padding + " ▕"
+            // Layout per line: " " + message + padding + " 🮈"
             let chrome_width = 3;
             let max_text_width = max_box_width.saturating_sub(chrome_width).max(1);
             let wrapped = wrap_toast_message(message, max_text_width);
@@ -158,7 +158,7 @@ impl Toasts {
                         spans.push(Span::raw(" ".repeat(pad)));
                     }
                     spans.push(Span::raw(" "));
-                    spans.push(Span::styled("▕", accent_style));
+                    spans.push(Span::styled("🮈", accent_style));
                     Line::from(spans)
                 })
                 .collect::<Vec<_>>();
@@ -230,14 +230,14 @@ mod tests {
             .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Press Ctrl+C again to quit ▕"));
-        assert!(text.contains("Could not create thread. The worktree was kept at ▕"));
+        assert!(text.contains("Press Ctrl+C again to quit 🮈"));
+        assert!(text.contains("Could not create thread. The worktree was kept at 🮈"));
         assert!(text.contains("/tmp/example/worktree"));
-        assert_eq!(buffer[(79, 0)].symbol(), "▕");
+        assert_eq!(buffer[(79, 0)].symbol(), "🮈");
         assert_eq!(buffer[(79, 0)].fg, Color::Yellow);
-        assert_eq!(buffer[(79, 2)].symbol(), "▕");
+        assert_eq!(buffer[(79, 2)].symbol(), "🮈");
         assert_eq!(buffer[(79, 2)].fg, Color::Red);
-        assert_eq!(buffer[(79, 3)].symbol(), "▕");
+        assert_eq!(buffer[(79, 3)].symbol(), "🮈");
         assert_eq!(buffer[(79, 3)].fg, Color::Red);
     }
 

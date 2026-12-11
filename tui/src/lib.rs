@@ -1202,8 +1202,8 @@ mod tests {
             let buffer = terminal.backend().buffer();
             let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
             let full = (0..12).map(row).collect::<Vec<_>>().join("\n");
-            assert!(full.contains("Press Ctrl+C again to quit ▕"));
-            assert_eq!(buffer[(79, 0)].symbol(), "▕");
+            assert!(full.contains("Press Ctrl+C again to quit 🮈"));
+            assert_eq!(buffer[(79, 0)].symbol(), "🮈");
             assert_eq!(buffer[(79, 0)].fg, Color::Yellow);
             let progress_text = if screen == Screen::Conversation {
                 "Working"
