@@ -369,6 +369,11 @@ pub trait Harness: Send + Sync {
         self.id()
     }
 
+    /// Returns whether the harness backend is installed and available on this machine.
+    fn is_installed(&self) -> bool {
+        true
+    }
+
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>>;
 
     async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog>;
@@ -405,6 +410,16 @@ impl HarnessRegistry {
     pub fn with(mut self, harness: impl Harness + 'static) -> Self {
         self.harnesses.push(Arc::new(harness));
         self
+    }
+
+    /// Appends a harness to the registry only if [`Harness::is_installed`] returns `true`.
+    #[must_use]
+    pub fn with_if_installed(self, harness: impl Harness + 'static) -> Self {
+        if harness.is_installed() {
+            self.with(harness)
+        } else {
+            self
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn Harness>> {
@@ -467,5 +482,98 @@ impl<H: Harness> HarnessSet for H {
 impl HarnessSet for HarnessRegistry {
     fn harnesses(&self) -> Vec<&dyn Harness> {
         self.harnesses.iter().map(Arc::as_ref).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubHarness {
+        id: &'static str,
+        installed: bool,
+    }
+
+    #[async_trait]
+    impl Harness for StubHarness {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+
+        fn is_installed(&self) -> bool {
+            self.installed
+        }
+
+        async fn list_threads(&self, _working_dir: &Path) -> Result<Vec<HarnessThread>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_models(&self, _working_dir: &Path) -> Result<ModelCatalog> {
+            Ok(ModelCatalog {
+                models: Vec::new(),
+                default_settings: ModelSettings::default(),
+            })
+        }
+
+        async fn create_thread(
+            &self,
+            _working_dir: &Path,
+            _settings: &ModelSettings,
+        ) -> Result<HarnessThread> {
+            Err(HarnessError::NotInstalled.into())
+        }
+
+        async fn delete_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn load_thread(
+            &self,
+            _working_dir: &Path,
+            _thread_id: &str,
+        ) -> Result<Vec<ThreadMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn start(&self, _request: RunRequest) -> Result<RunHandle> {
+            Err(HarnessError::NotInstalled.into())
+        }
+    }
+
+    #[test]
+    fn with_if_installed_keeps_only_installed_harnesses_in_order() {
+        let registry = HarnessRegistry::default()
+            .with_if_installed(StubHarness {
+                id: "missing",
+                installed: false,
+            })
+            .with_if_installed(StubHarness {
+                id: "first",
+                installed: true,
+            })
+            .with_if_installed(StubHarness {
+                id: "second",
+                installed: true,
+            });
+
+        let ids = registry
+            .harnesses()
+            .into_iter()
+            .map(Harness::id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["first", "second"]);
+        assert_eq!(registry.default_harness().map(Harness::id), Some("first"));
+    }
+
+    #[test]
+    fn is_not_installed_matches_direct_and_wrapped_errors() {
+        let direct = anyhow::Error::from(HarnessError::NotInstalled);
+        assert!(HarnessError::is_not_installed(&direct));
+
+        let wrapped = anyhow::Error::from(HarnessError::NotInstalled).context("listing failed");
+        assert!(HarnessError::is_not_installed(&wrapped));
+
+        let other = anyhow::Error::from(HarnessError::Timeout);
+        assert!(!HarnessError::is_not_installed(&other));
     }
 }

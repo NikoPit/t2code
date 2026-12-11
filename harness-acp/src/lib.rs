@@ -40,8 +40,8 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    Harness, HarnessId, HarnessThread, ModelCatalog, ModelSettings, RunEvent, RunHandle,
-    RunOutcome, RunRequest, ThreadMessage,
+    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, RunEvent,
+    RunHandle, RunOutcome, RunRequest, ThreadMessage,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -50,7 +50,7 @@ use tokio_util::sync::CancellationToken;
 use connection::TestTransportFactory;
 use connection::{
     REQUEST_TIMEOUT, build_transport, close_session_if_supported, initialize_connection,
-    resolve_cwd, send_request, send_request_raw,
+    is_command_installed, resolve_cwd, send_request, send_request_raw,
 };
 use error::{is_fatal_session_error, is_not_found};
 use models::{
@@ -281,6 +281,9 @@ impl AcpHarness {
         F: FnOnce(ConnectionTo<Agent>, InitializeResponse) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<T>> + Send,
     {
+        if !self.is_installed() {
+            return Err(HarnessError::NotInstalled.into());
+        }
         let display_name = self.display_name;
         let transport = self.transport();
         let outcome = Arc::new(Mutex::new(None::<Result<T>>));
@@ -318,6 +321,14 @@ impl Harness for AcpHarness {
 
     fn display_name(&self) -> &'static str {
         self.display_name
+    }
+
+    fn is_installed(&self) -> bool {
+        #[cfg(test)]
+        if self.test_transport.is_some() {
+            return true;
+        }
+        is_command_installed(self.config.command())
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
@@ -610,6 +621,9 @@ impl Harness for AcpHarness {
     }
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
+        if !self.is_installed() {
+            return Err(HarnessError::NotInstalled.into());
+        }
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let target_session_id = SessionId::new(thread_id.to_owned());
         let display_name = self.display_name;
@@ -722,6 +736,9 @@ impl Harness for AcpHarness {
     }
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle> {
+        if !self.is_installed() {
+            return Err(HarnessError::NotInstalled.into());
+        }
         let (event_tx, event_rx) = mpsc::channel(128);
         let (approval_tx, approval_rx) = mpsc::channel(8);
         let (follow_up_tx, follow_up_rx) = mpsc::channel(8);
@@ -1764,5 +1781,48 @@ mod tests {
         assert!(first_item_id.is_some());
         assert!(second_item_id.is_some());
         assert_ne!(first_item_id, second_item_id);
+    }
+
+    #[tokio::test]
+    async fn missing_executable_reports_not_installed_across_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("definitely-not-installed-agent");
+        let harness = AcpHarness::new(&missing).identity("missing", "Missing");
+
+        assert!(!harness.is_installed());
+
+        let list_err = harness.list_threads(dir.path()).await.unwrap_err();
+        assert!(HarnessError::is_not_installed(&list_err));
+
+        let models_err = harness.list_models(dir.path()).await.unwrap_err();
+        assert!(HarnessError::is_not_installed(&models_err));
+
+        let create_err = harness
+            .create_thread(dir.path(), &ModelSettings::default())
+            .await
+            .unwrap_err();
+        assert!(HarnessError::is_not_installed(&create_err));
+
+        let delete_err = harness
+            .delete_thread(dir.path(), "sess-1")
+            .await
+            .unwrap_err();
+        assert!(HarnessError::is_not_installed(&delete_err));
+
+        let load_err = harness.load_thread(dir.path(), "sess-1").await.unwrap_err();
+        assert!(HarnessError::is_not_installed(&load_err));
+
+        let start_err = harness
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "hi".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .err()
+            .expect("start should fail when binary is missing");
+        assert!(HarnessError::is_not_installed(&start_err));
     }
 }

@@ -6,7 +6,9 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use t2code_app::App;
-use t2code_harness::{HarnessId, HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort};
+use t2code_harness::{
+    HarnessError, HarnessId, HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort,
+};
 use unicode_width::UnicodeWidthStr;
 
 use crate::HarnessDescriptor;
@@ -116,10 +118,13 @@ impl ModelPickerView {
         let mut errors = Vec::new();
         let mut single_error = None;
         let mut default_selection = None;
+        let mut any_ok = false;
+        let mut any_not_installed = false;
 
         for entry in results {
             match entry.result {
                 Ok(catalog) if !catalog.models.is_empty() => {
+                    any_ok = true;
                     if default_selection.is_none() {
                         default_selection =
                             Some((entry.harness_id.clone(), catalog.default_settings));
@@ -132,7 +137,12 @@ impl ModelPickerView {
                         });
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    any_ok = true;
+                }
+                Err(error) if HarnessError::is_not_installed(&error) => {
+                    any_not_installed = true;
+                }
                 Err(error) => {
                     if total == 1 {
                         single_error = Some(format!("{error:#}"));
@@ -172,6 +182,8 @@ impl ModelPickerView {
                 Some(format!("Could not load models: {error}"))
             } else if !errors.is_empty() {
                 Some(format!("Could not load models: {}", errors.join("; ")))
+            } else if !any_ok && any_not_installed {
+                Some("No harnesses installed".to_owned())
             } else {
                 Some("No models available".to_owned())
             };
@@ -1676,5 +1688,66 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
         assert_eq!(ui.threads.models.search().query, "modelhq");
         assert!(ui.threads.models.is_open());
+    }
+
+    #[test]
+    fn apply_catalogs_silently_ignores_not_installed_harnesses() {
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        let mut picker = ModelPickerView::default();
+        picker.apply_catalogs(
+            vec![
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("codex"),
+                    harness_name: "Codex".to_owned(),
+                    result: Ok(ModelCatalog {
+                        models: vec![HarnessModel {
+                            id: "gpt-5".to_owned(),
+                            display_name: "GPT-5".to_owned(),
+                            reasoning_efforts: Vec::new(),
+                            default_reasoning_effort: "medium".to_owned(),
+                        }],
+                        default_settings: ModelSettings {
+                            model: Some("gpt-5".to_owned()),
+                            reasoning_effort: Some("medium".to_owned()),
+                        },
+                    }),
+                },
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("antigravity"),
+                    harness_name: "Antigravity".to_owned(),
+                    result: Err(HarnessError::NotInstalled.into()),
+                },
+            ],
+            &mut app,
+        );
+
+        assert_eq!(picker.models.len(), 1);
+        assert!(picker.error.is_none());
+        assert!(picker.harness_errors.is_empty());
+    }
+
+    #[test]
+    fn apply_catalogs_reports_no_harnesses_installed_when_all_are_missing() {
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        let mut picker = ModelPickerView::default();
+        picker.apply_catalogs(
+            vec![
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("codex"),
+                    harness_name: "Codex".to_owned(),
+                    result: Err(HarnessError::NotInstalled.into()),
+                },
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("antigravity"),
+                    harness_name: "Antigravity".to_owned(),
+                    result: Err(HarnessError::NotInstalled.into()),
+                },
+            ],
+            &mut app,
+        );
+
+        assert!(picker.models.is_empty());
+        assert_eq!(picker.error.as_deref(), Some("No harnesses installed"));
+        assert!(picker.harness_errors.is_empty());
     }
 }

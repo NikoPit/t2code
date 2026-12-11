@@ -31,12 +31,13 @@ async fn main() -> anyhow::Result<()> {
         directory.display()
     );
     let harnesses = HarnessRegistry::default()
-        .with(CodexHarness::default())
-        .with(AntigravityHarness::default())
-        .with(OpenCodeHarness::default())
-        .with(MistralVibeHarness::default())
-        .with(OmpHarness::default())
-        .with(HermesHarness::default())
-        .with(CommandCodeHarness::default());
+        .with_if_installed(CodexHarness::default())
+        .with_if_installed(AntigravityHarness::default())
+        .with_if_installed(OpenCodeHarness::default())
+        .with_if_installed(MistralVibeHarness::default())
+        .with_if_installed(OmpHarness::default())
+        .with_if_installed(HermesHarness::default())
+        .with_if_installed(CommandCodeHarness::default());
+    ensure!(!harnesses.is_empty(), "no supported harness is installed");
     t2code_tui::run(directory, harnesses, Config::load()?).await
 }

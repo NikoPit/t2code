@@ -73,6 +73,10 @@ macro_rules! define_acp_harness {
                 self.inner.display_name()
             }
 
+            fn is_installed(&self) -> bool {
+                self.inner.is_installed()
+            }
+
             async fn list_threads(
                 &self,
                 working_dir: &::std::path::Path,
