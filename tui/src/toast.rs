@@ -106,7 +106,7 @@ impl Toasts {
             .take(MAX_VISIBLE_TOASTS);
 
         for (kind, message) in entries {
-            // Layout per line: " " + "! " (or "  ") + message + padding + " │"
+            // Layout per line: " " + "! " (or "  ") + message + padding + " ▎"
             let chrome_width = 5;
             let max_text_width = max_box_width.saturating_sub(chrome_width).max(1);
             let wrapped = wrap_toast_message(message, max_text_width);
@@ -150,7 +150,7 @@ impl Toasts {
                         spans.push(Span::raw(" ".repeat(pad)));
                     }
                     spans.push(Span::raw(" "));
-                    spans.push(Span::styled("│", accent_style));
+                    spans.push(Span::styled("▎", accent_style));
                     Line::from(spans)
                 })
                 .collect::<Vec<_>>();
@@ -222,12 +222,12 @@ mod tests {
             .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("! Press Ctrl+C again to quit │"));
+        assert!(text.contains("! Press Ctrl+C again to quit ▎"));
         assert!(text.contains("! Could not create thread."));
         assert!(text.contains("The worktree was kept at"));
-        assert_eq!(buffer[(79, 1)].symbol(), "│");
+        assert_eq!(buffer[(79, 1)].symbol(), "▎");
         assert_eq!(buffer[(79, 1)].fg, Color::Yellow);
-        assert_eq!(buffer[(79, 3)].symbol(), "│");
+        assert_eq!(buffer[(79, 3)].symbol(), "▎");
         assert_eq!(buffer[(79, 3)].fg, Color::Red);
     }
 

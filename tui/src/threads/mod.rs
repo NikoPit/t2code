@@ -1586,9 +1586,9 @@ mod tests {
             .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(full_text.contains("! Could not load threads │"));
+        assert!(full_text.contains("! Could not load threads ▎"));
         assert!(full_text.contains("No threads"));
-        assert_eq!(buffer[(79, 1)].symbol(), "│");
+        assert_eq!(buffer[(79, 1)].symbol(), "▎");
         assert_eq!(buffer[(79, 1)].fg, Color::Red);
         let list_prefix = (0..20).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
         assert!(list_prefix.starts_with("No threads"));
