@@ -302,10 +302,14 @@ fn is_quit_key(event: &Event) -> bool {
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
-    match ui.screen {
-        Screen::Threads => ui
-            .threads
-            .draw(frame, &ui.app, ui.spinner_frame, &ui.harnesses),
+    let quit_pending = ui.quit_deadline.is_some();
+    let has_toast = quit_pending || !ui.toasts.is_empty();
+    let reserved_top_left_width = match ui.screen {
+        Screen::Threads => {
+            ui.threads
+                .draw(frame, &ui.app, ui.spinner_frame, has_toast, &ui.harnesses);
+            "Threads ".len() as u16
+        }
         Screen::Conversation => {
             let conversation = ui
                 .app
@@ -361,9 +365,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
                 model_display_name,
             );
             ui.threads.models.draw(frame);
+            0
         }
-    }
-    ui.toasts.draw(frame, ui.quit_deadline.is_some());
+    };
+    ui.toasts.draw(frame, quit_pending, reserved_top_left_width);
 }
 
 enum RuntimeInput {
@@ -1198,14 +1203,18 @@ mod tests {
             let row = |y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>();
             let full = (0..12).map(row).collect::<Vec<_>>().join("\n");
             assert!(full.contains("Press Ctrl+C again to quit ▎"));
-            assert_eq!(buffer[(79, 1)].symbol(), "▎");
-            assert_eq!(buffer[(79, 1)].fg, Color::Yellow);
+            assert_eq!(buffer[(79, 0)].symbol(), "▎");
+            assert_eq!(buffer[(79, 0)].fg, Color::Yellow);
             let progress_text = if screen == Screen::Conversation {
                 "Working"
             } else {
                 "Loading threads"
             };
-            assert!(full.contains(progress_text));
+            if screen == Screen::Conversation {
+                assert!(full.contains(progress_text));
+            } else {
+                assert!(!full.contains(progress_text));
+            }
 
             dispatch(&mut ui, key(KeyCode::Up), &harness).await;
             terminal.draw(|frame| draw(frame, &mut ui)).unwrap();

@@ -81,18 +81,33 @@ impl Toasts {
         had_toasts
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn items(&self) -> &[Toast] {
         &self.items
     }
 
-    pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>, quit_pending: bool) {
+    pub(crate) fn draw(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        quit_pending: bool,
+        reserved_top_left_width: u16,
+    ) {
         let area = frame.area();
-        if area.width < 8 || area.height == 0 {
+        if area.height == 0 {
             return;
         }
-        let mut cursor_y = if area.height > 2 { area.y + 1 } else { area.y };
-        let max_box_width = area.width.min(MAX_TOAST_WIDTH);
+        let mut cursor_y = area.y;
+        let max_box_width = area
+            .width
+            .saturating_sub(reserved_top_left_width)
+            .min(MAX_TOAST_WIDTH);
+        if max_box_width < 6 {
+            return;
+        }
 
         let entries = quit_pending
             .then_some((ToastKind::Warning, "Press Ctrl+C again to quit"))
@@ -208,7 +223,7 @@ mod tests {
         let mut toasts = Toasts::default();
         toasts.error("Could not create thread. The worktree was kept at /tmp/example/worktree");
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        terminal.draw(|frame| toasts.draw(frame, true)).unwrap();
+        terminal.draw(|frame| toasts.draw(frame, true, 0)).unwrap();
 
         let buffer = terminal.backend().buffer();
         let text = (0..12)
@@ -218,12 +233,12 @@ mod tests {
         assert!(text.contains("Press Ctrl+C again to quit ▎"));
         assert!(text.contains("Could not create thread. The worktree was kept at ▎"));
         assert!(text.contains("/tmp/example/worktree"));
-        assert_eq!(buffer[(79, 1)].symbol(), "▎");
-        assert_eq!(buffer[(79, 1)].fg, Color::Yellow);
+        assert_eq!(buffer[(79, 0)].symbol(), "▎");
+        assert_eq!(buffer[(79, 0)].fg, Color::Yellow);
+        assert_eq!(buffer[(79, 2)].symbol(), "▎");
+        assert_eq!(buffer[(79, 2)].fg, Color::Red);
         assert_eq!(buffer[(79, 3)].symbol(), "▎");
         assert_eq!(buffer[(79, 3)].fg, Color::Red);
-        assert_eq!(buffer[(79, 4)].symbol(), "▎");
-        assert_eq!(buffer[(79, 4)].fg, Color::Red);
     }
 
     #[test]
@@ -231,6 +246,6 @@ mod tests {
         let mut toasts = Toasts::default();
         toasts.error("boom");
         let mut terminal = Terminal::new(TestBackend::new(4, 2)).unwrap();
-        terminal.draw(|frame| toasts.draw(frame, true)).unwrap();
+        terminal.draw(|frame| toasts.draw(frame, true, 0)).unwrap();
     }
 }

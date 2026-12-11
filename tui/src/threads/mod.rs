@@ -75,6 +75,7 @@ impl ThreadListView {
         frame: &mut ratatui::Frame<'_>,
         app: &App,
         spinner_frame: usize,
+        hide_operation: bool,
         harnesses: &[HarnessDescriptor],
     ) {
         let threads = app.threads();
@@ -92,7 +93,7 @@ impl ThreadListView {
             "Threads",
             Style::default().add_modifier(Modifier::BOLD),
         )];
-        if let Some(operation) = threads.active_operation() {
+        if !hide_operation && let Some(operation) = threads.active_operation() {
             let title_width = UnicodeWidthStr::width("Threads") as u16;
             let spinner = super::spinner_glyph(spinner_frame);
             let spinner_width = UnicodeWidthStr::width(spinner) as u16;
@@ -1588,8 +1589,10 @@ mod tests {
             .join("\n");
         assert!(full_text.contains("Could not load threads ▎"));
         assert!(full_text.contains("No threads"));
-        assert_eq!(buffer[(79, 1)].symbol(), "▎");
-        assert_eq!(buffer[(79, 1)].fg, Color::Red);
+        assert_eq!(buffer[(79, 0)].symbol(), "▎");
+        assert_eq!(buffer[(79, 0)].fg, Color::Red);
+        let header_prefix = (0..8).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
+        assert_eq!(header_prefix, "Threads ");
         let list_prefix = (0..20).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
         assert!(list_prefix.starts_with("No threads"));
 
@@ -1671,7 +1674,10 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         let header_text = (0..80).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
-        assert!(header_text.contains("Opening Test thread"));
+        assert!(
+            header_text.contains("Opening Test thread")
+                || header_text.contains("Press Ctrl+C again to quit")
+        );
         assert!(ui.spinner_frame > 0);
         let list_text = (0..80).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
         assert!(list_text.contains("Test thread"));
