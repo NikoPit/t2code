@@ -1,12 +1,15 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
 
 use anyhow::{Context, Result, ensure};
+
+use crate::json_store;
+
+const WORKTREE_SETTINGS_LABEL: &str = "worktree settings";
 
 struct Repository {
     root: PathBuf,
@@ -70,7 +73,8 @@ impl WorktreeSettings {
     }
 
     pub(crate) fn load(&mut self, path: PathBuf) -> Result<()> {
-        let settings = read_settings(&path)?;
+        let settings: BTreeMap<PathBuf, bool> =
+            json_store::read_json(&path, WORKTREE_SETTINGS_LABEL)?;
         self.enabled = self.repository.as_ref().is_some_and(|repository| {
             settings
                 .get(&repository.common_dir)
@@ -88,34 +92,16 @@ impl WorktreeSettings {
             .context("Worktrees are unavailable outside a Git repository")?;
         let enabled = !self.enabled;
         if let Some(path) = &self.storage_path {
-            let parent = path
-                .parent()
-                .context("Worktree settings have no parent directory")?;
-            fs::create_dir_all(parent)?;
-            let lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path.with_extension("lock"))?;
-            lock.lock()?;
-            let mut settings = read_settings(path)?;
-            settings.insert(repository.common_dir.clone(), enabled);
-            let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            file.write_all(&serde_json::to_vec(&settings)?)?;
-            file.as_file().sync_all()?;
-            file.persist(path)?;
+            json_store::update_json::<BTreeMap<PathBuf, bool>>(
+                path,
+                WORKTREE_SETTINGS_LABEL,
+                |settings| {
+                    settings.insert(repository.common_dir.clone(), enabled);
+                },
+            )?;
         }
         self.enabled = enabled;
         Ok(())
-    }
-}
-
-fn read_settings(path: &Path) -> Result<BTreeMap<PathBuf, bool>> {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("Could not read worktree settings"),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(error).context("Could not load worktree settings"),
     }
 }
 

@@ -1,4 +1,5 @@
 pub mod conversation;
+mod json_store;
 pub mod threads;
 mod unread_thread_store;
 mod worktrees;

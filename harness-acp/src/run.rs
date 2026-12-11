@@ -34,12 +34,36 @@ use crate::{
     activity::{approval_description, permission_response},
     connection::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
-        resolve_cwd,
+        resolve_cwd, send_request, send_request_raw,
     },
     error::{is_fatal_session_error, is_not_found},
     models::{apply_model_settings, apply_session_config_overrides},
     transcript::UpdateReducer,
 };
+
+pub(crate) struct RunContext {
+    pub(crate) display_name: &'static str,
+    pub(crate) run_id: u64,
+    pub(crate) session_configs: Vec<(String, String)>,
+    pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
+    pub(crate) model_cache: Arc<Mutex<ModelMetadataCache>>,
+}
+
+struct RunChannels<'a> {
+    events: &'a mpsc::Sender<RunEvent>,
+    approvals: mpsc::Receiver<ApprovalResponse>,
+    follow_ups: mpsc::Receiver<FollowUpRequest>,
+    cancel: &'a CancellationToken,
+}
+
+struct ConnectionStreams {
+    target: Arc<SessionTarget>,
+    updates: mpsc::UnboundedReceiver<SessionUpdate>,
+    permissions: mpsc::UnboundedReceiver<(
+        RequestPermissionRequest,
+        Responder<RequestPermissionResponse>,
+    )>,
+}
 
 struct PendingApproval {
     responder: Responder<RequestPermissionResponse>,
@@ -78,14 +102,9 @@ impl SessionTarget {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_prompt(
     transport: DynConnectTo<Client>,
-    display_name: &'static str,
-    run_id: u64,
-    session_configs: Vec<(String, String)>,
-    pending_first_turn: Arc<Mutex<HashSet<String>>>,
-    model_cache: Arc<Mutex<ModelMetadataCache>>,
+    context: RunContext,
     request: RunRequest,
     events: &mpsc::Sender<RunEvent>,
     approvals: mpsc::Receiver<ApprovalResponse>,
@@ -145,19 +164,19 @@ pub(crate) async fn run_prompt(
         .connect_with(transport, async move |connection| {
             let result = drive_connection(
                 connection,
-                display_name,
-                run_id,
-                session_configs,
-                pending_first_turn,
-                model_cache,
+                context,
                 request,
-                target,
-                update_rx,
-                permission_rx,
-                &events_clone,
-                approvals,
-                follow_ups,
-                &cancel_clone,
+                ConnectionStreams {
+                    target,
+                    updates: update_rx,
+                    permissions: permission_rx,
+                },
+                RunChannels {
+                    events: &events_clone,
+                    approvals,
+                    follow_ups,
+                    cancel: &cancel_clone,
+                },
             )
             .await;
             *outcome_slot.lock().expect("outcome lock poisoned") = Some(result);
@@ -172,26 +191,31 @@ pub(crate) async fn run_prompt(
     Ok(RunOutcome::Succeeded)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive_connection(
     connection: ConnectionTo<Agent>,
-    display_name: &'static str,
-    run_id: u64,
-    session_configs: Vec<(String, String)>,
-    pending_first_turn: Arc<Mutex<HashSet<String>>>,
-    model_cache: Arc<Mutex<ModelMetadataCache>>,
+    context: RunContext,
     request: RunRequest,
-    target: Arc<SessionTarget>,
-    mut update_rx: mpsc::UnboundedReceiver<SessionUpdate>,
-    mut permission_rx: mpsc::UnboundedReceiver<(
-        RequestPermissionRequest,
-        Responder<RequestPermissionResponse>,
-    )>,
-    events: &mpsc::Sender<RunEvent>,
-    mut approvals: mpsc::Receiver<ApprovalResponse>,
-    mut follow_ups: mpsc::Receiver<FollowUpRequest>,
-    cancel: &CancellationToken,
+    streams: ConnectionStreams,
+    channels: RunChannels<'_>,
 ) -> Result<RunOutcome> {
+    let RunContext {
+        display_name,
+        run_id,
+        session_configs,
+        pending_first_turn,
+        model_cache,
+    } = context;
+    let ConnectionStreams {
+        target,
+        mut updates,
+        mut permissions,
+    } = streams;
+    let RunChannels {
+        events,
+        mut approvals,
+        mut follow_ups,
+        cancel,
+    } = channels;
     let initialize = tokio::select! {
         result = initialize_connection(&connection, display_name) => result?,
         _ = cancel.cancelled() => return Ok(RunOutcome::Cancelled),
@@ -300,12 +324,12 @@ async fn drive_connection(
                     pending.responder.respond(reply)?;
                 }
             }
-            Some(update) = update_rx.recv() => {
+            Some(update) = updates.recv() => {
                 for event in reducer.apply_live(update) {
                     events.send(event).await?;
                 }
             }
-            Some((permission, responder)) = permission_rx.recv() => {
+            Some((permission, responder)) = permissions.recv() => {
                 let description = approval_description(
                     &permission,
                     reducer.tool_call(&permission.tool_call.tool_call_id),
@@ -325,7 +349,7 @@ async fn drive_connection(
             }
             response = &mut prompt_future => {
                 // Flush any updates queued before the prompt response arrived.
-                while let Ok(update) = update_rx.try_recv() {
+                while let Ok(update) = updates.try_recv() {
                     for event in reducer.apply_live(update) {
                         events.send(event).await?;
                     }
@@ -371,17 +395,13 @@ async fn open_session(
             .resume
             .is_some()
         {
-            match timeout(
+            match send_request_raw(
+                connection,
+                ResumeSessionRequest::new(requested_thread_id.to_owned(), cwd.to_path_buf()),
                 REQUEST_TIMEOUT,
-                connection
-                    .send_request(ResumeSessionRequest::new(
-                        requested_thread_id.to_owned(),
-                        cwd.to_path_buf(),
-                    ))
-                    .block_task(),
+                || format!("{display_name} session resume timed out"),
             )
-            .await
-            .with_context(|| format!("{display_name} session resume timed out"))?
+            .await?
             {
                 Ok(response) => {
                     return Ok((
@@ -398,17 +418,13 @@ async fn open_session(
                 }
             }
         } else if initialize.agent_capabilities.load_session {
-            match timeout(
+            match send_request_raw(
+                connection,
+                LoadSessionRequest::new(requested_thread_id.to_owned(), cwd.to_path_buf()),
                 REQUEST_TIMEOUT,
-                connection
-                    .send_request(LoadSessionRequest::new(
-                        requested_thread_id.to_owned(),
-                        cwd.to_path_buf(),
-                    ))
-                    .block_task(),
+                || format!("{display_name} session load timed out"),
             )
-            .await
-            .with_context(|| format!("{display_name} session load timed out"))?
+            .await?
             {
                 Ok(response) => {
                     return Ok((
@@ -427,15 +443,13 @@ async fn open_session(
         }
     }
 
-    let response = timeout(
-        REQUEST_TIMEOUT,
-        connection
-            .send_request(NewSessionRequest::new(cwd.to_path_buf()))
-            .block_task(),
+    let response = send_request(
+        connection,
+        NewSessionRequest::new(cwd.to_path_buf()),
+        || format!("{display_name} session creation timed out"),
+        || format!("could not create {display_name} session"),
     )
-    .await
-    .with_context(|| format!("{display_name} session creation timed out"))?
-    .with_context(|| format!("could not create {display_name} session"))?;
+    .await?;
 
     Ok((
         response.session_id,

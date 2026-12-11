@@ -4,13 +4,15 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
     path::PathBuf,
 };
 
 use anyhow::{Context, Result};
 use t2code_harness::{HarnessId, HarnessThread};
+
+use crate::json_store;
+
+const UNREAD_STATE_LABEL: &str = "unread thread state";
 
 type ThreadKey = (String, Option<PathBuf>);
 
@@ -39,16 +41,6 @@ impl HarnessUnreadStore {
         Ok(state)
     }
 
-    fn read(path: &std::path::Path) -> Result<HashSet<ThreadKey>> {
-        match fs::read(path) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).context("Could not read unread thread state")
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(HashSet::new()),
-            Err(error) => Err(error).context("Could not load unread thread state"),
-        }
-    }
-
     fn contains(&self, thread: &HarnessThread) -> bool {
         self.unread
             .contains(&(thread.id.clone(), thread.working_dir.clone()))
@@ -70,31 +62,19 @@ impl HarnessUnreadStore {
         let Some(path) = &self.storage_path else {
             return Ok(self.unread.clone());
         };
-        let parent = path
-            .parent()
-            .context("Unread state path has no parent directory")?;
-        fs::create_dir_all(parent)?;
-        // Merge under a lock so separate app instances do not overwrite each other's threads.
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.with_extension("lock"))?;
-        lock.lock()?;
-        let mut entries = Self::read(path)?;
-        if let Some((key, unread)) = change {
-            if unread {
-                entries.insert(key);
-            } else {
-                entries.remove(&key);
-            }
-        }
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&serde_json::to_vec(&entries)?)?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(entries)
+        json_store::update_json(
+            path,
+            UNREAD_STATE_LABEL,
+            |entries: &mut HashSet<ThreadKey>| {
+                if let Some((key, unread)) = change {
+                    if unread {
+                        entries.insert(key);
+                    } else {
+                        entries.remove(&key);
+                    }
+                }
+            },
+        )
     }
 }
 
@@ -140,6 +120,8 @@ impl UnreadThreadStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use t2code_harness::test_support::test_thread;
 

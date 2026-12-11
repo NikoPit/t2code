@@ -97,6 +97,15 @@ pub struct HarnessThread {
     pub reasoning_effort: String,
 }
 
+impl HarnessThread {
+    /// Returns `true` when two thread records refer to the same harness thread and working directory.
+    pub fn same_thread(&self, other: &Self) -> bool {
+        self.harness_id == other.harness_id
+            && self.id == other.id
+            && self.working_dir == other.working_dir
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadMessage {
     pub id: TranscriptMessageId,

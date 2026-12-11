@@ -244,37 +244,23 @@ impl ConversationView {
                 .image_preview_height()
                 .min(input_area.height.saturating_sub(1));
             if preview_height > 0 {
-                let mut preview_x = input_area.x.saturating_add(2);
                 let mut preview_areas = self.pending_image_preview_areas.borrow_mut();
                 preview_areas.clear();
-                for (preview_index, preview) in self.pending_image_previews.iter().enumerate() {
-                    let size = preview.size();
-                    let width = size
-                        .width
-                        .saturating_add(2)
-                        .min(input_area.right().saturating_sub(preview_x));
-                    let height = size.height.saturating_add(2).min(preview_height);
-                    if width < 3 || height < 3 {
-                        break;
-                    }
-                    frame.render_widget(
-                        ratatui::widgets::Block::default().borders(ratatui::widgets::Borders::ALL),
-                        Rect::new(preview_x, input_area.y, width, height),
-                    );
-                    frame.render_widget(
-                        Image::new(preview),
-                        Rect::new(preview_x + 1, input_area.y + 1, width - 2, height - 2),
-                    );
-                    if let Some(&image_index) =
-                        self.pending_image_preview_indices.get(preview_index)
-                    {
-                        preview_areas.push((
-                            Rect::new(preview_x, input_area.y, width, height),
-                            image_index,
-                        ));
-                    }
-                    preview_x = preview_x.saturating_add(width.saturating_add(1));
-                }
+                draw_image_previews(
+                    frame,
+                    &self.pending_image_previews,
+                    input_area.x.saturating_add(2),
+                    input_area.y,
+                    input_area.right(),
+                    preview_height,
+                    |preview_index, rect| {
+                        if let Some(&image_index) =
+                            self.pending_image_preview_indices.get(preview_index)
+                        {
+                            preview_areas.push((rect, image_index));
+                        }
+                    },
+                );
             } else {
                 self.pending_image_preview_areas.borrow_mut().clear();
             }
@@ -437,30 +423,15 @@ impl ConversationView {
                     Rect::new(area.x, y + marker_offset, 1, 1),
                 );
             }
-            let mut x = area.x.saturating_add(2);
-            for preview in previews {
-                let size = preview.size();
-                let width = size
-                    .width
-                    .saturating_add(2)
-                    .min(area.right().saturating_sub(x));
-                let height = size
-                    .height
-                    .saturating_add(2)
-                    .min(area.bottom().saturating_sub(y));
-                if width < 3 || height < 3 {
-                    break;
-                }
-                frame.render_widget(
-                    ratatui::widgets::Block::default().borders(ratatui::widgets::Borders::ALL),
-                    Rect::new(x, y, width, height),
-                );
-                frame.render_widget(
-                    Image::new(preview),
-                    Rect::new(x + 1, y + 1, width - 2, height - 2),
-                );
-                x = x.saturating_add(width.saturating_add(1));
-            }
+            draw_image_previews(
+                frame,
+                previews,
+                area.x.saturating_add(2),
+                y,
+                area.right(),
+                area.bottom().saturating_sub(y),
+                |_, _| {},
+            );
         }
     }
 
@@ -491,6 +462,37 @@ impl ConversationView {
 
     pub(super) fn set_hover_position(&self, position: Option<(u16, u16)>) {
         self.hover_position.set(position);
+    }
+}
+
+fn draw_image_previews(
+    frame: &mut ratatui::Frame<'_>,
+    previews: &[Protocol],
+    start_x: u16,
+    y: u16,
+    right: u16,
+    max_height: u16,
+    mut on_rect: impl FnMut(usize, Rect),
+) {
+    let mut x = start_x;
+    for (index, preview) in previews.iter().enumerate() {
+        let size = preview.size();
+        let width = size.width.saturating_add(2).min(right.saturating_sub(x));
+        let height = size.height.saturating_add(2).min(max_height);
+        if width < 3 || height < 3 {
+            break;
+        }
+        let rect = Rect::new(x, y, width, height);
+        frame.render_widget(
+            ratatui::widgets::Block::default().borders(ratatui::widgets::Borders::ALL),
+            rect,
+        );
+        frame.render_widget(
+            Image::new(preview),
+            Rect::new(x + 1, y + 1, width - 2, height - 2),
+        );
+        on_rect(index, rect);
+        x = x.saturating_add(width.saturating_add(1));
     }
 }
 

@@ -9,6 +9,7 @@ test-support = []
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 t2code-harness.workspace = true

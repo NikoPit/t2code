@@ -227,9 +227,7 @@ impl Tui {
                     .conversation()
                     .session(update.session_id)
                     .and_then(|session| session.current_thread.as_ref())
-                && selected.harness_id == current.harness_id
-                && selected.id == current.id
-                && selected.working_dir == current.working_dir
+                && selected.same_thread(current)
             {
                 selected.id.clone_from(id);
             }
@@ -542,34 +540,8 @@ async fn load_threads(
     working_dir: PathBuf,
     harnesses: &(impl HarnessSet + ?Sized),
 ) -> Vec<HarnessThreadListResult> {
-    join_all(harnesses.harnesses().into_iter().map(|harness| {
-        let working_dir = working_dir.clone();
-        async move {
-            let harness_id = HarnessId::from(harness.id());
-            let display_name = harness.display_name().to_owned();
-            let result =
-                tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_threads(&working_dir))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "thread listing timed out after {} seconds",
-                            THREAD_LOAD_TIMEOUT.as_secs()
-                        ))
-                    })
-                    .map(|mut threads| {
-                        for thread in &mut threads {
-                            thread.harness_id = harness_id.clone();
-                        }
-                        threads
-                    });
-            HarnessThreadListResult {
-                harness_id,
-                display_name,
-                result,
-            }
-        }
-    }))
-    .await
+    t2code_app::threads::list_harness_threads(working_dir, harnesses, Some(THREAD_LOAD_TIMEOUT))
+        .await
 }
 
 async fn load_models(

@@ -7,7 +7,7 @@ use std::{
 use std::sync::Arc;
 
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client, DynConnectTo,
+    AcpAgent, AcpAgentConfig, Agent, Client, DynConnectTo, JsonRpcRequest,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo,
@@ -56,16 +56,39 @@ pub(crate) fn initialize_request() -> InitializeRequest {
         )
 }
 
+pub(crate) async fn send_request_raw<Req: JsonRpcRequest>(
+    connection: &ConnectionTo<Agent>,
+    request: Req,
+    timeout_duration: Duration,
+    timeout_context: impl FnOnce() -> String,
+) -> Result<std::result::Result<Req::Response, agent_client_protocol::Error>> {
+    timeout(
+        timeout_duration,
+        connection.send_request(request).block_task(),
+    )
+    .await
+    .with_context(timeout_context)
+}
+
+pub(crate) async fn send_request<Req: JsonRpcRequest>(
+    connection: &ConnectionTo<Agent>,
+    request: Req,
+    timeout_context: impl FnOnce() -> String,
+    error_context: impl FnOnce() -> String,
+) -> Result<Req::Response> {
+    send_request_raw(connection, request, REQUEST_TIMEOUT, timeout_context)
+        .await?
+        .with_context(error_context)
+}
+
 pub(crate) async fn initialize_connection(
     connection: &ConnectionTo<Agent>,
     display_name: &str,
 ) -> Result<InitializeResponse> {
-    let response = timeout(
-        STARTUP_TIMEOUT,
-        connection.send_request(initialize_request()).block_task(),
-    )
-    .await
-    .with_context(|| format!("{display_name} startup timed out"))?
+    let response = send_request_raw(connection, initialize_request(), STARTUP_TIMEOUT, || {
+        format!("{display_name} startup timed out")
+    })
+    .await?
     .with_context(|| format!("could not initialize {display_name} ACP session"))?;
 
     ensure!(

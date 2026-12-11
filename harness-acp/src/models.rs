@@ -5,18 +5,17 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            Meta, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-            SessionConfigSelect, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
-            SetSessionConfigOptionRequest,
+            Meta, SessionConfigId, SessionConfigKind, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigSelect, SessionConfigSelectOption,
+            SessionConfigSelectOptions, SessionId, SetSessionConfigOptionRequest,
         },
     },
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 use t2code_harness::{HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort};
-use tokio::time::timeout;
 
-use crate::connection::REQUEST_TIMEOUT;
+use crate::connection::{REQUEST_TIMEOUT, send_request_raw};
 
 /// Builds a `ModelCatalog` from ACP session configuration options.
 pub(crate) fn catalog_from_config_options(options: &[SessionConfigOption]) -> ModelCatalog {
@@ -149,46 +148,34 @@ pub(crate) async fn apply_model_settings(
         .model
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        && let Some((config_id, current)) = find_select_id_and_current(&options, is_model_option)
-        && current != desired_model
     {
-        let response = timeout(
-            REQUEST_TIMEOUT,
-            connection
-                .send_request(SetSessionConfigOptionRequest::new(
-                    session_id.clone(),
-                    config_id,
-                    desired_model,
-                ))
-                .block_task(),
+        options = set_select_option(
+            connection,
+            session_id,
+            options,
+            is_model_option,
+            desired_model,
+            false,
+            || "ACP model selection timed out".to_owned(),
         )
-        .await
-        .context("ACP model selection timed out")??;
-        options = response.config_options;
+        .await?;
     }
 
     if let Some(desired_effort) = settings
         .reasoning_effort
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        && let Some((config_id, current, supported)) =
-            find_select_id_current_and_support(&options, is_thought_level_option, desired_effort)
-        && current != desired_effort
-        && supported
     {
-        let response = timeout(
-            REQUEST_TIMEOUT,
-            connection
-                .send_request(SetSessionConfigOptionRequest::new(
-                    session_id.clone(),
-                    config_id,
-                    desired_effort,
-                ))
-                .block_task(),
+        options = set_select_option(
+            connection,
+            session_id,
+            options,
+            is_thought_level_option,
+            desired_effort,
+            true,
+            || "ACP reasoning effort selection timed out".to_owned(),
         )
-        .await
-        .context("ACP reasoning effort selection timed out")??;
-        options = response.config_options;
+        .await?;
     }
 
     Ok(options)
@@ -202,45 +189,53 @@ pub(crate) async fn apply_session_config_overrides(
     overrides: &[(String, String)],
 ) -> Result<Vec<SessionConfigOption>> {
     for (config_id, desired_value) in overrides {
-        let Some((id, current, supported)) = options
-            .iter()
-            .find(|option| option.id.0.as_ref() == config_id.as_str())
-            .and_then(|option| match &option.kind {
-                SessionConfigKind::Select(select) => {
-                    let choices = flatten_select_options(select);
-                    let supported = choices.is_empty()
-                        || choices
-                            .iter()
-                            .any(|choice| choice.value.0.as_ref() == desired_value.as_str());
-                    Some((
-                        option.id.clone(),
-                        select.current_value.to_string(),
-                        supported,
-                    ))
-                }
-                _ => None,
-            })
-        else {
-            continue;
-        };
-
-        if current != *desired_value && supported {
-            let response = timeout(
-                REQUEST_TIMEOUT,
-                connection
-                    .send_request(SetSessionConfigOptionRequest::new(
-                        session_id.clone(),
-                        id,
-                        desired_value.as_str(),
-                    ))
-                    .block_task(),
-            )
-            .await
-            .with_context(|| format!("ACP session option '{config_id}' update timed out"))??;
-            options = response.config_options;
-        }
+        options = set_select_option(
+            connection,
+            session_id,
+            options,
+            |option| option.id.0.as_ref() == config_id.as_str(),
+            desired_value,
+            true,
+            || format!("ACP session option '{config_id}' update timed out"),
+        )
+        .await?;
     }
     Ok(options)
+}
+
+async fn set_select_option(
+    connection: &ConnectionTo<Agent>,
+    session_id: &SessionId,
+    options: Vec<SessionConfigOption>,
+    predicate: impl Fn(&SessionConfigOption) -> bool,
+    desired: &str,
+    require_supported: bool,
+    timeout_context: impl FnOnce() -> String,
+) -> Result<Vec<SessionConfigOption>> {
+    let Some((config_id, select)) = find_select_entry(&options, predicate) else {
+        return Ok(options);
+    };
+    if select.current_value.0.as_ref() == desired {
+        return Ok(options);
+    }
+    if require_supported {
+        let choices = flatten_select_options(select);
+        if !choices.is_empty()
+            && !choices
+                .iter()
+                .any(|choice| choice.value.0.as_ref() == desired)
+        {
+            return Ok(options);
+        }
+    }
+    let response = send_request_raw(
+        connection,
+        SetSessionConfigOptionRequest::new(session_id.clone(), config_id.clone(), desired),
+        REQUEST_TIMEOUT,
+        timeout_context,
+    )
+    .await??;
+    Ok(response.config_options)
 }
 
 /// Builds a map from model value IDs to their display names from ACP config options.
@@ -303,61 +298,24 @@ fn is_thought_level_option(option: &SessionConfigOption) -> bool {
     )
 }
 
+fn find_select_entry(
+    options: &[SessionConfigOption],
+    predicate: impl Fn(&SessionConfigOption) -> bool,
+) -> Option<(&SessionConfigId, &SessionConfigSelect)> {
+    options
+        .iter()
+        .find(|option| predicate(option))
+        .and_then(|option| match &option.kind {
+            SessionConfigKind::Select(select) => Some((&option.id, select)),
+            _ => None,
+        })
+}
+
 fn find_select_option(
     options: &[SessionConfigOption],
     predicate: fn(&SessionConfigOption) -> bool,
 ) -> Option<&SessionConfigSelect> {
-    options
-        .iter()
-        .find(|option| predicate(option))
-        .and_then(|option| match &option.kind {
-            SessionConfigKind::Select(select) => Some(select),
-            _ => None,
-        })
-}
-
-fn find_select_id_and_current(
-    options: &[SessionConfigOption],
-    predicate: fn(&SessionConfigOption) -> bool,
-) -> Option<(agent_client_protocol::v1::schema::SessionConfigId, String)> {
-    options
-        .iter()
-        .find(|option| predicate(option))
-        .and_then(|option| match &option.kind {
-            SessionConfigKind::Select(select) => {
-                Some((option.id.clone(), select.current_value.to_string()))
-            }
-            _ => None,
-        })
-}
-
-fn find_select_id_current_and_support(
-    options: &[SessionConfigOption],
-    predicate: fn(&SessionConfigOption) -> bool,
-    desired: &str,
-) -> Option<(
-    agent_client_protocol::v1::schema::SessionConfigId,
-    String,
-    bool,
-)> {
-    options
-        .iter()
-        .find(|option| predicate(option))
-        .and_then(|option| match &option.kind {
-            SessionConfigKind::Select(select) => {
-                let choices = flatten_select_options(select);
-                let supported = choices.is_empty()
-                    || choices
-                        .iter()
-                        .any(|choice| choice.value.0.as_ref() == desired);
-                Some((
-                    option.id.clone(),
-                    select.current_value.to_string(),
-                    supported,
-                ))
-            }
-            _ => None,
-        })
+    find_select_entry(options, predicate).map(|(_, select)| select)
 }
 
 fn flatten_select_options(select: &SessionConfigSelect) -> Vec<&SessionConfigSelectOption> {
