@@ -8,21 +8,14 @@ use crate::json_store;
 
 const NEW_THREAD_MODEL_LABEL: &str = "new thread model settings";
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct StoredNewThreadModel {
-    #[serde(default)]
-    harness_id: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    reasoning_effort: Option<String>,
-}
-
 /// Stores the selected harness and model settings for new threads, with optional file persistence.
-#[derive(Default)]
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct NewThreadModelStore {
     harness_id: Option<HarnessId>,
+    #[serde(flatten)]
     settings: ModelSettings,
+    #[serde(skip)]
     storage_path: Option<PathBuf>,
 }
 
@@ -44,14 +37,12 @@ impl NewThreadModelStore {
     }
 
     pub(crate) fn load(&mut self, path: PathBuf) -> Result<()> {
-        let stored: StoredNewThreadModel = json_store::read_json(&path, NEW_THREAD_MODEL_LABEL)?;
-        self.harness_id = stored
-            .harness_id
-            .filter(|id| !id.is_empty())
-            .map(HarnessId::from);
+        let loaded: Self = json_store::read_json(&path, NEW_THREAD_MODEL_LABEL)?;
+        self.harness_id = loaded.harness_id.filter(|id| !id.is_empty());
         self.settings = ModelSettings {
-            model: stored.model.filter(|model| !model.is_empty()),
-            reasoning_effort: stored
+            model: loaded.settings.model.filter(|model| !model.is_empty()),
+            reasoning_effort: loaded
+                .settings
                 .reasoning_effort
                 .filter(|effort| !effort.is_empty() && effort != "default"),
         };
@@ -69,12 +60,8 @@ impl NewThreadModelStore {
         let Some(path) = &self.storage_path else {
             return Ok(());
         };
-        let next = StoredNewThreadModel {
-            harness_id: self.harness_id.as_ref().map(|id| id.as_str().to_owned()),
-            model: self.settings.model.clone(),
-            reasoning_effort: self.settings.reasoning_effort.clone(),
-        };
-        json_store::update_json::<StoredNewThreadModel>(path, NEW_THREAD_MODEL_LABEL, |state| {
+        let next = self.clone();
+        json_store::update_json::<Self>(path, NEW_THREAD_MODEL_LABEL, |state| {
             *state = next;
         })?;
         Ok(())
