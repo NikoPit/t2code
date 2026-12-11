@@ -744,10 +744,10 @@ fn render_transcript(
             TranscriptContent::Error { text } => (
                 text.as_str(),
                 (
-                    "▎ ",
+                    "• ",
                     Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 ),
-                true,
+                false,
                 Style::default().fg(Color::Red),
             ),
             TranscriptContent::Activity(_) => unreachable!(),
@@ -1593,8 +1593,9 @@ mod tests {
 
         apply_run_event(&mut ui, RunEvent::Diagnostic("Codex failed".to_owned()));
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
-        assert_eq!(row_text(&terminal, 0).trim_end(), "▎ Codex failed");
+        assert_eq!(row_text(&terminal, 0).trim_end(), "• Codex failed");
         assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Red);
+        assert_eq!(terminal.backend().buffer()[(2, 0)].fg, Color::Red);
         assert!(row_text(&terminal, 2).starts_with("⠋ Working"));
 
         apply_run_event(
@@ -1604,9 +1605,10 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         assert_eq!(
             row_text(&terminal, 2).trim_end(),
-            "▎ This conversation already has a run in progress."
+            "• This conversation already has a run in progress."
         );
         assert_eq!(terminal.backend().buffer()[(0, 2)].fg, Color::Red);
+        assert_eq!(terminal.backend().buffer()[(2, 2)].fg, Color::Red);
         assert!(!(0..10).any(|y| row_text(&terminal, y).contains("Working")));
     }
 
