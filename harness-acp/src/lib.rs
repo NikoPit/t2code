@@ -3,9 +3,17 @@
 mod activity;
 mod connection;
 mod error;
+mod macros;
 mod models;
 mod run;
 mod transcript;
+
+#[doc(hidden)]
+pub mod __private {
+    pub use anyhow;
+    pub use async_trait;
+    pub use t2code_harness;
+}
 
 use std::{
     collections::{HashMap, HashSet},
