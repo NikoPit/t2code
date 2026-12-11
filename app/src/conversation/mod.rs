@@ -63,6 +63,15 @@ impl TranscriptEntry {
     }
 }
 
+/// Activity state of a thread. Variant order defines its sort order in the thread list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThreadState {
+    WaitingForApproval,
+    Unread,
+    Running,
+    Idle,
+}
+
 pub struct Conversation {
     pub(super) unread_threads: super::unread_thread_store::UnreadThreadStore,
     pub(super) sessions: HashMap<SessionId, ThreadSession>,
@@ -139,6 +148,18 @@ impl Conversation {
     /// An ended run may have succeeded, failed, been cancelled, or disconnected.
     pub fn thread_has_unread_completion(&self, thread: &HarnessThread) -> bool {
         !self.thread_is_running(thread) && self.unread_threads.contains(thread)
+    }
+
+    pub fn thread_state(&self, thread: &HarnessThread) -> ThreadState {
+        if self.thread_is_waiting_for_approval(thread) {
+            ThreadState::WaitingForApproval
+        } else if self.thread_has_unread_completion(thread) {
+            ThreadState::Unread
+        } else if self.thread_is_running(thread) {
+            ThreadState::Running
+        } else {
+            ThreadState::Idle
+        }
     }
 
     /// Clears the focused thread's `(Unread)` status and saves that it has been viewed.

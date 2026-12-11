@@ -204,22 +204,20 @@ impl Tui {
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
-        let selection_after_id_change = if let Some(RunEvent::ThreadIdChanged(id)) = &update.event {
-            let mut selected = self.selected_thread().cloned();
-            if let Some(selected) = &mut selected
-                && let Some(current) = self
-                    .app
-                    .conversation()
-                    .session(update.session_id)
-                    .and_then(|session| session.current_thread.as_ref())
-                && selected.same_thread(current)
-            {
-                selected.id.clone_from(id);
-            }
-            selected
-        } else {
-            None
-        };
+        let mut selected_thread = self.selected_thread().cloned();
+        if let Some(RunEvent::ThreadIdChanged(id)) = &update.event
+            && let Some(selected) = &mut selected_thread
+            && let Some(current) = self
+                .app
+                .conversation()
+                .session(update.session_id)
+                .and_then(|session| session.current_thread.as_ref())
+            && selected.same_thread(current)
+        {
+            selected.id.clone_from(id);
+        }
+        let restore_selection = matches!(update.event, Some(RunEvent::ThreadIdChanged(_)))
+            || self.threads.order.is_none();
         let focused_session = self.app.conversation().focused_id() == Some(update.session_id);
         let transcript_changed = focused_session
             && matches!(
@@ -243,7 +241,7 @@ impl Tui {
             // A focused thread can also be hidden behind the threads menu.
             self.app.mark_focused_completion_seen();
         }
-        if let Some(selected) = selection_after_id_change {
+        if restore_selection && let Some(selected) = selected_thread {
             self.restore_thread_selection(Some(&selected));
         }
         if self.app.conversation().focused_id() == Some(update.session_id) {
