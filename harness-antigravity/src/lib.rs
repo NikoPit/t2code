@@ -477,10 +477,37 @@ mod tests {
         }
     }
 
+    /// Writes a shell script that acts as a minimal ACP agent.
+    ///
+    /// It answers `initialize` with `session_capabilities` and `session/delete` with an empty
+    /// result, echoing each request's `id`. It appends every `session/delete` request line to
+    /// `delete_log`.
     #[cfg(unix)]
-    fn write_mock_acp_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    fn write_mock_acp_script(
+        dir: &Path,
+        name: &str,
+        session_capabilities: &str,
+        delete_log: &Path,
+    ) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
+        let body = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\("[^"]*"\|[0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{session_capabilities}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/delete"'*)
+      printf '%s\n' "$line" >> "{log}"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            log = delete_log.display()
+        );
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
         let mut perms = fs::metadata(&path).unwrap().permissions();
@@ -501,18 +528,12 @@ mod tests {
         let db_path = conv_dir.join("sess-local.db");
         fs::write(&db_path, b"sqlite").unwrap();
 
+        let delete_log = dir.path().join("deleted.log");
         let script = write_mock_acp_script(
             dir.path(),
             "mock-agy-no-delete",
-            r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{},"load":{}}}}}'
-      ;;
-  esac
-done
-"#,
+            r#"{"list":{},"load":{}}"#,
+            &delete_log,
         );
 
         let harness = AntigravityHarness::with_command(
@@ -526,6 +547,7 @@ done
 
         assert!(!db_path.exists());
         assert!(!brain_dir.exists());
+        assert!(!delete_log.exists());
     }
 
     #[cfg(unix)]
@@ -542,22 +564,8 @@ done
         let script = write_mock_acp_script(
             dir.path(),
             "mock-agy-with-delete",
-            &format!(
-                r#"#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":1,"agentCapabilities":{{"sessionCapabilities":{{"delete":{{}}}}}}}}}}'
-      ;;
-    *'"method":"session/delete"'*)
-      printf '%s\n' "$line" >> "{}"
-      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
-      ;;
-  esac
-done
-"#,
-                delete_log.display()
-            ),
+            r#"{"delete":{}}"#,
+            &delete_log,
         );
 
         let harness = AntigravityHarness::with_command(
