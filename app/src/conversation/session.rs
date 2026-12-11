@@ -18,6 +18,7 @@ pub struct ThreadSession {
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
     pub active_run: Option<RunHandle>,
+    active_run_transcript_start: usize,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
     next_follow_up_id: u64,
@@ -33,6 +34,7 @@ impl ThreadSession {
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
             active_run: None,
+            active_run_transcript_start: 0,
             status: None,
             approvals: VecDeque::new(),
             next_follow_up_id: 0,
@@ -62,6 +64,7 @@ impl ThreadSession {
                 }
             })
             .collect();
+        self.active_run_transcript_start = self.transcript.len();
         self.approvals.clear();
         self.pending_follow_ups.clear();
         self.status = None;
@@ -76,8 +79,8 @@ impl ThreadSession {
     }
 
     fn push_entry(&mut self, entry: TranscriptEntry) {
-        if let Some(existing) = self
-            .transcript
+        let start = self.active_run_transcript_start.min(self.transcript.len());
+        if let Some(existing) = self.transcript[start..]
             .iter_mut()
             .find(|existing| existing.id == entry.id)
         {
@@ -88,7 +91,11 @@ impl ThreadSession {
     }
 
     fn append_assistant_delta(&mut self, item_id: TranscriptMessageId, delta: String) {
-        if let Some(entry) = self.transcript.iter_mut().find(|entry| entry.id == item_id) {
+        let start = self.active_run_transcript_start.min(self.transcript.len());
+        if let Some(entry) = self.transcript[start..]
+            .iter_mut()
+            .find(|entry| entry.id == item_id)
+        {
             match &mut entry.content {
                 TranscriptContent::Assistant { text } => text.push_str(&delta),
                 _ => {
@@ -144,6 +151,7 @@ impl ThreadSession {
                             images: pending.images,
                         },
                     });
+                    self.active_run_transcript_start = self.transcript.len();
                 }
             }
             RunEvent::FollowUpRejected { id, error } => {
@@ -183,6 +191,7 @@ impl ThreadSession {
                     RunOutcome::Cancelled => Some(AgentStatus::Cancelled),
                 };
                 self.active_run = None;
+                self.active_run_transcript_start = self.transcript.len();
                 self.approvals.clear();
             }
         }
@@ -195,6 +204,7 @@ impl ThreadSession {
             }
         }
         self.active_run = None;
+        self.active_run_transcript_start = self.transcript.len();
         self.approvals.clear();
         self.status = Some(AgentStatus::Error(
             "Agent disconnected without reporting a result".to_owned(),
@@ -284,6 +294,7 @@ impl ThreadSession {
                 images: images.clone(),
             },
         });
+        self.active_run_transcript_start = self.transcript.len();
         let thread_id = self
             .current_thread
             .as_ref()

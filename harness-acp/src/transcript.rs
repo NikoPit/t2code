@@ -35,6 +35,7 @@ impl ToolCallState {
 /// Tracks stateful ACP session updates across both history replay and live turns.
 #[derive(Default)]
 pub(crate) struct UpdateReducer {
+    run_id: Option<u64>,
     tool_calls: HashMap<ToolCallId, ToolCallState>,
     next_user_id: u64,
     next_assistant_id: u64,
@@ -44,6 +45,13 @@ pub(crate) struct UpdateReducer {
 }
 
 impl UpdateReducer {
+    pub(crate) fn for_live_run(run_id: u64) -> Self {
+        Self {
+            run_id: Some(run_id),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn tool_call(&self, id: &ToolCallId) -> Option<&ToolCall> {
         self.tool_calls.get(id).map(|state| &state.tool_call)
     }
@@ -201,7 +209,13 @@ impl UpdateReducer {
             return open.clone();
         }
         self.next_assistant_id += 1;
-        let item_id = TranscriptMessageId::from(format!("assistant-{}", self.next_assistant_id));
+        let item_id = match self.run_id {
+            Some(run_id) => TranscriptMessageId::from(format!(
+                "live-{run_id}-assistant-{}",
+                self.next_assistant_id
+            )),
+            None => TranscriptMessageId::from(format!("assistant-{}", self.next_assistant_id)),
+        };
         self.open_assistant_id = Some(item_id.clone());
         item_id
     }
@@ -484,5 +498,39 @@ mod tests {
                         } if command == "echo hi" && output == "line 1\nline 2\n"
                     )
         ));
+    }
+
+    #[test]
+    fn live_runs_assign_distinct_synthetic_assistant_ids() {
+        let mut replay_reducer = UpdateReducer::default();
+        let mut replayed = Vec::new();
+        replay_reducer.apply_replay(
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("from history"),
+            ))),
+            &mut replayed,
+        );
+
+        let mut first_run = UpdateReducer::for_live_run(1);
+        let first_events = first_run.apply_live(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new("first reply"))),
+        ));
+        let mut second_run = UpdateReducer::for_live_run(2);
+        let second_events = second_run.apply_live(SessionUpdate::AgentMessageChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new("second reply"))),
+        ));
+
+        let first_id = match first_events.as_slice() {
+            [RunEvent::AssistantTextDelta { item_id, .. }] => item_id.clone(),
+            other => panic!("unexpected first run events: {other:?}"),
+        };
+        let second_id = match second_events.as_slice() {
+            [RunEvent::AssistantTextDelta { item_id, .. }] => item_id.clone(),
+            other => panic!("unexpected second run events: {other:?}"),
+        };
+
+        assert_ne!(replayed[0].id, first_id);
+        assert_ne!(replayed[0].id, second_id);
+        assert_ne!(first_id, second_id);
     }
 }

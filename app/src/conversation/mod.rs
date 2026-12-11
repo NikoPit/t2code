@@ -1083,4 +1083,65 @@ mod tests {
         );
         assert!(!app.cancel_run());
     }
+
+    #[tokio::test]
+    async fn subsequent_turns_do_not_merge_into_previous_transcript_entries_with_same_id() {
+        let harness = TestHarness::default();
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        app.conversation.open(
+            test_thread(),
+            vec![
+                ThreadMessage {
+                    id: "user-1".into(),
+                    content: ThreadMessageContent::User {
+                        text: "Saved prompt".to_owned(),
+                        images: Vec::new(),
+                    },
+                },
+                ThreadMessage {
+                    id: "assistant-1".into(),
+                    content: ThreadMessageContent::Assistant {
+                        text: "Saved reply".to_owned(),
+                    },
+                },
+            ],
+        );
+
+        assert!(
+            app.submit_prompt("Turn 1".to_owned(), Vec::new(), &harness)
+                .await
+        );
+        app.apply_run_event(RunEvent::AssistantTextDelta {
+            item_id: "assistant-1".into(),
+            delta: "First ".to_owned(),
+        });
+        app.apply_run_event(RunEvent::AssistantTextDelta {
+            item_id: "assistant-1".into(),
+            delta: "reply".to_owned(),
+        });
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+
+        assert!(
+            app.submit_prompt("Turn 2".to_owned(), Vec::new(), &harness)
+                .await
+        );
+        app.apply_run_event(RunEvent::AssistantTextDelta {
+            item_id: "assistant-1".into(),
+            delta: "Second reply".to_owned(),
+        });
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+
+        let transcript = &app
+            .conversation
+            .focused_session()
+            .expect("thread is open")
+            .transcript;
+        assert_eq!(transcript.len(), 6);
+        assert_eq!(transcript[0].primary_text(), "Saved prompt");
+        assert_eq!(transcript[1].primary_text(), "Saved reply");
+        assert_eq!(transcript[2].primary_text(), "Turn 1");
+        assert_eq!(transcript[3].primary_text(), "First reply");
+        assert_eq!(transcript[4].primary_text(), "Turn 2");
+        assert_eq!(transcript[5].primary_text(), "Second reply");
+    }
 }
