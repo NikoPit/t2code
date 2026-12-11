@@ -93,17 +93,32 @@ impl ThreadListView {
             Style::default().add_modifier(Modifier::BOLD),
         )];
         if let Some(operation) = threads.active_operation() {
-            header.extend([
-                Span::raw("  "),
-                Span::styled(
-                    super::spinner_glyph(spinner_frame),
-                    Style::default().fg(Color::Cyan),
-                ),
-                Span::styled(
-                    format!(" {}", operation.label()),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]);
+            let title_width = UnicodeWidthStr::width("Threads") as u16;
+            let spinner = super::spinner_glyph(spinner_frame);
+            let spinner_width = UnicodeWidthStr::width(spinner) as u16;
+            let available = areas[0].width.saturating_sub(title_width + 2);
+            if available > spinner_width + 1 {
+                let label = truncate_with_ellipsis(
+                    &operation.label(),
+                    available.saturating_sub(spinner_width + 1),
+                );
+                let label_width = UnicodeWidthStr::width(label.as_str()) as u16;
+                let spacer_width = areas[0]
+                    .width
+                    .saturating_sub(title_width + label_width + 1 + spinner_width);
+                header.extend([
+                    Span::raw(" ".repeat(spacer_width as usize)),
+                    Span::styled(label, Style::default().fg(Color::DarkGray)),
+                    Span::raw(" "),
+                    Span::styled(spinner, Style::default().fg(Color::Cyan)),
+                ]);
+            } else if available >= spinner_width {
+                let spacer_width = areas[0].width.saturating_sub(title_width + spinner_width);
+                header.extend([
+                    Span::raw(" ".repeat(spacer_width as usize)),
+                    Span::styled(spinner, Style::default().fg(Color::Cyan)),
+                ]);
+            }
         }
         frame.render_widget(Paragraph::new(Line::from(header)), areas[0]);
 
@@ -1611,8 +1626,14 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         let header_text = (0..80).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
-        assert!(header_text.starts_with("Threads  ⠋ Opening Test thread"));
-        assert_eq!(buffer[(9, 0)].fg, Color::Cyan);
+        assert_eq!(
+            header_text,
+            format!(
+                "Threads{}Opening Test thread ⠋",
+                " ".repeat(80 - "Threads".len() - "Opening Test thread ".len() - 1)
+            )
+        );
+        assert_eq!(buffer[(79, 0)].fg, Color::Cyan);
     }
 
     #[tokio::test]
