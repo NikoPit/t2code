@@ -123,13 +123,14 @@ macro_rules! define_acp_harness {
                 self.inner.load_thread(working_dir, thread_id).await
             }
 
-            async fn start(
+            async fn open_session(
                 &self,
-                request: $crate::__private::t2code_harness::RunRequest,
+                working_dir: &::std::path::Path,
+                thread_id: &str,
             ) -> $crate::__private::anyhow::Result<
-                $crate::__private::t2code_harness::RunHandle,
+                $crate::__private::t2code_harness::SessionHandle,
             > {
-                self.inner.start(request).await
+                self.inner.open_session(working_dir, thread_id).await
             }
         }
     };

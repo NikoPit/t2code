@@ -59,9 +59,15 @@ pub(crate) struct ModelPickerView {
     harness_errors: Vec<String>,
     pub(crate) refresh_requested: bool,
     target: ModelPickerTarget,
+    save_error: Option<String>,
 }
 
 impl ModelPickerView {
+    /// Takes the error from the last failed model save, if any.
+    pub(crate) fn take_save_error(&mut self) -> Option<String> {
+        self.save_error.take()
+    }
+
     fn find_model(&self, harness_id: Option<&HarnessId>, model_id: &str) -> Option<&PickerModel> {
         if let Some(harness_id) = harness_id.filter(|id| !id.is_empty())
             && let Some(entry) = self
@@ -627,9 +633,7 @@ impl ModelPickerView {
                 if let Err(error) =
                     app.save_new_thread_model(Some(entry.harness_id.clone()), settings)
                 {
-                    app.set_thread_status(Some(t2code_app::threads::ThreadStatus::error(format!(
-                        "Could not save model selection: {error:#}"
-                    ))));
+                    self.save_error = Some(format!("Could not save model selection: {error:#}"));
                 }
             }
             ModelPickerTarget::CurrentThread { .. } => app.set_focused_model_settings(settings),
@@ -2013,7 +2017,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_model_save_reports_thread_status_error() {
+    async fn failed_model_save_shows_error_toast() {
         let directory = tempfile::tempdir().unwrap();
         let cache_path = directory.path().join("new-thread-model.json");
         let (_, _, harnesses, mut ui) = multi_harness_setup();
@@ -2026,9 +2030,9 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
 
-        let status = ui.app.threads().status().expect("error status is shown");
-        assert_eq!(status.kind, t2code_app::threads::StatusKind::Error);
-        assert!(status.text.contains("Could not save model selection"));
+        let toast = ui.toasts.items().first().expect("error toast is shown");
+        assert_eq!(toast.kind, crate::toast::ToastKind::Error);
+        assert!(toast.message.contains("Could not save model selection"));
         assert_eq!(
             std::fs::read_to_string(&cache_path).unwrap(),
             "invalid JSON"

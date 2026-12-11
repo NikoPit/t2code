@@ -155,6 +155,9 @@ impl Tui {
                 && key.modifiers == KeyModifiers::CONTROL
             {
                 self.threads.models.handle_event(event, &mut self.app);
+                if let Some(error) = self.threads.models.take_save_error() {
+                    self.toasts.error(error);
+                }
                 return ControlFlow::Continue(());
             }
             if is_copy_key(key.code, key.modifiers) {
@@ -594,7 +597,8 @@ mod tests {
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        ActivityStatus, AgentActivity, AgentActivityKind, HarnessThread, RunHandle, RunOutcome,
+        ActivityStatus, AgentActivity, AgentActivityKind, HarnessThread, RunOutcome,
+        SessionCommand, SessionHandle,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -745,16 +749,15 @@ mod tests {
         let mut ui = conversation_ui();
         let session_id = ui.app.conversation().focused_id().unwrap();
         let (events, receiver) = mpsc::channel(4);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
 
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
         assert_eq!(ui.screen, Screen::Threads);
@@ -767,8 +770,7 @@ mod tests {
                 .conversation()
                 .focused_session()
                 .expect("thread is open")
-                .active_run
-                .is_some()
+                .has_active_turn()
         );
         assert!(harness.loaded_threads.lock().unwrap().is_empty());
 
@@ -798,16 +800,15 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         let (_events, receiver) = mpsc::channel(4);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
         ui.app.apply_run_event(RunEvent::ApprovalRequired(
             t2code_harness::ApprovalRequest {
                 id: "approval-1".to_owned(),
@@ -833,8 +834,7 @@ mod tests {
                 .conversation()
                 .focused_session()
                 .expect("thread is open")
-                .active_run
-                .is_some()
+                .has_active_turn()
         );
     }
 
@@ -1068,20 +1068,21 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         let (_events, receiver) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        let cancel = CancellationToken::new();
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            cancel.clone(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
 
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
-        assert!(cancel.is_cancelled());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::CancelTurn)
+        ));
         assert_eq!(ui.screen, Screen::Conversation);
         assert_eq!(
             ui.app
@@ -1117,24 +1118,35 @@ mod tests {
         ui.app.open_loaded_thread(test_thread(), Vec::new());
         ui.screen = Screen::Conversation;
         let (events, receiver) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        let cancel = CancellationToken::new();
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            cancel.clone(),
-            approvals,
-            follow_ups,
-        ));
-        let run_cancel = cancel.clone();
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                shutdown.clone(),
+            ));
+        }
         let producer = tokio::spawn(async move {
-            run_cancel.cancelled().await;
-            events
-                .send(RunEvent::Finished(RunOutcome::Cancelled))
-                .await
-                .unwrap();
+            let mut saw_cancel = false;
+            while let Some(command) = commands.recv().await {
+                match command {
+                    SessionCommand::CancelTurn => {
+                        saw_cancel = true;
+                        events
+                            .send(RunEvent::Finished(RunOutcome::Cancelled))
+                            .await
+                            .unwrap();
+                    }
+                    SessionCommand::Close { done } => {
+                        let _ = done.send(());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            saw_cancel
         });
 
         assert!(
@@ -1142,18 +1154,18 @@ mod tests {
                 .await
                 .is_continue()
         );
-        assert!(!cancel.is_cancelled());
+        assert!(!shutdown.is_cancelled());
         assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
         ui.app.shutdown().await;
-        producer.await.unwrap();
-        assert!(cancel.is_cancelled());
+        assert!(producer.await.unwrap());
+        assert!(shutdown.is_cancelled());
         assert!(
-            ui.app
+            !ui.app
                 .conversation()
                 .focused_session()
                 .expect("thread is open")
-                .active_run
-                .is_none()
+                .session
+                .is_connected()
         );
     }
 

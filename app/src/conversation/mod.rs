@@ -8,7 +8,7 @@ use t2code_harness::{AgentActivity, HarnessId, HarnessThread, RunEvent, ThreadMe
 mod run;
 mod session;
 
-pub use session::ThreadSession;
+pub use session::{SessionState, ThreadSession};
 
 pub type SessionId = u64;
 
@@ -132,7 +132,7 @@ impl Conversation {
         if self.focus_thread(&thread) {
             if self
                 .focused_session()
-                .is_some_and(|session| session.active_run.is_some())
+                .is_some_and(ThreadSession::has_active_turn)
             {
                 return;
             }
@@ -172,12 +172,12 @@ impl Conversation {
     pub fn thread_is_running(&self, thread: &HarnessThread) -> bool {
         self.sessions
             .values()
-            .any(|session| session.active_run.is_some() && session.matches_thread(thread))
+            .any(|session| session.is_running() && session.matches_thread(thread))
     }
 
     pub fn thread_is_waiting_for_approval(&self, thread: &HarnessThread) -> bool {
         self.sessions.values().any(|session| {
-            session.active_run.is_some()
+            session.session.is_connected()
                 && !session.approvals.is_empty()
                 && session.matches_thread(thread)
         })
@@ -276,7 +276,7 @@ impl Conversation {
     pub(super) fn active_run_count(&self) -> usize {
         self.sessions
             .values()
-            .filter(|session| session.active_run.is_some())
+            .filter(|session| session.has_active_turn())
             .count()
     }
 }
@@ -287,8 +287,8 @@ mod tests {
     use crate::App;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use t2code_harness::{
-        AgentStatus, ApprovalRequest, HarnessError, PromptImage, RunHandle, RunOutcome,
-        ThreadMessageContent,
+        AgentStatus, ApprovalRequest, HarnessError, PromptImage, RunOutcome, SessionCommand,
+        SessionHandle, ThreadMessageContent,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -502,24 +502,27 @@ mod tests {
         let harness = TestHarness::default();
         let mut app = conversation_app();
         let (events, receiver) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, mut requests) = mpsc::channel(1);
-        app.conversation
-            .focused_session_mut()
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
         app.apply_run_event(RunEvent::Status(AgentStatus::Working));
         let image = PromptImage {
             mime_type: "image/png".to_owned(),
             data: b"image".to_vec().into(),
         };
         let backend = tokio::spawn(async move {
-            let request = requests.recv().await.unwrap();
+            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
+                panic!("expected FollowUp command");
+            };
             assert_eq!(request.text, "check this result");
             assert_eq!(request.images.len(), 1);
             request.id
@@ -609,19 +612,22 @@ mod tests {
         let harness = TestHarness::default();
         let mut app = conversation_app();
         let (_events, receiver) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, mut requests) = mpsc::channel(1);
-        app.conversation
-            .focused_session_mut()
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
         let backend = tokio::spawn(async move {
-            let request = requests.recv().await.unwrap();
+            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
+                panic!("expected FollowUp command");
+            };
             request.id
         });
 
@@ -681,17 +687,18 @@ mod tests {
     async fn disconnected_run_clears_pending_state_and_stops_polling() {
         let mut app = conversation_app();
         let (events, receiver) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        app.conversation
-            .focused_session_mut()
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
         app.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
@@ -703,11 +710,10 @@ mod tests {
         assert!(update.event.is_none());
         app.apply_session_run_update(update.session_id, update.event);
         assert!(
-            app.conversation
+            !app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .active_run
-                .is_none()
+                .has_active_turn()
         );
         assert!(
             app.conversation
@@ -748,17 +754,18 @@ mod tests {
         );
         app.conversation.open(test_thread(), Vec::new());
         let (event_tx, event_rx) = mpsc::channel(2);
-        let (approval_tx, mut approval_rx) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        app.conversation
-            .focused_session_mut()
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            event_rx,
-            CancellationToken::new(),
-            approval_tx,
-            follow_ups,
-        ));
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                event_rx,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
         event_tx
             .send(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-1".to_owned(),
@@ -776,7 +783,9 @@ mod tests {
             update.event,
             Some(RunEvent::Status(AgentStatus::Working))
         ));
-        let response = approval_rx.recv().await.unwrap();
+        let Some(SessionCommand::Approval(response)) = cmd_rx.recv().await else {
+            panic!("expected Approval command");
+        };
         assert_eq!(response.id, "approval-1");
         assert!(matches!(
             response.decision,
@@ -800,32 +809,34 @@ mod tests {
         app.conversation.open(thread_a.clone(), Vec::new());
         let session_a = app.conversation.focused_id().unwrap();
         let (events_a, receiver_a) = mpsc::channel(4);
-        let (approvals_a, _) = mpsc::channel(1);
-        let (follow_ups_a, _) = mpsc::channel(1);
-        app.conversation
-            .focused_session_mut()
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver_a,
-            CancellationToken::new(),
-            approvals_a,
-            follow_ups_a,
-        ));
+        let (cmd_a, _cmd_rx_a) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                receiver_a,
+                cmd_a,
+                CancellationToken::new(),
+            ));
+        }
 
         app.conversation.open(thread_b.clone(), Vec::new());
         let session_b = app.conversation.focused_id().unwrap();
         let (events_b, receiver_b) = mpsc::channel(4);
-        let (approvals_b, _) = mpsc::channel(1);
-        let (follow_ups_b, _) = mpsc::channel(1);
-        app.conversation
-            .focused_session_mut()
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver_b,
-            CancellationToken::new(),
-            approvals_b,
-            follow_ups_b,
-        ));
+        let (cmd_b, _cmd_rx_b) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                receiver_b,
+                cmd_b,
+                CancellationToken::new(),
+            ));
+        }
         assert_ne!(session_a, session_b);
 
         events_a
@@ -844,8 +855,7 @@ mod tests {
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .active_run
-                .is_some()
+                .has_active_turn()
         );
         assert_eq!(
             app.conversation
@@ -860,8 +870,7 @@ mod tests {
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .active_run
-                .is_some()
+                .has_active_turn()
         );
 
         events_b
@@ -910,7 +919,7 @@ mod tests {
 
         let session = app.conversation.focused_session().expect("thread is open");
         assert!(session.status.is_none());
-        assert!(session.active_run.is_none());
+        assert!(!session.has_active_turn());
         assert_eq!(
             session.transcript.last().map(|entry| &entry.content),
             Some(&TranscriptContent::Error {
@@ -1069,18 +1078,18 @@ mod tests {
 
         let mut app = conversation_app();
         let (_events, receiver) = mpsc::channel(1);
-        let (approvals, mut responses) = mpsc::channel(1);
-        let cancel = CancellationToken::new();
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        app.conversation
-            .focused_session_mut()
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            cancel.clone(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
@@ -1098,7 +1107,7 @@ mod tests {
         app.respond_to_approval("unknown".to_owned(), ApprovalDecision::Allow)
             .await
             .unwrap();
-        assert!(responses.try_recv().is_err());
+        assert!(commands.try_recv().is_err());
         assert_eq!(
             app.conversation
                 .focused_session()
@@ -1111,7 +1120,9 @@ mod tests {
         app.respond_to_approval("approval-1".to_owned(), ApprovalDecision::Deny)
             .await
             .unwrap();
-        let response = responses.try_recv().unwrap();
+        let Ok(SessionCommand::Approval(response)) = commands.try_recv() else {
+            panic!("expected Approval command");
+        };
         assert_eq!(response.id, "approval-1");
         assert!(matches!(response.decision, ApprovalDecision::Deny));
         assert!(
@@ -1123,7 +1134,10 @@ mod tests {
         );
 
         assert!(app.cancel_run());
-        assert!(cancel.is_cancelled());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::CancelTurn)
+        ));
         assert_eq!(
             app.conversation
                 .focused_session()
@@ -1211,6 +1225,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_activity_keeps_running_status_and_updates_in_place_after_end_turn() {
+        let mut app = conversation_app();
+        let thread = test_thread();
+        let (event_tx, event_rx) = mpsc::channel(16);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                event_rx,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
+
+        app.apply_run_event(RunEvent::Activity {
+            item_id: "tool-1".into(),
+            activity: AgentActivity {
+                status: Some(t2code_harness::ActivityStatus::Running),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "cargo test".to_owned(),
+                    display_command: None,
+                    output: None,
+                    exit_code: None,
+                },
+            },
+        });
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+
+        {
+            let session = app.conversation.focused_session().expect("thread is open");
+            assert!(!session.has_active_turn());
+            assert_eq!(session.status, Some(AgentStatus::RunningInBackground));
+            assert!(app.conversation.thread_is_running(&thread));
+        }
+
+        event_tx
+            .send(RunEvent::Activity {
+                item_id: "tool-1".into(),
+                activity: AgentActivity {
+                    status: Some(t2code_harness::ActivityStatus::Completed),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: Some("ok".to_owned()),
+                        exit_code: Some(0),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        event_tx
+            .send(RunEvent::AssistantTextDelta {
+                item_id: "bg-msg-1".into(),
+                delta: "All tests passed.".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        let update = app.next_run_event().await.expect("background activity");
+        app.apply_session_run_update(update.session_id, update.event);
+        let update = app.next_run_event().await.expect("background message");
+        app.apply_session_run_update(update.session_id, update.event);
+
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert_eq!(session.status, None);
+        assert!(!app.conversation.thread_is_running(&thread));
+        assert_eq!(session.transcript.len(), 2);
+        assert!(matches!(
+            &session.transcript[0].content,
+            TranscriptContent::Activity(AgentActivity {
+                status: Some(t2code_harness::ActivityStatus::Completed),
+                kind: AgentActivityKind::CommandExecution {
+                    output: Some(output),
+                    exit_code: Some(0),
+                    ..
+                },
+            }) if output == "ok"
+        ));
+        assert_eq!(session.transcript[1].primary_text(), "All tests passed.");
+    }
+
+    #[tokio::test]
     async fn send_failure_returns_send_failed_and_appends_error_to_transcript() {
         struct StartFailingHarness(TestHarness);
 
@@ -1262,10 +1361,11 @@ mod tests {
                 self.0.list_models(working_dir).await
             }
 
-            async fn start(
+            async fn open_session(
                 &self,
-                _request: t2code_harness::RunRequest,
-            ) -> anyhow::Result<RunHandle> {
+                _working_dir: &std::path::Path,
+                _thread_id: &str,
+            ) -> anyhow::Result<SessionHandle> {
                 Err(anyhow::anyhow!("start failed"))
             }
         }
@@ -1281,7 +1381,7 @@ mod tests {
         };
 
         let session = app.conversation.focused_session().expect("thread is open");
-        assert!(session.active_run.is_none());
+        assert!(!session.has_active_turn());
         assert!(session.status.is_none());
         assert_eq!(session.transcript.len(), 2);
         assert_eq!(session.transcript[0].id, entry_id);

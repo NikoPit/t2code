@@ -14,7 +14,7 @@ t2code_harness_acp::define_acp_harness! {
 mod tests {
     use std::path::Path;
 
-    use t2code_harness::{Harness, ModelSettings, RunRequest};
+    use t2code_harness::{Harness, ModelSettings, PromptInput};
     use t2code_harness_acp::AcpHarness;
 
     use super::*;
@@ -167,9 +167,11 @@ mod tests {
         // 5. Turn 1 on brand-new turnless thread (tests session/resume -> session/new fallback + ThreadIdChanged)
         let mut active_thread_id = created.id.clone();
         let mut handle = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: active_thread_id.clone(),
+            .open_session(dir.path(), &active_thread_id)
+            .await
+            .unwrap();
+        handle
+            .send_prompt(PromptInput {
                 prompt: "Reply with the exact word PONG and nothing else.".to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
@@ -197,10 +199,14 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                RunEvent::Finished(outcome) => turn1_outcome = Some(outcome),
+                RunEvent::Finished(outcome) => {
+                    turn1_outcome = Some(outcome);
+                    break;
+                }
                 other => eprintln!("  Turn 1 event: {other:?}"),
             }
         }
+        handle.close().await;
         assert!(saw_starting && saw_working);
         assert_eq!(turn1_outcome, Some(RunOutcome::Succeeded));
         assert!(
@@ -211,9 +217,11 @@ mod tests {
 
         // 6. Turn 2 (resume persisted thread, run shell command + apply_patch file edit)
         let mut handle2 = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: active_thread_id.clone(),
+            .open_session(dir.path(), &active_thread_id)
+            .await
+            .unwrap();
+        handle2
+            .send_prompt(PromptInput {
                 prompt: "Do two things: (1) Run `echo t2code_acp_ok` in the shell. (2) Use apply_patch to edit `note.txt` in the current directory and replace `beta` with `BETA_EDITED`. Then reply with `t2code_acp_ok`."
                     .to_owned(),
                 images: Vec::new(),
@@ -262,10 +270,14 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                RunEvent::Finished(outcome) => turn2_outcome = Some(outcome),
+                RunEvent::Finished(outcome) => {
+                    turn2_outcome = Some(outcome);
+                    break;
+                }
                 other => eprintln!("  Turn 2 event: {other:?}"),
             }
         }
+        handle2.close().await;
         assert!(
             !turn2_id_changed,
             "resuming a persisted thread should not change its thread ID"
@@ -340,9 +352,11 @@ mod tests {
             0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ];
         let mut handle3 = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: active_thread_id.clone(),
+            .open_session(dir.path(), &active_thread_id)
+            .await
+            .unwrap();
+        handle3
+            .send_prompt(PromptInput {
                 prompt:
                     "I attached a 1x1 solid-color image. Reply with its color name in one word."
                         .to_owned(),
@@ -375,10 +389,14 @@ mod tests {
                 }
                 RunEvent::AssistantTextDelta { delta, .. } => turn3_text.push_str(&delta),
                 RunEvent::AssistantMessage { text, .. } => turn3_text = text,
-                RunEvent::Finished(outcome) => turn3_outcome = Some(outcome),
+                RunEvent::Finished(outcome) => {
+                    turn3_outcome = Some(outcome);
+                    break;
+                }
                 _ => {}
             }
         }
+        handle3.close().await;
         assert_eq!(turn3_outcome, Some(RunOutcome::Succeeded));
         assert!(follow_up_rejected, "expected FollowUpRejected event");
         assert!(!turn3_text.trim().is_empty());
@@ -386,9 +404,11 @@ mod tests {
 
         // 9. Turn 4: Live cancellation mid-turn
         let mut handle4 = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: active_thread_id.clone(),
+            .open_session(dir.path(), &active_thread_id)
+            .await
+            .unwrap();
+        handle4
+            .send_prompt(PromptInput {
                 prompt: "Run `sleep 30` in the shell and then reply DONE.".to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
@@ -404,12 +424,16 @@ mod tests {
                     if !cancelled_sent =>
                 {
                     cancelled_sent = true;
-                    handle4.cancel();
+                    handle4.cancel_turn();
                 }
-                RunEvent::Finished(outcome) => turn4_outcome = Some(outcome),
+                RunEvent::Finished(outcome) => {
+                    turn4_outcome = Some(outcome);
+                    break;
+                }
                 _ => {}
             }
         }
+        handle4.close().await;
         assert_eq!(turn4_outcome, Some(RunOutcome::Cancelled));
         eprintln!("Turn 4 (live cancel) OK");
 
@@ -452,10 +476,9 @@ mod tests {
         let mut active_id = created.id.clone();
 
         // First: Deny an apply_patch edit in read-only mode
-        let mut handle_deny = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: active_id.clone(),
+        let mut handle_deny = harness.open_session(dir.path(), &active_id).await.unwrap();
+        handle_deny
+            .send_prompt(PromptInput {
                 prompt: "Use apply_patch to edit `note.txt` and change `beta` to `DENIED_EDIT`. If permission is denied, stop and reply DENIED."
                     .to_owned(),
                 images: Vec::new(),
@@ -477,18 +500,21 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                RunEvent::Finished(outcome) => deny_outcome = Some(outcome),
+                RunEvent::Finished(outcome) => {
+                    deny_outcome = Some(outcome);
+                    break;
+                }
                 _ => {}
             }
         }
+        handle_deny.close().await;
         let after_deny_contents = std::fs::read_to_string(&note_path).unwrap();
         eprintln!("Approval Deny phase done: saw={saw_deny_prompt} outcome={deny_outcome:?}");
 
         // Second: Allow an apply_patch edit in read-only mode
-        let mut handle_allow = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: active_id.clone(),
+        let mut handle_allow = harness.open_session(dir.path(), &active_id).await.unwrap();
+        handle_allow
+            .send_prompt(PromptInput {
                 prompt: "Use apply_patch to edit `note.txt` and change `beta` to `ALLOWED_EDIT`. Then reply ALLOWED."
                     .to_owned(),
                 images: Vec::new(),
@@ -510,10 +536,14 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                RunEvent::Finished(outcome) => allow_outcome = Some(outcome),
+                RunEvent::Finished(outcome) => {
+                    allow_outcome = Some(outcome);
+                    break;
+                }
                 _ => {}
             }
         }
+        handle_allow.close().await;
         let after_allow_contents = std::fs::read_to_string(&note_path).unwrap();
 
         // Always delete the temporary session before asserting so we never leak Codex history.

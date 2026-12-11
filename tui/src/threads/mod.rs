@@ -436,7 +436,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        RunHandle,
+        SessionHandle,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -1190,16 +1190,15 @@ mod tests {
         ui.app.open_loaded_thread(thread, Vec::new());
 
         let (_event_tx, events) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            events,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                events,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
 
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         for (event, label, color) in [
@@ -1250,7 +1249,7 @@ mod tests {
             }
             terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
             let buffer = terminal.backend().buffer();
-            let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+            let row = (0..60).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
 
             assert_eq!(
                 row,
@@ -1260,8 +1259,8 @@ mod tests {
                 )
             );
             for x in 60 - label.len() as u16..60 {
-                assert_eq!(buffer[(x, 2)].fg, color);
-                assert!(buffer[(x, 2)].modifier.contains(Modifier::BOLD));
+                assert_eq!(buffer[(x, 3)].fg, color);
+                assert!(buffer[(x, 3)].modifier.contains(Modifier::BOLD));
             }
         }
     }
@@ -1372,13 +1371,13 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
-        let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        let row = (0..60).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
         assert_eq!(
             row,
             format!("  › Test thread{}(Unread)", " ".repeat(60 - 4 - 11 - 8))
         );
         for x in 52..60 {
-            assert_eq!(buffer[(x, 2)].fg, Color::Blue);
+            assert_eq!(buffer[(x, 3)].fg, Color::Blue);
         }
 
         ui.run_thread_action(ThreadAction::Open(thread.clone()), &harness)

@@ -413,16 +413,17 @@ impl crate::App {
             return;
         };
         if let Some(session) = self.conversation.session_mut(session_id)
-            && let Some(run) = &session.active_run
+            && session.has_active_turn()
+            && let Some(handle) = session.session.handle()
         {
-            run.cancel();
+            handle.cancel_turn();
         }
 
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
             while self
                 .conversation
                 .session(session_id)
-                .is_some_and(|session| session.active_run.is_some())
+                .is_some_and(ThreadSession::has_active_turn)
             {
                 let Some(update) = self.next_run_event().await else {
                     break;
@@ -431,6 +432,9 @@ impl crate::App {
             }
         })
         .await;
+        if let Some(session) = self.conversation.session_mut(session_id) {
+            session.close_session().await;
+        }
         self.conversation.remove_session(session_id);
     }
 
@@ -477,7 +481,7 @@ mod tests {
     use async_trait::async_trait;
     use std::path::Path;
     use t2code_harness::test_support::{TestHarness, test_thread};
-    use t2code_harness::{Harness, RunHandle, RunRequest, ThreadMessage};
+    use t2code_harness::{Harness, SessionHandle, ThreadMessage};
 
     #[derive(Clone, Copy)]
     enum Failure {
@@ -542,8 +546,8 @@ mod tests {
             self.inner.load_thread(working_dir, thread_id).await
         }
 
-        async fn start(&self, request: RunRequest) -> Result<RunHandle> {
-            self.inner.start(request).await
+        async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle> {
+            self.inner.open_session(working_dir, thread_id).await
         }
     }
 
