@@ -1,49 +1,52 @@
-use std::{collections::VecDeque, future::Future, time::Duration};
+use std::{future::Future, pin::Pin};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
-use futures_util::{Stream, StreamExt};
-use ratatui::backend::Backend;
 use t2code_app::threads::HarnessThreadListResult;
-use t2code_harness::{HarnessSet, HarnessThread};
-use tokio::time::{Instant, MissedTickBehavior};
+use t2code_harness::{HarnessSet, HarnessThread, ThreadMessage};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
 use super::{ThreadAction, ThreadKey, displayed_threads, thread_title};
 
+pub(crate) enum ThreadActionOutcome {
+    Created(anyhow::Result<HarnessThread>),
+    Opened {
+        thread: HarnessThread,
+        result: anyhow::Result<Vec<ThreadMessage>>,
+    },
+    Deleted {
+        thread: HarnessThread,
+        result: anyhow::Result<()>,
+    },
+}
+
+pub(crate) type PendingThreadAction<'a> = Pin<Box<dyn Future<Output = ThreadActionOutcome> + 'a>>;
+
 impl Tui {
-    pub(crate) fn is_thread_action_event(&self, event: &Event) -> bool {
-        if self.screen != Screen::Threads {
-            return false;
-        }
-        if self.threads.models.is_open() {
-            return false;
+    pub(crate) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
+        if self.screen != Screen::Threads || self.threads.models.is_open() {
+            return None;
         }
         let Event::Key(key) = event else {
-            return false;
+            return None;
         };
         if key.kind == KeyEventKind::Release {
-            return false;
+            return None;
         }
         if key.kind == KeyEventKind::Repeat {
-            return self.threads.pending_delete.is_none()
-                && (matches!(key.code, KeyCode::Enter | KeyCode::Right)
-                    || (key.code == KeyCode::Char('l') && key.modifiers.is_empty()));
+            if self.threads.pending_delete.is_some() {
+                return None;
+            }
+            return match key.code {
+                KeyCode::Enter | KeyCode::Right => {
+                    self.selected_thread().cloned().map(ThreadAction::Open)
+                }
+                KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    self.selected_thread().cloned().map(ThreadAction::Open)
+                }
+                _ => None,
+            };
         }
-        if self.threads.pending_delete.is_some() {
-            return matches!(key.code, KeyCode::Esc | KeyCode::Char('y' | 'Y'));
-        }
-        matches!(key.code, KeyCode::Enter | KeyCode::Right)
-            || (key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('l' | 'n' | 'd')))
-    }
-
-    pub(crate) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
-        if self.threads.models.is_open() {
-            return None;
-        }
-        let Event::Key(key) = event else {
-            return None;
-        };
         if let Some(thread) = &self.threads.pending_delete {
             return match (key.code, key.modifiers.is_empty()) {
                 (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Delete(thread.clone())),
@@ -68,11 +71,12 @@ impl Tui {
         }
     }
 
-    pub(crate) async fn execute_thread_action_without_redraw(
+    /// Runs immediate thread actions inline and returns a background future for slow harness calls.
+    pub(crate) async fn start_thread_action<'a, H: HarnessSet + ?Sized>(
         &mut self,
         action: ThreadAction,
-        harnesses: &(impl HarnessSet + ?Sized),
-    ) {
+        harnesses: &'a H,
+    ) -> Option<PendingThreadAction<'a>> {
         match action {
             ThreadAction::ToggleWorktrees => {
                 if let Err(error) = self.app.toggle_worktrees() {
@@ -81,70 +85,16 @@ impl Tui {
                             format!("Could not toggle worktrees: {error:#}"),
                         )));
                 }
+                None
             }
             ThreadAction::Create => {
                 if self.threads.models.loading {
-                    return;
-                }
-                if self.app.create_thread(harnesses).await.is_ok() {
-                    self.open_conversation();
-                }
-            }
-            ThreadAction::Open(thread) => {
-                if self.app.open_thread(thread, harnesses).await.is_ok() {
-                    self.open_conversation();
-                }
-            }
-            ThreadAction::RequestDelete(thread) => {
-                self.threads.pending_delete = Some(thread);
-                self.app.set_thread_status(None);
-            }
-            ThreadAction::Delete(thread) => {
-                self.threads.pending_delete = None;
-                if self.app.delete_thread(&thread, harnesses).await.is_ok() {
-                    self.threads.selected = self
-                        .threads
-                        .selected
-                        .min(self.app.threads().items().len().saturating_sub(1));
-                }
-            }
-            ThreadAction::CancelDelete => {
-                self.threads.pending_delete = None;
-                self.app.set_thread_status(None);
-            }
-        }
-    }
-
-    /// Returns `true` to continue the event loop, or `false` when the user confirms
-    /// quitting during a pending operation. Backend failures are displayed in the UI.
-    pub(crate) async fn execute_thread_action<B, H, S>(
-        &mut self,
-        action: ThreadAction,
-        harnesses: &H,
-        terminal: &mut ratatui::Terminal<B>,
-        input_events: &mut S,
-        pending_events: &mut VecDeque<Event>,
-    ) -> anyhow::Result<bool>
-    where
-        B: Backend,
-        H: HarnessSet + ?Sized,
-        S: Stream<Item = std::io::Result<Event>> + Unpin,
-    {
-        match action {
-            ThreadAction::Create => {
-                if self.threads.models.loading {
-                    return Ok(true);
+                    return None;
                 }
                 let future = self.app.prepare_thread_creation(harnesses);
-                let Some(result) = self
-                    .wait_for_future_with_redraw(terminal, future, input_events, pending_events)
-                    .await?
-                else {
-                    return Ok(false);
-                };
-                if self.app.apply_thread_creation_result(result).is_ok() {
-                    self.open_conversation();
-                }
+                Some(Box::pin(async move {
+                    ThreadActionOutcome::Created(future.await)
+                }))
             }
             ThreadAction::Open(thread) => {
                 let name = thread_title(&thread);
@@ -153,34 +103,25 @@ impl Tui {
                     .prepare_thread_open(&thread, format!("Opening {name}"))
                 {
                     self.open_conversation();
-                    return Ok(true);
+                    return None;
                 }
                 let working_dir = thread
                     .working_dir
                     .clone()
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
                 let harness = harnesses.resolve_harness(Some(&thread.harness_id));
-                let result = self
-                    .wait_for_future_with_redraw(
-                        terminal,
-                        async { harness?.load_thread(&working_dir, &thread.id).await },
-                        input_events,
-                        pending_events,
-                    )
-                    .await?;
-                let Some(result) = result else {
-                    return Ok(false);
-                };
-                if self.app.apply_thread_open_result(thread, result).is_ok() {
-                    self.open_conversation();
-                }
+                Some(Box::pin(async move {
+                    let result = match harness {
+                        Ok(harness) => harness.load_thread(&working_dir, &thread.id).await,
+                        Err(error) => Err(error),
+                    };
+                    ThreadActionOutcome::Opened { thread, result }
+                }))
             }
             ThreadAction::RequestDelete(thread) => {
-                self.execute_thread_action_without_redraw(
-                    ThreadAction::RequestDelete(thread),
-                    harnesses,
-                )
-                .await;
+                self.threads.pending_delete = Some(thread);
+                self.app.set_thread_status(None);
+                None
             }
             ThreadAction::Delete(thread) => {
                 self.threads.pending_delete = None;
@@ -189,84 +130,58 @@ impl Tui {
                     .working_dir
                     .clone()
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
-                let thread_id = thread.id.clone();
                 let harness = harnesses.resolve_harness(Some(&thread.harness_id));
-                let result = self
-                    .wait_for_future_with_redraw(
-                        terminal,
-                        async { harness?.delete_thread(&working_dir, &thread_id).await },
-                        input_events,
-                        pending_events,
-                    )
-                    .await?;
-                let Some(result) = result else {
-                    return Ok(false);
-                };
-                let result = self.app.apply_thread_deletion_result(&thread, result);
-                if result.is_ok() {
+                Some(Box::pin(async move {
+                    let result = match harness {
+                        Ok(harness) => harness.delete_thread(&working_dir, &thread.id).await,
+                        Err(error) => Err(error),
+                    };
+                    ThreadActionOutcome::Deleted { thread, result }
+                }))
+            }
+            ThreadAction::CancelDelete => {
+                self.threads.pending_delete = None;
+                self.app.set_thread_status(None);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn finish_thread_action(&mut self, outcome: ThreadActionOutcome) {
+        match outcome {
+            ThreadActionOutcome::Created(result) => {
+                if self.app.apply_thread_creation_result(result).is_ok() {
+                    self.open_conversation();
+                }
+            }
+            ThreadActionOutcome::Opened { thread, result } => {
+                if self.app.apply_thread_open_result(thread, result).is_ok() {
+                    self.open_conversation();
+                }
+            }
+            ThreadActionOutcome::Deleted { thread, result } => {
+                if self
+                    .app
+                    .apply_thread_deletion_result(&thread, result)
+                    .is_ok()
+                {
                     self.threads.selected = self
                         .threads
                         .selected
                         .min(self.app.threads().items().len().saturating_sub(1));
                 }
             }
-            ThreadAction::CancelDelete => {
-                self.execute_thread_action_without_redraw(ThreadAction::CancelDelete, harnesses)
-                    .await;
-            }
-            ThreadAction::ToggleWorktrees => {
-                self.execute_thread_action_without_redraw(ThreadAction::ToggleWorktrees, harnesses)
-                    .await;
-            }
         }
-        Ok(true)
     }
 
-    pub(crate) async fn wait_for_future_with_redraw<B, F, O, S>(
+    pub(crate) async fn run_thread_action(
         &mut self,
-        terminal: &mut ratatui::Terminal<B>,
-        future: F,
-        input_events: &mut S,
-        pending_events: &mut VecDeque<Event>,
-    ) -> anyhow::Result<Option<O>>
-    where
-        B: Backend,
-        F: Future<Output = O>,
-        S: Stream<Item = std::io::Result<Event>> + Unpin,
-    {
-        let mut future = Box::pin(future);
-        let mut redraw_ticks = tokio::time::interval_at(
-            Instant::now() + Duration::from_millis(150),
-            Duration::from_millis(100),
-        );
-        redraw_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                result = &mut future => return Ok(Some(result)),
-                event = input_events.next() => {
-                    let event = event
-                        .ok_or_else(|| anyhow::anyhow!("terminal input stream closed"))??;
-                    self.reset_quit_on_input(&event);
-                    if super::super::is_quit_key(&event) {
-                        if self.confirm_quit().is_break() {
-                            return Ok(None);
-                        }
-                    } else {
-                        pending_events.push_back(event);
-                    }
-                },
-                _ = async {
-                    tokio::time::sleep_until(self.quit_deadline.expect("quit confirmation is pending")).await;
-                }, if self.quit_deadline.is_some() => {
-                    self.quit_deadline = None;
-                },
-                _ = redraw_ticks.tick() => {
-                    self.spinner_frame = self.spinner_frame.wrapping_add(1);
-                }
-            }
-            terminal
-                .draw(|frame| super::super::draw(frame, self))
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        action: ThreadAction,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) {
+        if let Some(pending) = self.start_thread_action(action, harnesses).await {
+            let outcome = pending.await;
+            self.finish_thread_action(outcome);
         }
     }
 
@@ -349,6 +264,10 @@ impl Tui {
             self.threads.models.handle_event(event, &mut self.app);
             return;
         }
+        if let Some(action) = self.thread_action_for_event(&event) {
+            self.run_thread_action(action, harnesses).await;
+            return;
+        }
         let key = match event {
             Event::Key(key) => key,
             Event::Mouse(mouse) => {
@@ -369,10 +288,6 @@ impl Tui {
             _ => return,
         };
         if self.threads.pending_delete.is_some() {
-            if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
-                self.execute_thread_action_without_redraw(action, harnesses)
-                    .await;
-            }
             return;
         }
         match key.code {
@@ -391,12 +306,6 @@ impl Tui {
             KeyCode::Char('j') if key.modifiers.is_empty() => self
                 .threads
                 .move_selection_down(self.app.threads().items().len()),
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l' | 'n' | 'd' | 'w') => {
-                if let Some(action) = self.thread_action_for_event(&Event::Key(key)) {
-                    self.execute_thread_action_without_redraw(action, harnesses)
-                        .await;
-                }
-            }
             _ => {}
         }
     }

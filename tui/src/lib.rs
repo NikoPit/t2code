@@ -9,7 +9,7 @@ mod wrapping;
 #[cfg(test)]
 mod test_support;
 
-use std::{collections::VecDeque, ops::ControlFlow, path::PathBuf, time::Duration};
+use std::{ops::ControlFlow, path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -21,8 +21,8 @@ use crossterm::{
     },
     execute,
 };
-use futures_util::{StreamExt, future::join_all};
-use ratatui::DefaultTerminal;
+use futures_util::{Stream, StreamExt, future::join_all};
+use ratatui::{DefaultTerminal, Terminal, backend::Backend};
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -158,7 +158,7 @@ impl Tui {
                 && key.kind == KeyEventKind::Repeat
                 && self.threads.models.accepts_repeat(*key);
             if key.kind != KeyEventKind::Press
-                && !self.is_thread_action_event(&event)
+                && self.thread_action_for_event(&event).is_none()
                 && !picker_navigation
             {
                 return ControlFlow::Continue(());
@@ -363,6 +363,7 @@ enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
     ThreadsLoaded(Vec<HarnessThreadListResult>),
     ModelsLoaded(Vec<HarnessCatalogResult>),
+    ThreadActionFinished(threads::actions::ThreadActionOutcome),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
     QuitConfirmationExpired,
@@ -416,124 +417,124 @@ async fn run_terminal(
     ui.app.load_state(&harnesses)?;
     ui.threads.models.request_refresh();
     terminal.draw(|frame| draw(frame, &ui))?;
-    let mut thread_load = Some(Box::pin(load_threads(
-        ui.app.working_dir().to_path_buf(),
-        &harnesses,
-    )));
-    let mut initial_thread_load_pending = true;
-    let mut model_load = None;
     let mut input_events = EventStream::new();
-    let mut pending_input_events = VecDeque::new();
+    let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
+    ui.app.shutdown().await;
+    result
+}
+
+pub(crate) async fn run_event_loop<'a, B, H, S>(
+    ui: &mut Tui,
+    terminal: &mut Terminal<B>,
+    harnesses: &'a H,
+    input_events: &mut S,
+    load_initial_threads: bool,
+    mut pending_action: Option<threads::actions::PendingThreadAction<'a>>,
+) -> Result<()>
+where
+    B: Backend,
+    H: HarnessSet + ?Sized,
+    S: Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    let mut thread_load = load_initial_threads
+        .then(|| Box::pin(load_threads(ui.app.working_dir().to_path_buf(), harnesses)));
+    let mut initial_thread_load_pending = load_initial_threads;
+    let mut model_load = None;
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let result = async {
-        loop {
-            if ui.threads.models.refresh_requested && model_load.is_none() {
-                ui.threads.models.refresh_requested = false;
-                model_load = Some(Box::pin(load_models(
-                    ui.app.working_dir().to_path_buf(),
-                    &harnesses,
-                )));
-            }
-            if let Some(error) = ui.app.take_unread_thread_store_error() {
-                ui.app
-                    .set_thread_status(Some(t2code_app::threads::ThreadStatus::error(format!(
-                        "{error:#}"
-                    ))));
-            }
-            if ui.threads.refresh_requested && thread_load.is_none() {
-                ui.threads.refresh_requested = false;
-                ui.app.mark_threads_loading();
-                thread_load = Some(Box::pin(load_threads(
-                    ui.app.working_dir().to_path_buf(),
-                    &harnesses,
-                )));
-            }
-            terminal.draw(|frame| draw(frame, &ui))?;
+    loop {
+        if ui.threads.models.refresh_requested && model_load.is_none() {
+            ui.threads.models.refresh_requested = false;
+            model_load = Some(Box::pin(load_models(
+                ui.app.working_dir().to_path_buf(),
+                harnesses,
+            )));
+        }
+        if let Some(error) = ui.app.take_unread_thread_store_error() {
+            ui.app
+                .set_thread_status(Some(t2code_app::threads::ThreadStatus::error(format!(
+                    "{error:#}"
+                ))));
+        }
+        if ui.threads.refresh_requested && thread_load.is_none() {
+            ui.threads.refresh_requested = false;
+            ui.app.mark_threads_loading();
+            thread_load = Some(Box::pin(load_threads(
+                ui.app.working_dir().to_path_buf(),
+                harnesses,
+            )));
+        }
+        terminal
+            .draw(|frame| draw(frame, ui))
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
-            let event = tokio::select! {
-                _ = async {
-                    tokio::time::sleep_until(ui.quit_deadline.expect("quit confirmation is pending")).await;
-                }, if ui.quit_deadline.is_some() => RuntimeInput::QuitConfirmationExpired,
-                input = async {
-                    match pending_input_events.pop_front() {
-                        Some(event) => Some(Ok(event)),
-                        None => input_events.next().await,
-                    }
-                } => RuntimeInput::Terminal(input),
-                result = async { thread_load.as_mut().expect("thread load is pending").await },
-                    if thread_load.is_some() => {
-                    RuntimeInput::ThreadsLoaded(result)
-                },
-                result = async { model_load.as_mut().expect("model load is pending").await },
-                    if model_load.is_some() => RuntimeInput::ModelsLoaded(result),
-                event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
-                _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
-            };
+        let event = tokio::select! {
+            _ = async {
+                tokio::time::sleep_until(ui.quit_deadline.expect("quit confirmation is pending")).await;
+            }, if ui.quit_deadline.is_some() => RuntimeInput::QuitConfirmationExpired,
+            input = input_events.next() => RuntimeInput::Terminal(input),
+            result = async { thread_load.as_mut().expect("thread load is pending").await },
+                if thread_load.is_some() => {
+                RuntimeInput::ThreadsLoaded(result)
+            },
+            result = async { model_load.as_mut().expect("model load is pending").await },
+                if model_load.is_some() => RuntimeInput::ModelsLoaded(result),
+            outcome = async { pending_action.as_mut().expect("thread action is pending").await },
+                if pending_action.is_some() => RuntimeInput::ThreadActionFinished(outcome),
+            event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
+            _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
+        };
 
-            match event {
-                RuntimeInput::ModelsLoaded(results) => {
-                    model_load = None;
-                    ui.threads.models.apply_catalogs(results, &mut ui.app);
-                }
-                RuntimeInput::ThreadsLoaded(results) => {
-                    initial_thread_load_pending = false;
-                    thread_load = None;
-                    ui.apply_thread_refresh_results(results);
-                }
-                RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
-                RuntimeInput::RunUpdate(None) => {}
-                RuntimeInput::QuitConfirmationExpired => ui.quit_deadline = None,
-                RuntimeInput::AnimationTick => {
-                    ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
-                }
-                RuntimeInput::Terminal(Some(Ok(event))) => {
-                    ui.reset_quit_on_input(&event);
-                    if initial_thread_load_pending && ui.is_thread_action_event(&event) {
-                        continue;
-                    }
-                    let confirming_delete = matches!(
-                        &event,
-                        Event::Key(key)
-                            if key.kind == KeyEventKind::Press
-                                && ui.threads.pending_delete.is_some()
-                                && matches!(key.code, KeyCode::Char('y' | 'Y'))
-                    );
-                    if confirming_delete {
-                        thread_load = None;
-                    }
-                    if ui.is_thread_action_event(&event) {
-                        if let Some(action) = ui.thread_action_for_event(&event) {
-                            if !ui
-                                .execute_thread_action(
-                                    action,
-                                    &harnesses,
-                                    terminal,
-                                    &mut input_events,
-                                    &mut pending_input_events,
-                                )
-                                .await?
-                            {
-                                break;
-                            }
-                        }
-                    } else if ui.handle_terminal_event(event, &harnesses).await.is_break() {
+        match event {
+            RuntimeInput::ModelsLoaded(results) => {
+                model_load = None;
+                ui.threads.models.apply_catalogs(results, &mut ui.app);
+            }
+            RuntimeInput::ThreadsLoaded(results) => {
+                initial_thread_load_pending = false;
+                thread_load = None;
+                ui.apply_thread_refresh_results(results);
+            }
+            RuntimeInput::ThreadActionFinished(outcome) => {
+                pending_action = None;
+                ui.finish_thread_action(outcome);
+            }
+            RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
+            RuntimeInput::RunUpdate(None) => {}
+            RuntimeInput::QuitConfirmationExpired => ui.quit_deadline = None,
+            RuntimeInput::AnimationTick => {
+                ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
+            }
+            RuntimeInput::Terminal(Some(Ok(event))) => {
+                ui.reset_quit_on_input(&event);
+                if pending_action.is_some() {
+                    if is_quit_key(&event) && ui.confirm_quit().is_break() {
                         break;
                     }
+                    continue;
                 }
-                RuntimeInput::Terminal(Some(Err(error))) => return Err(error.into()),
-                RuntimeInput::Terminal(None) => {
-                    return Err(anyhow::anyhow!("terminal input stream closed"));
+                if let Some(action) = ui.thread_action_for_event(&event) {
+                    if initial_thread_load_pending
+                        && !matches!(action, threads::ThreadAction::ToggleWorktrees)
+                    {
+                        continue;
+                    }
+                    if matches!(action, threads::ThreadAction::Delete(_)) {
+                        thread_load = None;
+                    }
+                    pending_action = ui.start_thread_action(action, harnesses).await;
+                } else if ui.handle_terminal_event(event, harnesses).await.is_break() {
+                    break;
                 }
             }
+            RuntimeInput::Terminal(Some(Err(error))) => return Err(error.into()),
+            RuntimeInput::Terminal(None) => {
+                return Err(anyhow::anyhow!("terminal input stream closed"));
+            }
         }
-        Ok(())
     }
-    .await;
-
-    ui.app.shutdown().await;
-    result
+    Ok(())
 }
 
 async fn load_threads(
@@ -982,7 +983,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_thread_is_visible_and_interactive_while_the_backend_listing_is_pending() {
-        use futures_util::{FutureExt, stream};
+        use futures_util::FutureExt;
         use ratatui::{Terminal, backend::TestBackend};
         use std::sync::Arc;
         use tokio::sync::Semaphore;
@@ -1003,15 +1004,8 @@ mod tests {
         let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![test_thread()])));
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
-        ui.execute_thread_action(
-            threads::ThreadAction::Create,
-            &harness,
-            &mut terminal,
-            &mut stream::pending(),
-            &mut VecDeque::new(),
-        )
-        .await
-        .unwrap();
+        ui.run_thread_action(threads::ThreadAction::Create, &harness)
+            .await;
         let session_id = ui.app.conversation().focused_id().unwrap();
         ui.conversation.input.get_mut().insert_str("first message");
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
