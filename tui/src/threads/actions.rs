@@ -313,11 +313,8 @@ impl Tui {
     pub(crate) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
         self.threads.selected = selected
             .and_then(|selected| {
-                displayed_threads(&self.app, self.threads.order.as_deref()).position(|thread| {
-                    thread.harness_id == selected.harness_id
-                        && thread.id == selected.id
-                        && thread.working_dir == selected.working_dir
-                })
+                displayed_threads(&self.app, self.threads.order.as_deref())
+                    .position(|thread| thread.same_thread(selected))
             })
             .unwrap_or_else(|| {
                 self.threads
@@ -335,11 +332,7 @@ impl Tui {
             .focused_session()
             .and_then(|session| session.current_thread.as_ref())
             && let Some(index) = displayed_threads(&self.app, self.threads.order.as_deref())
-                .position(|thread| {
-                    thread.harness_id == current.harness_id
-                        && thread.id == current.id
-                        && thread.working_dir == current.working_dir
-                })
+                .position(|thread| thread.same_thread(current))
         {
             self.threads.selected = index;
         }

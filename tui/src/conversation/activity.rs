@@ -58,40 +58,16 @@ pub(super) fn render_activity(
                 let diff_lines = change
                     .diff
                     .lines()
-                    .filter(|line| show_full || !line.starts_with("@@"))
-                    .collect::<Vec<_>>();
-                let hidden = if show_full {
-                    0
-                } else {
-                    diff_lines.len().saturating_sub(3)
-                };
-                for diff_line in diff_lines
-                    .iter()
-                    .take(if show_full { usize::MAX } else { 3 })
-                {
-                    let style = diff_line_style(diff_line);
-                    let rendered = if show_full {
-                        wrap_with_indent(diff_line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
-                    } else {
-                        vec![truncate_with_ellipsis(diff_line, width.saturating_sub(2))]
-                    };
-                    lines.extend(rendered.into_iter().map(|line| {
-                        Line::from(vec![
-                            Span::styled(ACTIVITY_INDENT, Style::default()),
-                            Span::styled(line, style),
-                        ])
-                    }));
-                }
-                if hidden > 0 {
-                    let line_label = if hidden == 1 { "line" } else { "lines" };
-                    lines.push(Line::from(vec![
-                        Span::raw(ACTIVITY_INDENT),
-                        Span::styled(
-                            format!("+ {hidden} {line_label} (ctrl+t to expand)"),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                    ]));
-                }
+                    .filter(|line| show_full || !line.starts_with("@@"));
+                push_activity_body(
+                    &mut lines,
+                    diff_lines,
+                    width,
+                    show_full,
+                    diff_line_style,
+                    Style::default(),
+                    Style::default().fg(Color::DarkGray),
+                );
             }
             return lines;
         }
@@ -134,50 +110,60 @@ pub(super) fn render_activity(
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        let mut output_lines = Vec::new();
-        for line in output.lines() {
-            if show_full {
-                output_lines.extend(wrap_with_indent(
-                    line,
-                    width,
-                    ACTIVITY_INDENT,
-                    ACTIVITY_INDENT,
-                ));
-            } else {
-                output_lines.push(truncate_with_ellipsis(line, width.saturating_sub(2)));
-            }
-        }
-        let hidden_line_count = if show_full {
-            0
-        } else {
-            output_lines.len().saturating_sub(3)
-        };
-        if hidden_line_count > 0 {
-            output_lines.truncate(3);
-        }
-        lines.extend(output_lines.into_iter().map(|line| {
-            Line::from(vec![
-                Span::styled(ACTIVITY_INDENT, output_style),
-                Span::styled(line, output_style),
-            ])
-        }));
-        if hidden_line_count > 0 {
-            let line_label = if hidden_line_count == 1 {
-                "line"
-            } else {
-                "lines"
-            };
-            lines.push(Line::from(vec![
-                Span::styled(ACTIVITY_INDENT, output_style),
-                Span::styled(
-                    format!("+ {hidden_line_count} {line_label} (ctrl+t to expand)"),
-                    output_style,
-                ),
-            ]));
-        }
+        push_activity_body(
+            &mut lines,
+            output.lines(),
+            width,
+            show_full,
+            |_| output_style,
+            output_style,
+            output_style,
+        );
     }
 
     lines
+}
+
+fn push_activity_body<'a>(
+    lines: &mut Vec<Line<'static>>,
+    source_lines: impl Iterator<Item = &'a str>,
+    width: u16,
+    show_full: bool,
+    line_style: impl Fn(&str) -> Style,
+    indent_style: Style,
+    more_style: Style,
+) {
+    let mut hidden = 0usize;
+    let mut visible_count = 0usize;
+    for raw_line in source_lines {
+        if !show_full && visible_count >= 3 {
+            hidden += 1;
+            continue;
+        }
+        visible_count += 1;
+        let style = line_style(raw_line);
+        let rendered = if show_full {
+            wrap_with_indent(raw_line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+        } else {
+            vec![truncate_with_ellipsis(raw_line, width.saturating_sub(2))]
+        };
+        lines.extend(rendered.into_iter().map(|line| {
+            Line::from(vec![
+                Span::styled(ACTIVITY_INDENT, indent_style),
+                Span::styled(line, style),
+            ])
+        }));
+    }
+    if hidden > 0 {
+        let line_label = if hidden == 1 { "line" } else { "lines" };
+        lines.push(Line::from(vec![
+            Span::styled(ACTIVITY_INDENT, indent_style),
+            Span::styled(
+                format!("+ {hidden} {line_label} (ctrl+t to expand)"),
+                more_style,
+            ),
+        ]));
+    }
 }
 
 fn diff_line_style(line: &str) -> Style {

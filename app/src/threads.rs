@@ -100,6 +100,46 @@ pub(super) fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<Har
         .collect()
 }
 
+/// Lists threads from every harness in `harnesses` concurrently, with an optional per-harness timeout.
+pub async fn list_harness_threads(
+    working_dir: PathBuf,
+    harnesses: &(impl HarnessSet + ?Sized),
+    timeout: Option<Duration>,
+) -> Vec<HarnessThreadListResult> {
+    join_all(harnesses.harnesses().into_iter().map(|harness| {
+        let working_dir = working_dir.clone();
+        async move {
+            let harness_id = HarnessId::from(harness.id());
+            let display_name = harness.display_name().to_owned();
+            let raw_result = match timeout {
+                Some(duration) => {
+                    tokio::time::timeout(duration, harness.list_threads(&working_dir))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!(
+                                "thread listing timed out after {} seconds",
+                                duration.as_secs()
+                            ))
+                        })
+                }
+                None => harness.list_threads(&working_dir).await,
+            };
+            let result = raw_result.map(|mut threads| {
+                for thread in &mut threads {
+                    thread.harness_id = harness_id.clone();
+                }
+                threads
+            });
+            HarnessThreadListResult {
+                harness_id,
+                display_name,
+                result,
+            }
+        }
+    }))
+    .await
+}
+
 impl crate::App {
     /// Records the loading state before a caller starts listing threads.
     pub fn mark_threads_loading(&mut self) {
@@ -113,26 +153,7 @@ impl crate::App {
     /// `false` if every harness failed and the existing list was kept unchanged.
     pub async fn refresh_threads(&mut self, harnesses: &(impl HarnessSet + ?Sized)) -> bool {
         self.mark_threads_loading();
-        let working_dir = self.working_dir.clone();
-        let results = join_all(harnesses.harnesses().into_iter().map(|harness| {
-            let working_dir = working_dir.clone();
-            async move {
-                let harness_id = HarnessId::from(harness.id());
-                let display_name = harness.display_name().to_owned();
-                let result = harness.list_threads(&working_dir).await.map(|mut threads| {
-                    for thread in &mut threads {
-                        thread.harness_id = harness_id.clone();
-                    }
-                    threads
-                });
-                HarnessThreadListResult {
-                    harness_id,
-                    display_name,
-                    result,
-                }
-            }
-        }))
-        .await;
+        let results = list_harness_threads(self.working_dir.clone(), harnesses, None).await;
         self.apply_thread_refresh_results(results)
     }
 
@@ -416,11 +437,9 @@ impl crate::App {
     ) -> Result<()> {
         match result {
             Ok(()) => {
-                self.threads.items.retain(|listed| {
-                    listed.harness_id != thread.harness_id
-                        || listed.id != thread.id
-                        || listed.working_dir != thread.working_dir
-                });
+                self.threads
+                    .items
+                    .retain(|listed| !listed.same_thread(thread));
                 self.threads.status = None;
                 Ok(())
             }

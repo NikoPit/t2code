@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 use connection::TestTransportFactory;
 use connection::{
     REQUEST_TIMEOUT, build_transport, close_session_if_supported, initialize_connection,
-    resolve_cwd,
+    resolve_cwd, send_request, send_request_raw,
 };
 use error::{is_fatal_session_error, is_not_found};
 use models::{
@@ -338,13 +338,13 @@ impl Harness for AcpHarness {
                     request = request.archived(SessionArchiveFilter::Exclude);
                 }
 
-                let page = timeout(
-                    REQUEST_TIMEOUT,
-                    connection.send_request(request).block_task(),
+                let page = send_request(
+                    &connection,
+                    request,
+                    || format!("{display_name} session listing timed out"),
+                    || format!("could not list {display_name} sessions"),
                 )
-                .await
-                .with_context(|| format!("{display_name} session listing timed out"))?
-                .with_context(|| format!("could not list {display_name} sessions"))?;
+                .await?;
 
                 raw_sessions.extend(page.sessions);
 
@@ -442,27 +442,23 @@ impl Harness for AcpHarness {
                 .options
                 .is_some()
             {
-                timeout(
-                    REQUEST_TIMEOUT,
-                    connection
-                        .send_request(SessionOptionsRequest::new(cwd))
-                        .block_task(),
+                send_request(
+                    &connection,
+                    SessionOptionsRequest::new(cwd),
+                    || format!("{display_name} session options timed out"),
+                    || format!("could not fetch {display_name} session options"),
                 )
-                .await
-                .with_context(|| format!("{display_name} session options timed out"))?
-                .with_context(|| format!("could not fetch {display_name} session options"))?
+                .await?
                 .config_options
                 .unwrap_or_default()
             } else {
-                let response = timeout(
-                    REQUEST_TIMEOUT,
-                    connection
-                        .send_request(NewSessionRequest::new(cwd))
-                        .block_task(),
+                let response = send_request(
+                    &connection,
+                    NewSessionRequest::new(cwd),
+                    || format!("{display_name} model discovery timed out"),
+                    || format!("could not query {display_name} models"),
                 )
-                .await
-                .with_context(|| format!("{display_name} model discovery timed out"))?
-                .with_context(|| format!("could not query {display_name} models"))?;
+                .await?;
                 let options = response.config_options.unwrap_or_default();
                 close_session_if_supported(&connection, &initialize, response.session_id).await;
                 options
@@ -494,15 +490,13 @@ impl Harness for AcpHarness {
         let model_cache = Arc::clone(&self.model_cache);
 
         self.with_connection(move |connection, initialize| async move {
-            let response = timeout(
-                REQUEST_TIMEOUT,
-                connection
-                    .send_request(NewSessionRequest::new(cwd))
-                    .block_task(),
+            let response = send_request(
+                &connection,
+                NewSessionRequest::new(cwd),
+                || format!("{display_name} session creation timed out"),
+                || format!("could not create {display_name} session"),
             )
-            .await
-            .with_context(|| format!("{display_name} session creation timed out"))?
-            .with_context(|| format!("could not create {display_name} session"))?;
+            .await?;
 
             let session_id = response.session_id;
             let config_options = apply_model_settings(
@@ -563,24 +557,22 @@ impl Harness for AcpHarness {
         self.with_connection(move |connection, initialize| async move {
             let caps = &initialize.agent_capabilities.session_capabilities;
             let result = if caps.delete.is_some() {
-                timeout(
+                send_request_raw(
+                    &connection,
+                    DeleteSessionRequest::new(session_id),
                     REQUEST_TIMEOUT,
-                    connection
-                        .send_request(DeleteSessionRequest::new(session_id))
-                        .block_task(),
+                    || format!("{display_name} session deletion timed out"),
                 )
-                .await
-                .with_context(|| format!("{display_name} session deletion timed out"))?
+                .await?
                 .map(|_| ())
             } else if caps.archive.is_some() {
-                timeout(
+                send_request_raw(
+                    &connection,
+                    ArchiveSessionRequest::new(session_id),
                     REQUEST_TIMEOUT,
-                    connection
-                        .send_request(ArchiveSessionRequest::new(session_id))
-                        .block_task(),
+                    || format!("{display_name} session archiving timed out"),
                 )
-                .await
-                .with_context(|| format!("{display_name} session archiving timed out"))?
+                .await?
                 .map(|_| ())
             } else if is_turnless {
                 return Ok(());
@@ -653,14 +645,13 @@ impl Harness for AcpHarness {
                         bail!("{display_name} does not support loading session history");
                     }
 
-                    let load_response = match timeout(
+                    let load_response = match send_request_raw(
+                        &connection,
+                        LoadSessionRequest::new(target_session_id.clone(), cwd),
                         REQUEST_TIMEOUT,
-                        connection
-                            .send_request(LoadSessionRequest::new(target_session_id.clone(), cwd))
-                            .block_task(),
+                        || format!("{display_name} session loading timed out"),
                     )
-                    .await
-                    .with_context(|| format!("{display_name} session loading timed out"))?
+                    .await?
                     {
                         Ok(response) => response,
                         Err(error)
@@ -724,18 +715,17 @@ impl Harness for AcpHarness {
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
         let transport = self.transport();
-        let display_name = self.display_name;
-        let session_configs = self.session_configs.clone();
-        let pending_first_turn = Arc::clone(&self.pending_first_turn);
-        let model_cache = Arc::clone(&self.model_cache);
+        let context = run::RunContext {
+            display_name: self.display_name,
+            session_configs: self.session_configs.clone(),
+            pending_first_turn: Arc::clone(&self.pending_first_turn),
+            model_cache: Arc::clone(&self.model_cache),
+        };
 
         tokio::spawn(async move {
             let result = run::run_prompt(
                 transport,
-                display_name,
-                session_configs,
-                pending_first_turn,
-                model_cache,
+                context,
                 request,
                 &event_tx,
                 approval_rx,

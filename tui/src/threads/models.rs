@@ -486,40 +486,15 @@ impl ModelPickerView {
         let page_size = self.visible_rows.get().max(1);
         match self.stage.as_mut() {
             Some(Stage::Models { selected }) => {
-                let position = selected
-                    .and_then(|sel| selectable.iter().position(|&index| index == sel))
-                    .unwrap_or(0);
-                let next = match code {
-                    KeyCode::Up => selectable[(position + selectable.len() - 1) % selectable.len()],
-                    KeyCode::Down => selectable[(position + 1) % selectable.len()],
-                    KeyCode::PageUp => selectable[position.saturating_sub(page_size)],
-                    KeyCode::PageDown => {
-                        selectable[position.saturating_add(page_size).min(selectable.len() - 1)]
-                    }
-                    KeyCode::Home => selectable[0],
-                    KeyCode::End => *selectable.last().unwrap(),
-                    _ => return,
-                };
-                *selected = Some(next);
+                if let Some(next) = navigate_selection(&selectable, *selected, code, page_size) {
+                    *selected = Some(next);
+                }
             }
             Some(Stage::Efforts { selected, .. }) => {
-                let position = selectable
-                    .iter()
-                    .position(|index| index == selected)
-                    .unwrap_or(0);
-                match code {
-                    KeyCode::Up => {
-                        *selected = selectable[(position + selectable.len() - 1) % selectable.len()]
-                    }
-                    KeyCode::Down => *selected = selectable[(position + 1) % selectable.len()],
-                    KeyCode::PageUp => *selected = selectable[position.saturating_sub(page_size)],
-                    KeyCode::PageDown => {
-                        *selected =
-                            selectable[position.saturating_add(page_size).min(selectable.len() - 1)]
-                    }
-                    KeyCode::Home => *selected = selectable[0],
-                    KeyCode::End => *selected = *selectable.last().unwrap(),
-                    _ => {}
+                if let Some(next) =
+                    navigate_selection(&selectable, Some(*selected), code, page_size)
+                {
+                    *selected = next;
                 }
             }
             None => {}
@@ -775,6 +750,29 @@ impl ModelPickerView {
             );
         }
     }
+}
+
+fn navigate_selection(
+    selectable: &[usize],
+    current: Option<usize>,
+    code: KeyCode,
+    page_size: usize,
+) -> Option<usize> {
+    let position = current
+        .and_then(|sel| selectable.iter().position(|&index| index == sel))
+        .unwrap_or(0);
+    let next = match code {
+        KeyCode::Up => selectable[(position + selectable.len() - 1) % selectable.len()],
+        KeyCode::Down => selectable[(position + 1) % selectable.len()],
+        KeyCode::PageUp => selectable[position.saturating_sub(page_size)],
+        KeyCode::PageDown => {
+            selectable[position.saturating_add(page_size).min(selectable.len() - 1)]
+        }
+        KeyCode::Home => selectable[0],
+        KeyCode::End => *selectable.last()?,
+        _ => return None,
+    };
+    Some(next)
 }
 
 #[cfg(test)]

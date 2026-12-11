@@ -2536,6 +2536,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures-util",
+ "serde",
  "serde_json",
  "t2code-config",
  "t2code-harness",
