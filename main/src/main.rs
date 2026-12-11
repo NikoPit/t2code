@@ -6,6 +6,7 @@ use t2code_config::Config;
 use t2code_harness::HarnessRegistry;
 use t2code_harness_antigravity::AntigravityHarness;
 use t2code_harness_codex::CodexHarness;
+use t2code_harness_hermes::HermesHarness;
 use t2code_harness_mistral_vibe::MistralVibeHarness;
 use t2code_harness_omp::OmpHarness;
 use t2code_harness_opencode::OpenCodeHarness;
@@ -33,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
         .with(AntigravityHarness::default())
         .with(OpenCodeHarness::default())
         .with(MistralVibeHarness::default())
-        .with(OmpHarness::default());
+        .with(OmpHarness::default())
+        .with(HermesHarness::default());
     t2code_tui::run(directory, harnesses, Config::load()?).await
 }
