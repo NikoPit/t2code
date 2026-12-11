@@ -19,7 +19,7 @@ pub(crate) struct QuotaView {
     open: bool,
     target_harness: Option<HarnessId>,
     scroll: usize,
-    pub(crate) refresh_requested: bool,
+    pub(crate) load_requested: bool,
 }
 
 impl QuotaView {
@@ -27,8 +27,8 @@ impl QuotaView {
         self.open
     }
 
-    pub(crate) fn request_refresh(&mut self) {
-        self.refresh_requested = true;
+    pub(crate) fn request_load(&mut self) {
+        self.load_requested = true;
     }
 
     pub(crate) fn open(&mut self, target_harness: Option<HarnessId>, app: &App) {
@@ -40,10 +40,10 @@ impl QuotaView {
                 .quotas()
                 .get(id)
                 .is_none_or(|entry| entry.state.is_none() && !entry.loading),
-            None => !app.quotas().any_loading(),
+            None => app.quotas().is_empty() && !app.quotas().any_loading(),
         };
         if needs_fetch {
-            self.request_refresh();
+            self.request_load();
         }
     }
 
@@ -63,7 +63,6 @@ impl QuotaView {
                 }
                 if key.modifiers.is_empty() {
                     match key.code {
-                        KeyCode::Char('r') => self.request_refresh(),
                         KeyCode::Up | KeyCode::Char('k') => {
                             self.scroll = self.scroll.saturating_sub(1);
                         }
@@ -107,11 +106,6 @@ impl QuotaView {
             return;
         }
         let visible_harnesses = self.visible_harnesses(harnesses);
-        let title = if visible_harnesses.len() == 1 {
-            format!(" Quota ({}) ", visible_harnesses[0].display_name)
-        } else {
-            " Quota ".to_owned()
-        };
 
         let mut lines = Vec::<Line<'static>>::new();
         let multiple = visible_harnesses.len() > 1;
@@ -188,7 +182,7 @@ impl QuotaView {
             .height
             .saturating_sub(2)
             .max(3)
-            .min((content_height + 3).min(u16::MAX as usize) as u16);
+            .min((content_height + 2).min(u16::MAX as usize) as u16);
         let dialog = Rect {
             x: area.x + area.width.saturating_sub(width) / 2,
             y: area.y + area.height.saturating_sub(height) / 2,
@@ -196,17 +190,7 @@ impl QuotaView {
             height,
         };
         frame.render_widget(Clear, dialog);
-        let hint = if app.quotas().any_loading() {
-            " refreshing...  [Esc] close "
-        } else {
-            " [r] refresh  [Esc] close "
-        };
         let block = Block::default()
-            .title(title)
-            .title_bottom(Line::from(Span::styled(
-                hint,
-                Style::default().fg(Color::DarkGray),
-            )))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(dialog);
@@ -716,7 +700,9 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(screen.contains("Quota (Test)"));
+        assert!(!screen.contains("Quota (Test)"));
+        assert!(!screen.contains("[r]"));
+        assert!(!screen.contains("[Esc]"));
         assert!(screen.contains("Plan usage"));
         assert!(screen.contains("5-hour limit"));
         assert!(screen.contains("42%"));

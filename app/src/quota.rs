@@ -52,6 +52,10 @@ impl Quotas {
         self.entries.values().any(|entry| entry.loading)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn mark_loading(&mut self, harness_ids: impl IntoIterator<Item = HarnessId>) {
         for harness_id in harness_ids {
             self.entries.entry(harness_id).or_default().loading = true;

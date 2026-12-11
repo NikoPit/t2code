@@ -434,7 +434,7 @@ async fn run_terminal(
         .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
     ui.app.load_state(&harnesses)?;
     ui.threads.models.request_refresh();
-    ui.quota.request_refresh();
+    ui.quota.request_load();
     terminal.draw(|frame| draw(frame, &mut ui))?;
     let mut input_events = EventStream::new();
     let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
@@ -471,8 +471,8 @@ where
                 harnesses,
             )));
         }
-        if ui.quota.refresh_requested && quota_load.is_none() {
-            ui.quota.refresh_requested = false;
+        if ui.quota.load_requested && quota_load.is_none() {
+            ui.quota.load_requested = false;
             ui.app
                 .mark_quotas_loading(ui.harnesses.iter().map(|descriptor| descriptor.id.clone()));
             quota_load = Some(Box::pin(load_quotas(harnesses)));
