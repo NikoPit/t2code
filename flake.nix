@@ -35,6 +35,7 @@
                 ./harness-acp
                 ./harness-antigravity
                 ./harness-codex
+                ./harness-mistral-vibe
                 ./harness-opencode
                 ./app
                 ./tui
