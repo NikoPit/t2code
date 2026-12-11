@@ -295,7 +295,9 @@ pub enum RunOutcome {
     Cancelled,
 }
 
-/// Commands sent from a [`SessionHandle`] to its backend session actor.
+/// Requests from the app to a backend's session task, sent through a [`SessionHandle`].
+///
+/// Backends receive these on the channel passed to [`SessionHandle::new`].
 pub enum SessionCommand {
     Prompt {
         input: PromptInput,
