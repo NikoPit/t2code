@@ -4,7 +4,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, Padding, Paragraph},
+    widgets::{Clear, Paragraph},
 };
 use tokio::time::Instant;
 use unicode_width::UnicodeWidthStr;
@@ -88,18 +88,11 @@ impl Toasts {
 
     pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>, quit_pending: bool) {
         let area = frame.area();
-        if area.width < 10 || area.height < 3 {
+        if area.width < 8 || area.height == 0 {
             return;
         }
-        let right_margin = u16::from(area.width >= 20);
-        let mut cursor_y = if area.height > 4 { area.y + 1 } else { area.y };
-        let max_box_width = area
-            .width
-            .saturating_sub(right_margin.saturating_mul(2))
-            .min(MAX_TOAST_WIDTH);
-        if max_box_width < 6 {
-            return;
-        }
+        let mut cursor_y = if area.height > 2 { area.y + 1 } else { area.y };
+        let max_box_width = area.width.min(MAX_TOAST_WIDTH);
 
         let entries = quit_pending
             .then_some((ToastKind::Warning, "Press Ctrl+C again to quit"))
@@ -113,58 +106,56 @@ impl Toasts {
             .take(MAX_VISIBLE_TOASTS);
 
         for (kind, message) in entries {
-            let max_text_width = max_box_width.saturating_sub(4).max(1);
+            // Layout per line: " " + "! " (or "  ") + message + padding + " │"
+            let chrome_width = 5;
+            let max_text_width = max_box_width.saturating_sub(chrome_width).max(1);
             let wrapped = wrap_toast_message(message, max_text_width);
             let text_width = wrapped
                 .iter()
                 .map(|line| UnicodeWidthStr::width(line.as_str()) as u16)
                 .max()
                 .unwrap_or(0);
-            let min_title_width = match kind {
-                ToastKind::Error => UnicodeWidthStr::width(" Error ") as u16,
-                ToastKind::Warning => 0,
-            };
-            let box_width = text_width
-                .max(min_title_width)
-                .saturating_add(4)
-                .min(max_box_width);
-            let box_height = (wrapped.len() as u16).saturating_add(2);
+            let box_width = text_width.saturating_add(chrome_width).min(max_box_width);
+            let box_height = wrapped.len() as u16;
             if cursor_y.saturating_add(box_height) > area.bottom() {
                 break;
             }
             let rect = Rect::new(
-                area.right().saturating_sub(right_margin + box_width),
+                area.right().saturating_sub(box_width),
                 cursor_y,
                 box_width,
                 box_height,
             );
             frame.render_widget(Clear, rect);
-            let (block, text_style) = match kind {
-                ToastKind::Error => (
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Red))
-                        .title(Line::from(Span::styled(
-                            " Error ",
-                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                        )))
-                        .padding(Padding::horizontal(1)),
-                    Style::default(),
-                ),
-                ToastKind::Warning => (
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Yellow))
-                        .padding(Padding::horizontal(1)),
-                    Style::default().fg(Color::Yellow),
-                ),
+            let color = match kind {
+                ToastKind::Error => Color::Red,
+                ToastKind::Warning => Color::Yellow,
             };
+            let accent_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+            let text_style = Style::default().fg(color);
             let lines = wrapped
                 .into_iter()
-                .map(|line| Line::from(Span::styled(line, text_style)))
+                .enumerate()
+                .map(|(index, line)| {
+                    let line_width = UnicodeWidthStr::width(line.as_str()) as u16;
+                    let pad = usize::from(text_width.saturating_sub(line_width));
+                    let mut spans = vec![Span::raw(" ")];
+                    if index == 0 {
+                        spans.push(Span::styled("! ", accent_style));
+                    } else {
+                        spans.push(Span::raw("  "));
+                    }
+                    spans.push(Span::styled(line, text_style));
+                    if pad > 0 {
+                        spans.push(Span::raw(" ".repeat(pad)));
+                    }
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled("│", accent_style));
+                    Line::from(spans)
+                })
                 .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
-            cursor_y = cursor_y.saturating_add(box_height);
+            frame.render_widget(Paragraph::new(Text::from(lines)), rect);
+            cursor_y = cursor_y.saturating_add(box_height + 1);
         }
     }
 }
@@ -231,10 +222,13 @@ mod tests {
             .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Press Ctrl+C again to quit"));
-        assert!(text.contains("Error"));
-        assert!(text.contains("Could not create thread."));
+        assert!(text.contains("! Press Ctrl+C again to quit │"));
+        assert!(text.contains("! Could not create thread."));
         assert!(text.contains("The worktree was kept at"));
+        assert_eq!(buffer[(79, 1)].symbol(), "│");
+        assert_eq!(buffer[(79, 1)].fg, Color::Yellow);
+        assert_eq!(buffer[(79, 3)].symbol(), "│");
+        assert_eq!(buffer[(79, 3)].fg, Color::Red);
     }
 
     #[test]
