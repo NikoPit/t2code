@@ -63,13 +63,13 @@ impl TranscriptEntry {
     }
 }
 
-/// Sort priority for threads in the thread list, from highest to lowest.
+/// Activity state of a thread. Variant order defines its sort order in the thread list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ThreadOrderPriority {
+pub enum ThreadState {
     WaitingForApproval,
     Unread,
     Running,
-    Other,
+    Idle,
 }
 
 pub struct Conversation {
@@ -150,16 +150,15 @@ impl Conversation {
         !self.thread_is_running(thread) && self.unread_threads.contains(thread)
     }
 
-    /// Returns the thread list sort priority for `thread`.
-    pub fn thread_order_priority(&self, thread: &HarnessThread) -> ThreadOrderPriority {
+    pub fn thread_state(&self, thread: &HarnessThread) -> ThreadState {
         if self.thread_is_waiting_for_approval(thread) {
-            ThreadOrderPriority::WaitingForApproval
+            ThreadState::WaitingForApproval
         } else if self.thread_has_unread_completion(thread) {
-            ThreadOrderPriority::Unread
+            ThreadState::Unread
         } else if self.thread_is_running(thread) {
-            ThreadOrderPriority::Running
+            ThreadState::Running
         } else {
-            ThreadOrderPriority::Other
+            ThreadState::Idle
         }
     }
 

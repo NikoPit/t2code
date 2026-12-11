@@ -7,7 +7,7 @@ use ratatui::{
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
-use t2code_app::{App, WorktreeMode, conversation::ThreadOrderPriority};
+use t2code_app::{App, WorktreeMode, conversation::ThreadState};
 use t2code_harness::{HarnessId, HarnessThread};
 
 use super::HarnessDescriptor;
@@ -135,13 +135,13 @@ impl ThreadListView {
                 let marker = if selected { "› " } else { "  " };
                 let initial_indent = format!("  {marker}");
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
-                let status = match conversations.thread_order_priority(thread) {
-                    ThreadOrderPriority::WaitingForApproval => {
+                let status = match conversations.thread_state(thread) {
+                    ThreadState::WaitingForApproval => {
                         Some(("(Waiting for approval)", Color::Yellow))
                     }
-                    ThreadOrderPriority::Unread => Some(("(Unread)", Color::Blue)),
-                    ThreadOrderPriority::Running => Some(("(Running)", Color::Green)),
-                    ThreadOrderPriority::Other => None,
+                    ThreadState::Unread => Some(("(Unread)", Color::Blue)),
+                    ThreadState::Running => Some(("(Running)", Color::Green)),
+                    ThreadState::Idle => None,
                 };
                 let status = status.filter(|(label, _)| {
                     areas[1].width >= prefix_width + UnicodeWidthStr::width(*label) as u16 + 2
@@ -254,7 +254,7 @@ fn thread_groups(app: &App, order: Option<&[ThreadKey]>) -> Vec<(Option<PathBuf>
     } else {
         indices.sort_by_key(|index| {
             app.conversation()
-                .thread_order_priority(&app.threads().items()[*index])
+                .thread_state(&app.threads().items()[*index])
         });
     }
     for index in indices {

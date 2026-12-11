@@ -276,7 +276,7 @@ impl crate::App {
             .map(|(_, thread)| thread)
             .chain(items)
             .collect::<Vec<_>>();
-        threads.sort_by_key(|thread| self.conversation.thread_order_priority(thread));
+        threads.sort_by_key(|thread| self.conversation.thread_state(thread));
         self.threads.items = group_threads_by_directory(threads);
     }
 
