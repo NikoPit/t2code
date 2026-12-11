@@ -1,5 +1,3 @@
-use std::cell::Cell;
-
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -53,7 +51,7 @@ pub(crate) struct ModelPickerView {
     stage: Option<Stage>,
     model_search: Search,
     effort_search: Search,
-    visible_rows: Cell<usize>,
+    visible_rows: usize,
     pub(crate) loading: bool,
     error: Option<String>,
     harness_errors: Vec<String>,
@@ -483,7 +481,7 @@ impl ModelPickerView {
         if selectable.is_empty() {
             return;
         }
-        let page_size = self.visible_rows.get().max(1);
+        let page_size = self.visible_rows.max(1);
         match self.stage.as_mut() {
             Some(Stage::Models { selected }) => {
                 if let Some(next) = navigate_selection(&selectable, *selected, code, page_size) {
@@ -621,7 +619,7 @@ impl ModelPickerView {
         ])
     }
 
-    pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>) {
+    pub(crate) fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let Some(stage) = &self.stage else { return };
         let visible = self.visible_indices();
         let (items, selected) = match *stage {
@@ -668,8 +666,7 @@ impl ModelPickerView {
         };
         let area = frame.area();
         let width = area.width.min(76);
-        let search = self.search();
-        let show_search = search.active;
+        let show_search = self.search().active;
         let show_harness_errors =
             !self.loading && self.error.is_none() && !self.harness_errors.is_empty();
         let height = area.height.min(
@@ -694,7 +691,7 @@ impl ModelPickerView {
             Constraint::Length(u16::from(show_search)),
         ])
         .split(inner);
-        self.visible_rows.set(areas[0].height as usize);
+        self.visible_rows = areas[0].height as usize;
         if show_harness_errors {
             let notice = self.harness_errors.join("; ");
             frame.render_widget(
@@ -703,13 +700,13 @@ impl ModelPickerView {
             );
         }
         if show_search {
-            let query = format!("/{}", search.query);
+            let query = format!("/{}", self.search().query);
             let offset = query
                 .width()
                 .saturating_sub(areas[2].width.saturating_sub(1) as usize)
                 .min(u16::MAX as usize) as u16;
             frame.render_widget(Paragraph::new(query.as_str()).scroll((0, offset)), areas[2]);
-            if search.active && areas[2].width > 0 && areas[2].height > 0 {
+            if areas[2].width > 0 && areas[2].height > 0 {
                 let cursor = query
                     .width()
                     .saturating_sub(offset as usize)
@@ -953,7 +950,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         assert!(ui.threads.models.is_open());
-        assert!(render(&ui, 100, 14).contains("Test Test model"));
+        assert!(render(&mut ui, 100, 14).contains("Test Test model"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(!ui.threads.models.is_open());
@@ -961,16 +958,16 @@ mod tests {
             ui.app.focused_model_settings().model.as_deref(),
             Some("test-model")
         );
-        assert!(render(&ui, 100, 14).contains("Test Test model low"));
+        assert!(render(&mut ui, 100, 14).contains("Test Test model low"));
     }
 
     #[tokio::test]
     async fn new_thread_picker_allows_selecting_models_from_all_harnesses() {
         let (codex, antigravity, harnesses, mut ui) = multi_harness_setup();
-        assert!(render(&ui, 100, 14).contains("Codex GPT-5 low [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Codex GPT-5 low [m]"));
 
         dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
-        let text = render(&ui, 100, 14);
+        let text = render(&mut ui, 100, 14);
         assert!(text.contains("Codex GPT-5"));
         assert!(text.contains("Codex GPT-5 Mini"));
         assert!(text.contains("Antigravity Gemini 3 Pro"));
@@ -990,14 +987,14 @@ mod tests {
             ui.app.new_thread_settings().model.as_deref(),
             Some("gemini-3-pro")
         );
-        assert!(render(&ui, 100, 14).contains("Antigravity Gemini 3 Pro high [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Antigravity Gemini 3 Pro high [m]"));
 
         // Creating a new thread dispatches to Antigravity, not Codex
         dispatch(&mut ui, key(KeyCode::Char('n')), &harnesses).await;
         assert_eq!(ui.screen, Screen::Conversation);
         assert!(codex.created_settings.lock().unwrap().is_empty());
         assert_eq!(antigravity.created_settings.lock().unwrap().len(), 1);
-        assert!(render(&ui, 100, 14).contains("Antigravity Gemini 3 Pro high"));
+        assert!(render(&mut ui, 100, 14).contains("Antigravity Gemini 3 Pro high"));
     }
 
     #[tokio::test]
@@ -1038,7 +1035,7 @@ mod tests {
 
         // Render and verify Codex models are visible AND styled DarkGray (greyed out)
         let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
         let rows = (0..14)
             .map(|y| {
@@ -1117,7 +1114,7 @@ mod tests {
             ui.app.focused_model_settings().model.as_deref(),
             Some("gemini-3-flash")
         );
-        assert!(render(&ui, 100, 14).contains("Antigravity Gemini 3 Flash low"));
+        assert!(render(&mut ui, 100, 14).contains("Antigravity Gemini 3 Flash low"));
 
         // Returning to Threads screen re-enables models from all harnesses for new threads
         dispatch(&mut ui, key(KeyCode::Left), &harnesses).await;
@@ -1125,7 +1122,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
         assert!(ui.threads.models.is_model_enabled(0));
         assert!(ui.threads.models.is_model_enabled(2));
-        terminal.draw(|frame| crate::draw(frame, &ui)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
         let rows = (0..14)
             .map(|y| {
@@ -1165,7 +1162,7 @@ mod tests {
             &mut ui.app,
         );
         dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
-        let text = render(&ui, 100, 14);
+        let text = render(&mut ui, 100, 14);
         assert!(text.contains("Codex GPT-5"));
         assert!(text.contains("Antigravity: Authentication required"));
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
@@ -1177,7 +1174,7 @@ mod tests {
         );
     }
 
-    fn render(ui: &Tui, width: u16, height: u16) -> String {
+    fn render(ui: &mut Tui, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| crate::draw(frame, ui)).unwrap();
         terminal
@@ -1189,7 +1186,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_selection_style(ui: &Tui) {
+    fn assert_selection_style(ui: &mut Tui) {
         let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
         terminal.draw(|frame| crate::draw(frame, ui)).unwrap();
         let cells = &terminal.backend().buffer().content;
@@ -1204,29 +1201,29 @@ mod tests {
     async fn model_and_effort_picker_updates_footer_and_creates_with_that_selection() {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
-        assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Test Test model low [m]"));
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
-        let text = render(&ui, 100, 14);
+        let text = render(&mut ui, 100, 14);
         assert!(!text.contains("Choose a model"));
         assert!(!text.contains("Enter Confirm"));
         assert!(text.contains("[m]"));
         assert!(text.contains("Test Test model"));
         assert!(text.contains("Test Other model"));
-        assert_selection_style(&ui);
+        assert_selection_style(&mut ui);
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        let text = render(&ui, 100, 14);
+        let text = render(&mut ui, 100, 14);
         assert!(!text.contains("reasoning effort"));
         assert!(!text.contains("Enter Confirm"));
         assert!(text.contains("› medium"));
         assert!(text.contains("medium  medium reasoning"));
         assert!(text.contains("high    high reasoning"));
         assert!(text.contains("Test Test model low [m]"));
-        assert_selection_style(&ui);
+        assert_selection_style(&mut ui);
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(!ui.threads.models.is_open());
-        assert!(render(&ui, 100, 14).contains("Test Other model high [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Test Other model high [m]"));
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert_eq!(ui.screen, Screen::Conversation);
@@ -1277,7 +1274,7 @@ mod tests {
         assert!(ui.threads.models.is_open());
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
-        assert!(render(&ui, 100, 14).contains("Test Other model"));
+        assert!(render(&mut ui, 100, 14).contains("Test Other model"));
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(!ui.threads.models.is_open());
         assert_eq!(*ui.app.new_thread_settings(), previous);
@@ -1295,7 +1292,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert!(harness.created_settings.lock().unwrap().is_empty());
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
-        assert!(render(&ui, 100, 14).contains("Loading models..."));
+        assert!(render(&mut ui, 100, 14).contains("Loading models..."));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         ui.threads.models.apply_catalogs(
             vec![HarnessCatalogResult {
@@ -1305,7 +1302,7 @@ mod tests {
             }],
             &mut ui.app,
         );
-        let text = render(&ui, 100, 14);
+        let text = render(&mut ui, 100, 14);
         assert!(text.contains("catalog unavailable"));
         assert!(!text.contains("r Retry"));
         dispatch(&mut ui, key(KeyCode::Char('r')), &harness).await;
@@ -1321,7 +1318,7 @@ mod tests {
             }],
             &mut ui.app,
         );
-        assert!(render(&ui, 100, 14).contains("Test Test model low [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Test Test model low [m]"));
     }
 
     #[tokio::test]
@@ -1335,13 +1332,13 @@ mod tests {
         }
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         dispatch(&mut ui, key(KeyCode::End), &harness).await;
-        assert!(render(&ui, 100, 12).contains("› Test Model 099"));
+        assert!(render(&mut ui, 100, 12).contains("› Test Model 099"));
         for size in [(0, 0), (1, 1), (12, 4), (24, 8)] {
-            render(&ui, size.0, size.1);
+            render(&mut ui, size.0, size.1);
         }
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         for size in [(0, 0), (1, 1), (12, 4), (24, 8)] {
-            render(&ui, size.0, size.1);
+            render(&mut ui, size.0, size.1);
         }
     }
 
@@ -1490,7 +1487,7 @@ mod tests {
             ui.threads.models.models.push(entry);
         }
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
-        render(&ui, 100, 8);
+        render(&mut ui, 100, 8);
         for down in [key(KeyCode::PageDown), control_key('f')] {
             dispatch(&mut ui, key(KeyCode::Home), &harness).await;
             dispatch(&mut ui, down, &harness).await;
@@ -1549,7 +1546,7 @@ mod tests {
                 "query: {query}"
             );
             if expected == [1] {
-                assert!(render(&ui, 100, 14).contains("› Codex Other model"));
+                assert!(render(&mut ui, 100, 14).contains("› Codex Other model"));
             }
             dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         }
@@ -1561,7 +1558,7 @@ mod tests {
         ));
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
-        assert!(render(&ui, 100, 14).contains("/codex other"));
+        assert!(render(&mut ui, 100, 14).contains("/codex other"));
     }
 
     #[tokio::test]
@@ -1587,7 +1584,7 @@ mod tests {
             );
             dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         }
-        assert!(render(&ui, 100, 14).contains("High quality reasoning"));
+        assert!(render(&mut ui, 100, 14).contains("High quality reasoning"));
     }
 
     #[tokio::test]
@@ -1597,7 +1594,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         type_query(&mut ui, "OTHER", &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
-        let text = render(&ui, 100, 14);
+        let text = render(&mut ui, 100, 14);
         assert!(text.contains("› Test Other model"));
         assert!(text.contains("/OTHER"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
@@ -1607,11 +1604,11 @@ mod tests {
         ));
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
-        assert!(render(&ui, 100, 14).contains("/OTHER"));
+        assert!(render(&mut ui, 100, 14).contains("/OTHER"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         type_query(&mut ui, "HIGH", &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
-        assert!(render(&ui, 100, 14).contains("› high    high reasoning"));
+        assert!(render(&mut ui, 100, 14).contains("› high    high reasoning"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(!ui.threads.models.is_open());
         assert_eq!(
@@ -1630,9 +1627,9 @@ mod tests {
         let previous = ui.app.new_thread_settings().clone();
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         type_query(&mut ui, "q", &harness).await;
-        assert!(render(&ui, 100, 14).contains("No matches"));
+        assert!(render(&mut ui, 100, 14).contains("No matches"));
         for size in [(0, 0), (1, 1), (12, 4), (24, 8)] {
-            render(&ui, size.0, size.1);
+            render(&mut ui, size.0, size.1);
         }
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(ui.threads.models.is_open());

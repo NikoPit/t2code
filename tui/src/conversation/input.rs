@@ -153,10 +153,10 @@ impl Tui {
                     if let Some(url) = self.conversation.link_at(mouse.column, mouse.row) {
                         let _ = open::that(url);
                     } else {
-                        self.conversation.selection.get_mut().mouse(mouse);
+                        self.conversation.selection.mouse(mouse);
                     }
                 }
-                _ => self.conversation.selection.get_mut().mouse(mouse),
+                _ => self.conversation.selection.mouse(mouse),
             },
             Event::Paste(text)
                 if self
@@ -170,7 +170,7 @@ impl Tui {
                 if text.is_empty() {
                     self.paste_image(true);
                 } else {
-                    self.conversation.input.get_mut().insert_str(text);
+                    self.conversation.input.insert_str(text);
                     self.paste_image(false);
                 }
             }
@@ -183,8 +183,8 @@ impl Tui {
         key: KeyEvent,
         harnesses: &(impl HarnessSet + ?Sized),
     ) {
-        if key.code == KeyCode::Esc && self.conversation.selection.borrow().active() {
-            self.conversation.selection.get_mut().clear();
+        if key.code == KeyCode::Esc && self.conversation.selection.active() {
+            self.conversation.selection.clear();
             return;
         }
         if key.code == KeyCode::Esc {
@@ -218,7 +218,6 @@ impl Tui {
             && self
                 .conversation
                 .input
-                .borrow()
                 .lines()
                 .iter()
                 .all(|line| line.is_empty())
@@ -239,7 +238,7 @@ impl Tui {
             return;
         }
 
-        let input = self.conversation.input.borrow().lines().join("\n");
+        let input = self.conversation.input.lines().join("\n");
         let suggestions = super::commands::suggestions(&input).collect::<Vec<_>>();
         if !suggestions.is_empty() && key.modifiers.is_empty() {
             match key.code {
@@ -279,7 +278,7 @@ impl Tui {
 
         if key.code == KeyCode::Enter {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
-                self.conversation.input.get_mut().insert_newline();
+                self.conversation.input.insert_newline();
             } else {
                 self.submit_prompt(harnesses).await;
             }
@@ -290,7 +289,6 @@ impl Tui {
             && self
                 .conversation
                 .input
-                .borrow()
                 .lines()
                 .iter()
                 .all(|line| line.is_empty())
@@ -307,7 +305,7 @@ impl Tui {
         if !self.handle_history_scroll_key(key.code)
             && !self.handle_vertical_history_scroll_key(key.code)
         {
-            self.conversation.input.get_mut().input(key);
+            self.conversation.input.input(key);
         }
     }
 
@@ -315,7 +313,6 @@ impl Tui {
         if self
             .conversation
             .input
-            .get_mut()
             .lines()
             .iter()
             .any(|line| !line.is_empty())
@@ -374,7 +371,7 @@ impl Tui {
     }
 
     async fn submit_prompt(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
-        let prompt = self.conversation.input.get_mut().lines().join("\n");
+        let prompt = self.conversation.input.lines().join("\n");
         if let Some(command) = super::commands::parse(&prompt) {
             match command {
                 super::commands::Command::Model => {
@@ -470,14 +467,14 @@ pub(super) fn is_image_paste_key(code: KeyCode, modifiers: KeyModifiers) -> bool
 
 impl ConversationView {
     pub(super) fn clear_prompt(&mut self) {
-        self.selection.get_mut().clear();
-        *self.input.get_mut() = prompt_editor();
-        *self.input_area.get_mut() = None;
+        self.selection.clear();
+        self.input = prompt_editor();
+        self.input_area = None;
         self.pending_images.clear();
         self.pending_image_previews.clear();
         self.pending_image_preview_indices.clear();
-        self.pending_image_preview_areas.borrow_mut().clear();
-        self.history_scroll.set(0);
+        self.pending_image_preview_areas.clear();
+        self.history_scroll = 0;
     }
 
     pub(crate) fn add_pasted_image(&mut self, image: PromptImage, preview: Option<Protocol>) {
@@ -507,7 +504,7 @@ impl ConversationView {
                 *index -= 1;
             }
         }
-        self.pending_image_preview_areas.borrow_mut().clear();
+        self.pending_image_preview_areas.clear();
         true
     }
 
@@ -521,7 +518,6 @@ impl ConversationView {
     pub(super) fn remove_pending_image_at(&mut self, x: u16, y: u16) -> bool {
         let image_index = self
             .pending_image_preview_areas
-            .borrow()
             .iter()
             .find(|(area, _)| area.contains(ratatui::layout::Position { x, y }))
             .map(|(_, image_index)| *image_index);
@@ -529,20 +525,18 @@ impl ConversationView {
     }
 
     pub(super) fn set_input_text(&mut self, text: &str) {
-        *self.input.get_mut() = prompt_editor();
-        self.input.get_mut().insert_str(text);
+        self.input = prompt_editor();
+        self.input.insert_str(text);
     }
 
     pub(super) fn scroll_history_lines(&mut self, lines: i16) {
-        if self.selection.borrow().active() {
-            self.selection.get_mut().scroll_lines(lines);
+        if self.selection.active() {
+            self.selection.scroll_lines(lines);
             return;
         }
-        self.history_scroll.set(
-            self.history_scroll
-                .get()
-                .saturating_add_signed(isize::from(lines)),
-        );
+        self.history_scroll = self
+            .history_scroll
+            .saturating_add_signed(isize::from(lines));
     }
 }
 
