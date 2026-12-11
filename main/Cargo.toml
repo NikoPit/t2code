@@ -12,6 +12,7 @@ t2code-harness.workspace = true
 t2code-harness-antigravity.workspace = true
 t2code-harness-codex.workspace = true
 t2code-harness-mistral-vibe.workspace = true
+t2code-harness-omp.workspace = true
 t2code-harness-opencode.workspace = true
 t2code-tui.workspace = true
 tokio.workspace = true
