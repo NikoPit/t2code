@@ -2214,6 +2214,8 @@ mod tests {
                 .submit_prompt("first".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap()
+                .entry_id()
+                .is_some()
         );
         ui.conversation.input.insert_str("next prompt");
         ui.conversation.history_scroll = 5;

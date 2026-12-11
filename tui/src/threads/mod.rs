@@ -787,6 +787,8 @@ mod tests {
                 .submit_prompt("work".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap()
+                .entry_id()
+                .is_some()
         );
         ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Succeeded)));
 
@@ -797,6 +799,8 @@ mod tests {
                 .submit_prompt("work".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap()
+                .entry_id()
+                .is_some()
         );
         let running_session = ui.app.conversation().focused_id().unwrap();
 
@@ -807,6 +811,8 @@ mod tests {
                 .submit_prompt("work".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap()
+                .entry_id()
+                .is_some()
         );
         ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),

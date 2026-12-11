@@ -1,7 +1,7 @@
 use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
 use t2code_harness::{AgentStatus, ApprovalDecision, HarnessSet, PromptImage, RunEvent};
 
-use super::{RunUpdate, SessionId};
+use super::{PromptSubmission, RunUpdate, SessionId};
 use crate::App;
 
 impl App {
@@ -95,8 +95,7 @@ impl App {
         self.apply_run_update(Some(event));
     }
 
-    /// Returns `Ok(true)` when the prompt was accepted for dispatch, `Ok(false)` when nothing was
-    /// submitted (no open thread or empty input), or `Err` when dispatch failed before starting.
+    /// Submits a prompt or queues a follow-up for the focused conversation.
     ///
     /// Follow-ups stay pending until the run reports that the backend accepted them.
     pub async fn submit_prompt(
@@ -104,9 +103,9 @@ impl App {
         prompt: String,
         images: Vec<PromptImage>,
         harnesses: &(impl HarnessSet + ?Sized),
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<PromptSubmission> {
         let Some(session) = self.conversation.focused_session() else {
-            return Ok(false);
+            return Ok(PromptSubmission::Ignored);
         };
         let working_dir = session
             .current_thread
@@ -122,14 +121,14 @@ impl App {
             .conversation
             .focused_session_mut()
             .expect("focused session remains available");
-        let accepted = session
+        let submission = session
             .submit_prompt(working_dir, prompt, images, harness)
             .await?;
-        if accepted {
+        if submission.entry_id().is_some() {
             self.threads.upsert_session_thread(session);
             self.conversation.mark_focused_completion_seen();
         }
-        Ok(accepted)
+        Ok(submission)
     }
 
     pub async fn respond_to_approval(

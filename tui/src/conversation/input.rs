@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
-use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage, TranscriptMessageId};
+use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage};
 
 use super::super::{Screen, Tui};
 use super::{ConversationView, PendingImage};
@@ -411,46 +411,25 @@ impl Tui {
             .conversation()
             .focused_id()
             .expect("thread is open");
-        let session = self
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open");
-        let is_follow_up = session.active_run.is_some();
-        let transcript_len = session.transcript.len();
         match self.app.submit_prompt(prompt, images, harnesses).await {
-            Ok(true) => {
-                let image_entry_id = if is_follow_up {
-                    self.app
-                        .conversation()
-                        .focused_session()
-                        .and_then(|session| session.pending_follow_ups.last())
-                        .map(|follow_up| {
-                            TranscriptMessageId::from(format!("accepted-{}", follow_up.id))
-                        })
+            Ok(submission) => {
+                if let Some(image_entry_id) = submission.into_entry_id() {
+                    let previews = pending_images
+                        .into_iter()
+                        .filter_map(|item| item.preview)
+                        .collect::<Vec<_>>();
+                    if !previews.is_empty() {
+                        self.conversation
+                            .sent_image_previews
+                            .entry(session_id)
+                            .or_default()
+                            .insert(image_entry_id, previews);
+                    }
+                    self.conversation.invalidate_transcript_cache();
+                    self.conversation.clear_prompt();
                 } else {
-                    Some(TranscriptMessageId::from(format!(
-                        "local-user-{transcript_len}"
-                    )))
-                };
-                let previews = pending_images
-                    .into_iter()
-                    .filter_map(|item| item.preview)
-                    .collect::<Vec<_>>();
-                if let Some(image_entry_id) = image_entry_id
-                    && !previews.is_empty()
-                {
-                    self.conversation
-                        .sent_image_previews
-                        .entry(session_id)
-                        .or_default()
-                        .insert(image_entry_id, previews);
+                    self.conversation.pending_images = pending_images;
                 }
-                self.conversation.invalidate_transcript_cache();
-                self.conversation.clear_prompt();
-            }
-            Ok(false) => {
-                self.conversation.pending_images = pending_images;
             }
             Err(error) => {
                 self.conversation.pending_images = pending_images;

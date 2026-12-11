@@ -17,6 +17,41 @@ pub struct RunUpdate {
     pub event: Option<RunEvent>,
 }
 
+/// Outcome of submitting a prompt to the focused conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptSubmission {
+    /// No thread was open, or the prompt had neither text nor images.
+    Ignored,
+    /// Started a new run and appended the user message under `entry_id`.
+    Started { entry_id: TranscriptMessageId },
+    /// Recorded the user message under `entry_id`, but starting the run failed and logged an error
+    /// to the transcript.
+    StartFailed { entry_id: TranscriptMessageId },
+    /// Queued a follow-up on the active run; once accepted it appears under `entry_id`.
+    QueuedFollowUp { entry_id: TranscriptMessageId },
+}
+
+impl PromptSubmission {
+    /// Returns the transcript entry ID for submissions that were recorded or queued.
+    pub fn entry_id(&self) -> Option<&TranscriptMessageId> {
+        match self {
+            Self::Ignored => None,
+            Self::Started { entry_id }
+            | Self::StartFailed { entry_id }
+            | Self::QueuedFollowUp { entry_id } => Some(entry_id),
+        }
+    }
+
+    pub fn into_entry_id(self) -> Option<TranscriptMessageId> {
+        match self {
+            Self::Ignored => None,
+            Self::Started { entry_id }
+            | Self::StartFailed { entry_id }
+            | Self::QueuedFollowUp { entry_id } => Some(entry_id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
     pub id: TranscriptMessageId,
@@ -365,21 +400,23 @@ mod tests {
     async fn prompts_append_to_the_selected_persistent_thread() {
         let harness = TestHarness::default();
         let mut app = conversation_app();
-        assert!(
+        assert!(matches!(
             app.submit_prompt("first prompt".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            PromptSubmission::Started { .. }
+        ));
         app.apply_run_event(RunEvent::AssistantMessage {
             item_id: "item-0".into(),
             text: "first answer".to_owned(),
         });
         app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
-        assert!(
+        assert!(matches!(
             app.submit_prompt("second prompt".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            PromptSubmission::Started { .. }
+        ));
         assert_eq!(
             app.conversation
                 .focused_session()
@@ -447,11 +484,12 @@ mod tests {
         let mut thread = test_thread();
         thread.working_dir = Some(thread_working_dir.clone());
         app.conversation.open(thread, Vec::new());
-        assert!(
+        assert!(matches!(
             app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            PromptSubmission::Started { .. }
+        ));
 
         assert_eq!(
             &*harness.started_working_dirs.lock().unwrap(),
@@ -487,11 +525,12 @@ mod tests {
             request.id
         });
 
-        assert!(
-            app.submit_prompt("  check this result  ".to_owned(), vec![image], &harness,)
+        assert!(matches!(
+            app.submit_prompt("  check this result  ".to_owned(), vec![image], &harness)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            PromptSubmission::QueuedFollowUp { .. }
+        ));
         assert!(
             app.conversation
                 .focused_session()
@@ -586,11 +625,12 @@ mod tests {
             request.id
         });
 
-        assert!(
+        assert!(matches!(
             app.submit_prompt("please continue".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            PromptSubmission::QueuedFollowUp { .. }
+        ));
         let id = backend.await.unwrap();
         assert_eq!(
             app.conversation
@@ -969,18 +1009,20 @@ mod tests {
     async fn prompt_submission_rejects_missing_threads_empty_text_and_overlapping_runs() {
         let harness = TestHarness::default();
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
-        assert!(
-            !app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
+        assert_eq!(
+            app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
+                .unwrap(),
+            PromptSubmission::Ignored
         );
         assert!(app.conversation.focused_session().is_none());
 
         app.conversation.open(test_thread(), Vec::new());
-        assert!(
-            !app.submit_prompt(" \n ".to_owned(), Vec::new(), &harness)
+        assert_eq!(
+            app.submit_prompt(" \n ".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
+                .unwrap(),
+            PromptSubmission::Ignored
         );
         assert!(
             app.conversation
@@ -991,11 +1033,12 @@ mod tests {
         );
         assert!(harness.started_prompts.lock().unwrap().is_empty());
 
-        assert!(
+        assert!(matches!(
             app.submit_prompt("  hello\nworld  ".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            PromptSubmission::Started { .. }
+        ));
         assert!(
             app.submit_prompt("second".to_owned(), Vec::new(), &harness)
                 .await
@@ -1125,11 +1168,12 @@ mod tests {
             ],
         );
 
-        assert!(
+        assert!(matches!(
             app.submit_prompt("Turn 1".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            PromptSubmission::Started { .. }
+        ));
         app.apply_run_event(RunEvent::AssistantTextDelta {
             item_id: "assistant-1".into(),
             delta: "First ".to_owned(),
@@ -1140,11 +1184,12 @@ mod tests {
         });
         app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
 
-        assert!(
+        assert!(matches!(
             app.submit_prompt("Turn 2".to_owned(), Vec::new(), &harness)
                 .await
-                .unwrap()
-        );
+                .unwrap(),
+            PromptSubmission::Started { .. }
+        ));
         app.apply_run_event(RunEvent::AssistantTextDelta {
             item_id: "assistant-1".into(),
             delta: "Second reply".to_owned(),
@@ -1163,5 +1208,89 @@ mod tests {
         assert_eq!(transcript[3].primary_text(), "First reply");
         assert_eq!(transcript[4].primary_text(), "Turn 2");
         assert_eq!(transcript[5].primary_text(), "Second reply");
+    }
+
+    #[tokio::test]
+    async fn start_failure_returns_start_failed_and_appends_error_to_transcript() {
+        struct StartFailingHarness(TestHarness);
+
+        #[async_trait::async_trait]
+        impl t2code_harness::Harness for StartFailingHarness {
+            fn id(&self) -> &'static str {
+                self.0.id()
+            }
+
+            fn display_name(&self) -> &'static str {
+                self.0.display_name()
+            }
+
+            async fn list_threads(
+                &self,
+                working_dir: &std::path::Path,
+            ) -> anyhow::Result<Vec<HarnessThread>> {
+                self.0.list_threads(working_dir).await
+            }
+
+            async fn create_thread(
+                &self,
+                working_dir: &std::path::Path,
+                settings: &t2code_harness::ModelSettings,
+            ) -> anyhow::Result<HarnessThread> {
+                self.0.create_thread(working_dir, settings).await
+            }
+
+            async fn delete_thread(
+                &self,
+                working_dir: &std::path::Path,
+                thread_id: &str,
+            ) -> anyhow::Result<()> {
+                self.0.delete_thread(working_dir, thread_id).await
+            }
+
+            async fn load_thread(
+                &self,
+                working_dir: &std::path::Path,
+                thread_id: &str,
+            ) -> anyhow::Result<Vec<ThreadMessage>> {
+                self.0.load_thread(working_dir, thread_id).await
+            }
+
+            async fn list_models(
+                &self,
+                working_dir: &std::path::Path,
+            ) -> anyhow::Result<t2code_harness::ModelCatalog> {
+                self.0.list_models(working_dir).await
+            }
+
+            async fn start(
+                &self,
+                _request: t2code_harness::RunRequest,
+            ) -> anyhow::Result<RunHandle> {
+                Err(anyhow::anyhow!("start failed"))
+            }
+        }
+
+        let harness = StartFailingHarness(TestHarness::default());
+        let mut app = conversation_app();
+        let submission = app
+            .submit_prompt("hello".to_owned(), Vec::new(), &harness)
+            .await
+            .unwrap();
+        let PromptSubmission::StartFailed { entry_id } = submission else {
+            panic!("expected StartFailed, got {submission:?}");
+        };
+
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(session.active_run.is_none());
+        assert!(session.status.is_none());
+        assert_eq!(session.transcript.len(), 2);
+        assert_eq!(session.transcript[0].id, entry_id);
+        assert_eq!(session.transcript[0].primary_text(), "hello");
+        assert_eq!(
+            session.transcript[1].content,
+            TranscriptContent::Error {
+                text: "start failed".to_owned(),
+            }
+        );
     }
 }

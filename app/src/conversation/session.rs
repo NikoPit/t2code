@@ -8,7 +8,9 @@ use t2code_harness::{
     PromptImage, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
 };
 
-use super::{PendingFollowUp, TranscriptContent, TranscriptEntry, TranscriptMessageId};
+use super::{
+    PendingFollowUp, PromptSubmission, TranscriptContent, TranscriptEntry, TranscriptMessageId,
+};
 
 pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
@@ -259,14 +261,14 @@ impl ThreadSession {
         prompt: String,
         images: Vec<PromptImage>,
         harness: &dyn Harness,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<PromptSubmission> {
         if self.current_thread.is_none() {
-            return Ok(false);
+            return Ok(PromptSubmission::Ignored);
         }
 
         let prompt = prompt.trim().to_owned();
         if prompt.is_empty() && images.is_empty() {
-            return Ok(false);
+            return Ok(PromptSubmission::Ignored);
         }
 
         if self.active_run.is_some() {
@@ -275,19 +277,20 @@ impl ThreadSession {
             }
 
             let Some(run) = self.active_run.as_ref() else {
-                return Ok(false);
+                return Ok(PromptSubmission::Ignored);
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
             let id = format!("local-follow-up-{}", self.next_follow_up_id);
             match run.queue_follow_up(id.clone(), prompt.clone(), images.clone()) {
                 Ok(()) => {
+                    let entry_id = TranscriptMessageId::from(format!("accepted-{id}"));
                     self.pending_follow_ups.push(PendingFollowUp {
                         id,
                         text: prompt,
                         images: images.clone(),
                         error: None,
                     });
-                    return Ok(true);
+                    return Ok(PromptSubmission::QueuedFollowUp { entry_id });
                 }
                 Err(error) => {
                     anyhow::bail!("Could not queue follow-up: {error}");
@@ -302,8 +305,9 @@ impl ThreadSession {
         {
             thread.preview = prompt.lines().next().unwrap_or_default().to_owned();
         }
+        let entry_id = TranscriptMessageId::from(format!("local-user-{}", self.transcript.len()));
         self.transcript.push(TranscriptEntry {
-            id: format!("local-user-{}", self.transcript.len()).into(),
+            id: entry_id.clone(),
             content: TranscriptContent::User {
                 text: prompt.clone(),
                 images: images.clone(),
@@ -327,7 +331,10 @@ impl ThreadSession {
             })
             .await
         {
-            Ok(run) => self.active_run = Some(run),
+            Ok(run) => {
+                self.active_run = Some(run);
+                Ok(PromptSubmission::Started { entry_id })
+            }
             Err(error) => {
                 self.status = None;
                 self.push_local_entry(
@@ -336,8 +343,8 @@ impl ThreadSession {
                         text: error.to_string(),
                     },
                 );
+                Ok(PromptSubmission::StartFailed { entry_id })
             }
         }
-        Ok(true)
     }
 }

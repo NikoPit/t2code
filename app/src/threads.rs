@@ -560,6 +560,8 @@ mod tests {
                 app.submit_prompt("work".to_owned(), Vec::new(), &harness)
                     .await
                     .unwrap()
+                    .entry_id()
+                    .is_some()
             );
             assert_eq!(
                 harness.created_settings.lock().unwrap().as_slice(),
@@ -587,6 +589,8 @@ mod tests {
             app.submit_prompt("work".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap()
+                .entry_id()
+                .is_some()
         );
         assert_eq!(
             harness.started_working_dirs.lock().unwrap().as_slice(),
@@ -691,6 +695,8 @@ mod tests {
             )
             .await
             .unwrap()
+            .entry_id()
+            .is_some()
         );
         assert_eq!(app.threads.items[0].preview, "first message");
         for _ in 0..2 {
@@ -1064,6 +1070,8 @@ mod tests {
             app.submit_prompt("hi agy".to_owned(), Vec::new(), &harnesses)
                 .await
                 .unwrap()
+                .entry_id()
+                .is_some()
         );
         assert_eq!(*antigravity.started_threads.lock().unwrap(), ["agy-new"]);
         assert!(codex.started_threads.lock().unwrap().is_empty());
@@ -1195,6 +1203,8 @@ mod tests {
                 app.submit_prompt("work".to_owned(), Vec::new(), &harness)
                     .await
                     .unwrap()
+                    .entry_id()
+                    .is_some()
             );
             app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
         }
@@ -1204,6 +1214,8 @@ mod tests {
                 app.submit_prompt("work".to_owned(), Vec::new(), &harness)
                     .await
                     .unwrap()
+                    .entry_id()
+                    .is_some()
             );
         }
         app.conversation
@@ -1212,6 +1224,8 @@ mod tests {
             app.submit_prompt("work".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap()
+                .entry_id()
+                .is_some()
         );
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
