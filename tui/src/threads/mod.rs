@@ -332,16 +332,16 @@ fn displayed_threads<'a>(
 
 fn overflow_line(overflow: usize, show_all: bool) -> Line<'static> {
     let muted = Style::default().fg(Color::DarkGray);
-    let (text, action) = if show_all {
-        (String::new(), " show less")
+    let label = if show_all {
+        "Show fewer".to_owned()
     } else {
         let noun = if overflow == 1 { "thread" } else { "threads" };
-        (format!("+ {overflow} more {noun} "), " show all")
+        format!("+ {overflow} more {noun}")
     };
     Line::from(vec![
-        Span::styled(format!("    {text}("), muted),
+        Span::styled(format!("    {label} ["), muted),
         Span::styled("a", muted.add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{action})"), muted),
+        Span::styled("]", muted),
     ])
 }
 
@@ -940,7 +940,7 @@ mod tests {
         assert!(!text.iter().any(|line| line.ends_with("Thread 5")));
         assert!(!text.iter().any(|line| line.ends_with("Thread 6")));
         assert!(text.iter().any(|line| line.ends_with("Thread 7")));
-        assert!(text.contains(&"    + 2 more threads (a show all)".to_owned()));
+        assert!(text.contains(&"    + 2 more threads [a]".to_owned()));
         assert!(text.iter().any(|line| line.ends_with("Other")));
 
         for _ in 0..10 {
@@ -958,7 +958,7 @@ mod tests {
         let text = screen_text(&mut ui, 60, 20);
         assert!(text.iter().any(|line| line.ends_with("Thread 5")));
         assert!(text.iter().any(|line| line.ends_with("Thread 6")));
-        assert!(text.contains(&"    (a show less)".to_owned()));
+        assert!(text.contains(&"    Show fewer [a]".to_owned()));
         assert!(!text.iter().any(|line| line.contains("more threads")));
         for _ in 0..10 {
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
@@ -967,9 +967,7 @@ mod tests {
 
         dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "other");
-        assert!(
-            screen_text(&mut ui, 60, 20).contains(&"    + 2 more threads (a show all)".to_owned())
-        );
+        assert!(screen_text(&mut ui, 60, 20).contains(&"    + 2 more threads [a]".to_owned()));
     }
 
     #[test]
@@ -985,7 +983,7 @@ mod tests {
         threads_mut(&mut ui.app).items = numbered_threads(8, &std::env::temp_dir());
         let text = screen_text(&mut ui, 60, 16);
         assert!(text.iter().any(|line| line.ends_with("Thread 7")));
-        assert!(!text.iter().any(|line| line.contains("(a show")));
+        assert!(!text.iter().any(|line| line.contains("[a]")));
     }
 
     #[test]
@@ -997,7 +995,7 @@ mod tests {
         );
         threads_mut(&mut ui.app).items = numbered_threads(6, &std::env::temp_dir());
         let text = screen_text(&mut ui, 60, 16);
-        assert!(text.contains(&"    + 1 more thread (a show all)".to_owned()));
+        assert!(text.contains(&"    + 1 more thread [a]".to_owned()));
     }
 
     #[test]
