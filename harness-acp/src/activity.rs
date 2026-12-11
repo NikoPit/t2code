@@ -78,65 +78,89 @@ pub(crate) fn tool_call_activities(
         })
         .collect::<Vec<_>>();
     if !diffs.is_empty() {
-        return diffs
-            .into_iter()
-            .map(|diff| {
-                let path = diff.path.display().to_string();
-                let id = format!("{}:file:{path}", tool_call.tool_call_id).into();
-                let kind = diff_change_kind(diff, tool_call.kind);
-                let change = FileChange {
-                    path,
-                    kind,
-                    diff: format_diff(diff),
-                };
-                (
-                    id,
-                    AgentActivity {
-                        status,
-                        kind: AgentActivityKind::FileChange { change },
-                    },
-                )
-            })
-            .collect();
+        return file_change_activities(tool_call, status, diffs);
     }
 
     let output = extract_output(tool_call, terminal_meta);
+    let id = tool_call.tool_call_id.to_string().into();
 
-    if tool_call.kind == ToolKind::Execute {
-        let command = extract_command(tool_call);
-        return vec![(
-            tool_call.tool_call_id.to_string().into(),
-            AgentActivity {
-                status,
-                kind: AgentActivityKind::CommandExecution {
-                    display_command: display_command(&command),
-                    command,
-                    output,
-                    exit_code: extract_exit_code(
-                        tool_call.raw_output.as_ref(),
-                        terminal_meta.exit_code,
-                    ),
-                },
-            },
-        )];
+    match tool_call.kind {
+        ToolKind::Execute => vec![(
+            id,
+            command_activity(tool_call, status, output, terminal_meta.exit_code),
+        )],
+        _ => vec![(id, tool_activity(tool_call, status, output))],
     }
+}
 
+fn file_change_activities(
+    tool_call: &ToolCall,
+    status: Option<ActivityStatus>,
+    diffs: Vec<&Diff>,
+) -> Vec<(TranscriptMessageId, AgentActivity)> {
+    diffs
+        .into_iter()
+        .map(|diff| {
+            let path = diff.path.display().to_string();
+            let id = format!("{}:file:{path}", tool_call.tool_call_id).into();
+            let kind = diff_change_kind(diff, tool_call.kind);
+            let change = FileChange {
+                path,
+                kind,
+                diff: format_diff(diff),
+            };
+            (
+                id,
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::FileChange { change },
+                },
+            )
+        })
+        .collect()
+}
+
+fn command_activity(
+    tool_call: &ToolCall,
+    status: Option<ActivityStatus>,
+    output: Option<String>,
+    terminal_exit_code: Option<i32>,
+) -> AgentActivity {
+    let command = extract_command(tool_call);
+    AgentActivity {
+        status,
+        kind: AgentActivityKind::CommandExecution {
+            display_command: display_command(&command),
+            command,
+            output,
+            exit_code: extract_exit_code(tool_call.raw_output.as_ref(), terminal_exit_code),
+        },
+    }
+}
+
+fn tool_activity(
+    tool_call: &ToolCall,
+    status: Option<ActivityStatus>,
+    output: Option<String>,
+) -> AgentActivity {
     let input = tool_call.raw_input.clone().unwrap_or(Value::Null);
-    if let Some((server, tool)) = tool_call.name.as_deref().and_then(parse_mcp_tool_name) {
-        return vec![(
-            tool_call.tool_call_id.to_string().into(),
-            AgentActivity {
-                status,
-                kind: AgentActivityKind::McpCall {
-                    server,
-                    tool,
-                    input,
-                    output,
-                },
-            },
-        )];
-    }
+    let kind = match tool_call.name.as_deref().and_then(parse_mcp_tool_name) {
+        Some((server, tool)) => AgentActivityKind::McpCall {
+            server,
+            tool,
+            input,
+            output,
+        },
+        None => AgentActivityKind::ToolCall {
+            name: tool_name(tool_call, &input),
+            input,
+            output,
+        },
+    };
+    AgentActivity { status, kind }
+}
 
+fn tool_name(tool_call: &ToolCall, input: &Value) -> String {
     let title = (!tool_call.title.trim().is_empty()).then(|| tool_call.title.clone());
     let tool_name = tool_call
         .name
@@ -144,24 +168,12 @@ pub(crate) fn tool_call_activities(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
-    let name = if input.is_null() {
+    if input.is_null() {
         title.or(tool_name)
     } else {
         tool_name.or(title)
     }
-    .unwrap_or_else(|| "Tool".to_owned());
-
-    vec![(
-        tool_call.tool_call_id.to_string().into(),
-        AgentActivity {
-            status,
-            kind: AgentActivityKind::ToolCall {
-                name,
-                input,
-                output,
-            },
-        },
-    )]
+    .unwrap_or_else(|| "Tool".to_owned())
 }
 
 /// Formats a human-readable approval prompt for an ACP permission request.
