@@ -118,6 +118,7 @@ impl ModelPickerView {
         let mut errors = Vec::new();
         let mut single_error = None;
         let mut default_selection = None;
+        let mut cached_harness_failed = false;
         let mut any_ok = false;
         let mut any_not_installed = false;
 
@@ -144,6 +145,9 @@ impl ModelPickerView {
                     any_not_installed = true;
                 }
                 Err(error) => {
+                    if app.new_thread_harness_id() == Some(&entry.harness_id) {
+                        cached_harness_failed = true;
+                    }
                     if total == 1 {
                         single_error = Some(format!("{error:#}"));
                     }
@@ -156,12 +160,7 @@ impl ModelPickerView {
             self.models = models;
             self.error = None;
             self.harness_errors = errors;
-            if app.new_thread_settings().model.is_none()
-                && let Some((harness_id, default_settings)) = default_selection
-            {
-                app.set_new_thread_harness(Some(harness_id));
-                app.set_new_thread_settings(default_settings);
-            }
+            self.sync_new_thread_model(app, default_selection, cached_harness_failed);
             if self.is_open() {
                 let (harness_id, settings) = match &self.target {
                     ModelPickerTarget::NewThread => {
@@ -188,6 +187,53 @@ impl ModelPickerView {
                 Some("No models available".to_owned())
             };
         }
+    }
+
+    fn sync_new_thread_model(
+        &self,
+        app: &mut App,
+        default_selection: Option<(HarnessId, ModelSettings)>,
+        cached_harness_failed: bool,
+    ) {
+        let Some((default_harness_id, default_settings)) = default_selection else {
+            return;
+        };
+        if let (Some(harness_id), Some(model_id)) = (
+            app.new_thread_harness_id(),
+            app.new_thread_settings().model.as_deref(),
+        ) {
+            if let Some(entry) = self
+                .models
+                .iter()
+                .find(|entry| entry.harness_id == *harness_id && entry.model.id == model_id)
+            {
+                if let Some(effort) = app.new_thread_settings().reasoning_effort.as_deref() {
+                    let valid = if entry.model.reasoning_efforts.is_empty() {
+                        effort == entry.model.default_reasoning_effort
+                    } else {
+                        entry
+                            .model
+                            .reasoning_efforts
+                            .iter()
+                            .any(|option| option.effort == effort)
+                    };
+                    if !valid {
+                        let fallback_effort = (entry.model.default_reasoning_effort != "default")
+                            .then(|| entry.model.default_reasoning_effort.clone());
+                        app.set_new_thread_settings(ModelSettings {
+                            model: Some(entry.model.id.clone()),
+                            reasoning_effort: fallback_effort,
+                        });
+                    }
+                }
+                return;
+            }
+            if cached_harness_failed {
+                return;
+            }
+        }
+        app.set_new_thread_harness(Some(default_harness_id));
+        app.set_new_thread_settings(default_settings);
     }
 
     /// Returns `true` if the model at `index` can be selected for the current picker target.
@@ -578,8 +624,13 @@ impl ModelPickerView {
         };
         match &self.target {
             ModelPickerTarget::NewThread => {
-                app.set_new_thread_harness(Some(entry.harness_id.clone()));
-                app.set_new_thread_settings(settings);
+                if let Err(error) =
+                    app.save_new_thread_model(Some(entry.harness_id.clone()), settings)
+                {
+                    app.set_thread_status(Some(t2code_app::threads::ThreadStatus::error(format!(
+                        "Could not save model selection: {error:#}"
+                    ))));
+                }
             }
             ModelPickerTarget::CurrentThread { .. } => app.set_focused_model_settings(settings),
         }
@@ -1243,6 +1294,9 @@ mod tests {
             ui.app
                 .submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
+                .entry_id()
+                .is_some()
         );
         let expected = ModelSettings {
             model: Some("other-model".to_owned()),
@@ -1749,5 +1803,235 @@ mod tests {
         assert!(picker.models.is_empty());
         assert_eq!(picker.error.as_deref(), Some("No harnesses installed"));
         assert!(picker.harness_errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_thread_model_selection_persists_across_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("new-thread-model.json");
+        let (codex, antigravity, harnesses, mut first) = multi_harness_setup();
+        first.app.load_new_thread_model(cache_path.clone()).unwrap();
+
+        // Select Antigravity Gemini 3 Pro -> high effort for new threads.
+        dispatch(&mut first, key(KeyCode::Char('m')), &harnesses).await;
+        dispatch(&mut first, key(KeyCode::Down), &harnesses).await;
+        dispatch(&mut first, key(KeyCode::Down), &harnesses).await;
+        dispatch(&mut first, key(KeyCode::Enter), &harnesses).await;
+        dispatch(&mut first, key(KeyCode::Enter), &harnesses).await;
+        assert!(!first.threads.models.is_open());
+
+        // Start a fresh session, load the cache, and apply catalogs.
+        let mut second = Tui::new(
+            std::env::temp_dir(),
+            vec![
+                HarnessDescriptor::new("codex", "Codex"),
+                HarnessDescriptor::new("antigravity", "Antigravity"),
+            ],
+            t2code_app::Config::default(),
+        );
+        second
+            .app
+            .load_new_thread_model(cache_path.clone())
+            .unwrap();
+        second.threads.models.apply_catalogs(
+            vec![
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("codex"),
+                    harness_name: "Codex".to_owned(),
+                    result: Ok(codex.model_catalog.clone().unwrap()),
+                },
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("antigravity"),
+                    harness_name: "Antigravity".to_owned(),
+                    result: Ok(antigravity.model_catalog.clone().unwrap()),
+                },
+            ],
+            &mut second.app,
+        );
+
+        assert_eq!(
+            second.app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("antigravity")
+        );
+        assert_eq!(
+            *second.app.new_thread_settings(),
+            ModelSettings {
+                model: Some("gemini-3-pro".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            }
+        );
+        assert!(render(&mut second, 100, 14).contains("Antigravity Gemini 3 Pro high [m]"));
+
+        // Creating a new thread in the restored session uses the cached harness and model.
+        dispatch(&mut second, key(KeyCode::Char('n')), &harnesses).await;
+        assert_eq!(second.screen, Screen::Conversation);
+        assert!(codex.created_settings.lock().unwrap().is_empty());
+        assert_eq!(
+            antigravity.created_settings.lock().unwrap().as_slice(),
+            &[ModelSettings {
+                model: Some("gemini-3-pro".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            }]
+        );
+
+        // Changing model inside the open thread does not overwrite the cached new-thread model.
+        for character in "/model".chars() {
+            dispatch(&mut second, key(KeyCode::Char(character)), &harnesses).await;
+        }
+        dispatch(&mut second, key(KeyCode::Enter), &harnesses).await;
+        dispatch(&mut second, key(KeyCode::Down), &harnesses).await;
+        dispatch(&mut second, key(KeyCode::Enter), &harnesses).await;
+        assert_eq!(
+            second.app.focused_model_settings().model.as_deref(),
+            Some("gemini-3-flash")
+        );
+
+        let mut third = Tui::new(
+            std::env::temp_dir(),
+            vec![
+                HarnessDescriptor::new("codex", "Codex"),
+                HarnessDescriptor::new("antigravity", "Antigravity"),
+            ],
+            t2code_app::Config::default(),
+        );
+        third.app.load_new_thread_model(cache_path).unwrap();
+        assert_eq!(
+            third.app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("antigravity")
+        );
+        assert_eq!(
+            third.app.new_thread_settings().model.as_deref(),
+            Some("gemini-3-pro")
+        );
+    }
+
+    #[test]
+    fn cached_model_reconciles_against_loaded_catalogs() {
+        let (codex, antigravity, _, _) = multi_harness_setup();
+        let codex_catalog = codex.model_catalog.clone().unwrap();
+        let agy_catalog = antigravity.model_catalog.clone().unwrap();
+
+        // Removed model falls back to default without overwriting cache file.
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("new-thread-model.json");
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        app.load_new_thread_model(cache_path.clone()).unwrap();
+        app.save_new_thread_model(
+            Some(HarnessId::from("antigravity")),
+            ModelSettings {
+                model: Some("removed-model".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            },
+        )
+        .unwrap();
+        let saved_before = std::fs::read_to_string(&cache_path).unwrap();
+        let mut picker = ModelPickerView::default();
+        picker.apply_catalogs(
+            vec![
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("codex"),
+                    harness_name: "Codex".to_owned(),
+                    result: Ok(codex_catalog.clone()),
+                },
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("antigravity"),
+                    harness_name: "Antigravity".to_owned(),
+                    result: Ok(agy_catalog.clone()),
+                },
+            ],
+            &mut app,
+        );
+        assert_eq!(
+            app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("codex")
+        );
+        assert_eq!(app.new_thread_settings().model.as_deref(), Some("gpt-5"));
+        assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), saved_before);
+
+        // Unsupported reasoning effort falls back to the model's default effort.
+        app.set_new_thread_harness(Some(HarnessId::from("antigravity")));
+        app.set_new_thread_settings(ModelSettings {
+            model: Some("gemini-3-pro".to_owned()),
+            reasoning_effort: Some("ultra".to_owned()),
+        });
+        picker.apply_catalogs(
+            vec![
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("codex"),
+                    harness_name: "Codex".to_owned(),
+                    result: Ok(codex_catalog.clone()),
+                },
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("antigravity"),
+                    harness_name: "Antigravity".to_owned(),
+                    result: Ok(agy_catalog),
+                },
+            ],
+            &mut app,
+        );
+        assert_eq!(
+            app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("antigravity")
+        );
+        assert_eq!(
+            *app.new_thread_settings(),
+            ModelSettings {
+                model: Some("gemini-3-pro".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            }
+        );
+
+        // Transient catalog failure keeps the cached selection intact.
+        app.set_new_thread_harness(Some(HarnessId::from("antigravity")));
+        app.set_new_thread_settings(ModelSettings {
+            model: Some("gemini-3-pro".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+        });
+        picker.apply_catalogs(
+            vec![
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("codex"),
+                    harness_name: "Codex".to_owned(),
+                    result: Ok(codex_catalog),
+                },
+                HarnessCatalogResult {
+                    harness_id: HarnessId::from("antigravity"),
+                    harness_name: "Antigravity".to_owned(),
+                    result: Err(anyhow::anyhow!("Authentication required")),
+                },
+            ],
+            &mut app,
+        );
+        assert_eq!(
+            app.new_thread_harness_id().map(HarnessId::as_str),
+            Some("antigravity")
+        );
+        assert_eq!(
+            app.new_thread_settings().model.as_deref(),
+            Some("gemini-3-pro")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_model_save_reports_thread_status_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("new-thread-model.json");
+        let (_, _, harnesses, mut ui) = multi_harness_setup();
+        ui.app.load_new_thread_model(cache_path.clone()).unwrap();
+        std::fs::write(&cache_path, "invalid JSON").unwrap();
+
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Down), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Down), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+        dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
+
+        let status = ui.app.threads().status().expect("error status is shown");
+        assert_eq!(status.kind, t2code_app::threads::StatusKind::Error);
+        assert!(status.text.contains("Could not save model selection"));
+        assert_eq!(
+            std::fs::read_to_string(&cache_path).unwrap(),
+            "invalid JSON"
+        );
     }
 }

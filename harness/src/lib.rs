@@ -15,6 +15,7 @@ use std::{
 use anyhow::Result;
 use async_trait::async_trait;
 use derive_more::{AsRef, Display, From};
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -34,7 +35,8 @@ pub struct PromptImage {
     pub data: std::sync::Arc<[u8]>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelSettings {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -61,7 +63,7 @@ pub struct ModelCatalog {
 }
 
 /// Identifies a registered harness (for example, `"codex"` or `"antigravity"`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, From)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, From, Serialize, Deserialize)]
 #[as_ref(str)]
 #[from(forward)]
 pub struct HarnessId(String);
@@ -225,8 +227,6 @@ pub enum AgentStatus {
     Working,
     WaitingForApproval,
     Cancelling,
-    Cancelled,
-    Error(String),
     Custom { text: String, show_spinner: bool },
 }
 
@@ -237,8 +237,6 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::WaitingForApproval => "Waiting for approval",
             Self::Cancelling => "Cancelling",
-            Self::Cancelled => "Cancelled",
-            Self::Error(text) => text,
             Self::Custom { text, .. } => text,
         }
     }
@@ -246,13 +244,9 @@ impl AgentStatus {
     pub fn show_spinner(&self) -> bool {
         match self {
             Self::Starting | Self::Working | Self::Cancelling => true,
-            Self::WaitingForApproval | Self::Cancelled | Self::Error(_) => false,
+            Self::WaitingForApproval => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
-    }
-
-    pub fn is_error(&self) -> bool {
-        matches!(self, Self::Error(_))
     }
 }
 

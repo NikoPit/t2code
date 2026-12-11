@@ -9,7 +9,9 @@ use t2code_harness::{
     ThreadMessage, ThreadMessageContent,
 };
 
-use super::{PendingFollowUp, TranscriptContent, TranscriptEntry, TranscriptMessageId};
+use super::{
+    PendingFollowUp, PromptSubmission, TranscriptContent, TranscriptEntry, TranscriptMessageId,
+};
 
 const BACKGROUND_RUNNING_STATUS: &str = "Running in background";
 
@@ -135,6 +137,11 @@ impl ThreadSession {
         })
     }
 
+    fn push_local_entry(&mut self, prefix: &str, content: TranscriptContent) {
+        let id = format!("{prefix}-{}", self.transcript.len()).into();
+        self.transcript.push(TranscriptEntry { id, content });
+    }
+
     fn push_entry(&mut self, entry: TranscriptEntry) {
         if matches!(entry.content, TranscriptContent::Activity(_))
             && let Some(existing) = self.transcript.iter_mut().rev().find(|existing| {
@@ -230,13 +237,10 @@ impl ThreadSession {
                     .find(|pending| pending.id == id)
                 {
                     pending.error = Some(error.to_string());
-                    self.status = Some(AgentStatus::Error(format!(
-                        "Could not send follow-up: {error}"
-                    )));
                 }
             }
             RunEvent::Diagnostic(message) => {
-                self.status = Some(AgentStatus::Error(message));
+                self.push_local_entry("local-error", TranscriptContent::Error { text: message });
             }
             RunEvent::ApprovalRequired(request) => {
                 self.status = Some(AgentStatus::WaitingForApproval);
@@ -259,20 +263,30 @@ impl ThreadSession {
                     }
                 }
                 self.turn_active = false;
-                self.active_run_transcript_start = self.transcript.len();
-                self.approvals.clear();
+                self.status = None;
                 match outcome {
                     RunOutcome::Succeeded => {
-                        self.status = None;
                         self.sync_background_status();
                     }
                     RunOutcome::Failed(error) => {
-                        self.status = Some(AgentStatus::Error(error.to_string()));
+                        self.push_local_entry(
+                            "local-error",
+                            TranscriptContent::Error {
+                                text: error.to_string(),
+                            },
+                        );
                     }
                     RunOutcome::Cancelled => {
-                        self.status = Some(AgentStatus::Cancelled);
+                        self.push_local_entry(
+                            "local-system",
+                            TranscriptContent::System {
+                                text: "Cancelled".to_owned(),
+                            },
+                        );
                     }
                 }
+                self.active_run_transcript_start = self.transcript.len();
+                self.approvals.clear();
             }
         }
     }
@@ -287,32 +301,37 @@ impl ThreadSession {
         self.turn_active = false;
         self.active_run_transcript_start = self.transcript.len();
         self.approvals.clear();
-        self.status = Some(AgentStatus::Error(
-            "Agent disconnected without reporting a result".to_owned(),
-        ));
+        self.status = None;
+        self.push_local_entry(
+            "local-error",
+            TranscriptContent::Error {
+                text: "Agent disconnected without reporting a result".to_owned(),
+            },
+        );
     }
 
-    pub(super) async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
-        if !self.approvals.iter().any(|approval| approval.id == id) {
-            return;
-        }
+    pub(super) async fn respond_to_approval(
+        &mut self,
+        id: String,
+        decision: ApprovalDecision,
+    ) -> anyhow::Result<()> {
         let Some(session) = &self.session else {
-            return;
+            return Ok(());
         };
-        match session.respond(id.clone(), decision).await {
-            Ok(()) => {
-                self.approvals.retain(|approval| approval.id != id);
-                if !self.approvals.is_empty() {
-                    self.status = Some(AgentStatus::WaitingForApproval);
-                } else if self.has_active_turn() {
-                    self.status = Some(AgentStatus::Working);
-                } else {
-                    self.status = None;
-                    self.sync_background_status();
-                }
-            }
-            Err(error) => self.status = Some(AgentStatus::Error(error.to_string())),
+        if !self.approvals.iter().any(|approval| approval.id == id) {
+            return Ok(());
         }
+        session.respond(id.clone(), decision).await?;
+        self.approvals.retain(|approval| approval.id != id);
+        if !self.approvals.is_empty() {
+            self.status = Some(AgentStatus::WaitingForApproval);
+        } else if self.has_active_turn() {
+            self.status = Some(AgentStatus::Working);
+        } else {
+            self.status = None;
+            self.sync_background_status();
+        }
+        Ok(())
     }
 
     pub(super) async fn submit_prompt(
@@ -321,45 +340,39 @@ impl ThreadSession {
         prompt: String,
         images: Vec<PromptImage>,
         harness: &dyn Harness,
-    ) -> bool {
+    ) -> anyhow::Result<PromptSubmission> {
         if self.current_thread.is_none() {
-            return false;
+            return Ok(PromptSubmission::Ignored);
         }
 
         let prompt = prompt.trim().to_owned();
         if prompt.is_empty() && images.is_empty() {
-            return false;
+            return Ok(PromptSubmission::Ignored);
         }
 
         if self.has_active_turn() {
             if !self.approvals.is_empty() {
-                self.status = Some(AgentStatus::Custom {
-                    text: "Resolve the pending approval first".to_owned(),
-                    show_spinner: false,
-                });
-                return false;
+                anyhow::bail!("Resolve the pending approval first");
             }
 
             let Some(session) = self.session.as_ref() else {
-                return false;
+                return Ok(PromptSubmission::Ignored);
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
             let id = format!("local-follow-up-{}", self.next_follow_up_id);
             match session.queue_follow_up(id.clone(), prompt.clone(), images.clone()) {
                 Ok(()) => {
+                    let entry_id = TranscriptMessageId::from(format!("accepted-{id}"));
                     self.pending_follow_ups.push(PendingFollowUp {
                         id,
                         text: prompt,
                         images: images.clone(),
                         error: None,
                     });
-                    return true;
+                    return Ok(PromptSubmission::QueuedFollowUp { entry_id });
                 }
                 Err(error) => {
-                    self.status = Some(AgentStatus::Error(format!(
-                        "Could not queue follow-up: {error}"
-                    )));
-                    return false;
+                    anyhow::bail!("Could not queue follow-up: {error}");
                 }
             }
         }
@@ -371,8 +384,9 @@ impl ThreadSession {
         {
             thread.preview = prompt.lines().next().unwrap_or_default().to_owned();
         }
+        let entry_id = TranscriptMessageId::from(format!("local-user-{}", self.transcript.len()));
         self.transcript.push(TranscriptEntry {
-            id: format!("local-user-{}", self.transcript.len()).into(),
+            id: entry_id.clone(),
             content: TranscriptContent::User {
                 text: prompt.clone(),
                 images: images.clone(),
@@ -395,25 +409,35 @@ impl ThreadSession {
         if let Some(session) = &self.session {
             if session.send_prompt(input.clone()).await.is_ok() {
                 self.turn_active = true;
-                return true;
+                return Ok(PromptSubmission::Sent { entry_id });
             }
             self.session = None;
         }
 
-        match harness.open_session(&working_dir, &thread_id).await {
+        let start_result = match harness.open_session(&working_dir, &thread_id).await {
             Ok(session) => match session.send_prompt(input).await {
-                Ok(()) => {
-                    self.session = Some(session);
-                    self.turn_active = true;
-                }
-                Err(error) => {
-                    self.status = Some(AgentStatus::Error(error.to_string()));
-                }
+                Ok(()) => Ok(session),
+                Err(error) => Err(error),
             },
+            Err(error) => Err(error),
+        };
+
+        match start_result {
+            Ok(session) => {
+                self.session = Some(session);
+                self.turn_active = true;
+                Ok(PromptSubmission::Sent { entry_id })
+            }
             Err(error) => {
-                self.status = Some(AgentStatus::Error(error.to_string()));
+                self.status = None;
+                self.push_local_entry(
+                    "local-error",
+                    TranscriptContent::Error {
+                        text: error.to_string(),
+                    },
+                );
+                Ok(PromptSubmission::SendFailed { entry_id })
             }
         }
-        true
     }
 }

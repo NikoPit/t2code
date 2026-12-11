@@ -1,7 +1,7 @@
 use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
 use t2code_harness::{AgentStatus, ApprovalDecision, HarnessSet, PromptImage, RunEvent};
 
-use super::{RunUpdate, SessionId};
+use super::{PromptSubmission, RunUpdate, SessionId};
 use crate::App;
 
 impl App {
@@ -113,17 +113,18 @@ impl App {
         self.apply_run_update(Some(event));
     }
 
-    /// Returns whether the prompt was accepted for dispatch.
+    /// Sends a prompt to the focused thread's agent.
     ///
-    /// Follow-ups stay pending until the run reports that the backend accepted them.
+    /// When the agent is idle, this dispatches the prompt as a new turn on the current thread.
+    /// When a turn is already active, it queues the prompt as a follow-up until accepted.
     pub async fn submit_prompt(
         &mut self,
         prompt: String,
         images: Vec<PromptImage>,
         harnesses: &(impl HarnessSet + ?Sized),
-    ) -> bool {
+    ) -> anyhow::Result<PromptSubmission> {
         let Some(session) = self.conversation.focused_session() else {
-            return false;
+            return Ok(PromptSubmission::Ignored);
         };
         let working_dir = session
             .current_thread
@@ -134,32 +135,29 @@ impl App {
             .current_thread
             .as_ref()
             .map(|thread| thread.harness_id.clone());
-        let harness = match harnesses.resolve_harness(harness_id.as_ref()) {
-            Ok(harness) => harness,
-            Err(error) => {
-                if let Some(session) = self.conversation.focused_session_mut() {
-                    session.status = Some(AgentStatus::Error(error.to_string()));
-                }
-                return false;
-            }
-        };
-        let Some(session) = self.conversation.focused_session_mut() else {
-            return false;
-        };
-        let submitted = session
+        let harness = harnesses.resolve_harness(harness_id.as_ref())?;
+        let session = self
+            .conversation
+            .focused_session_mut()
+            .expect("focused session remains available");
+        let submission = session
             .submit_prompt(working_dir, prompt, images, harness)
-            .await;
-        if submitted {
+            .await?;
+        if submission.entry_id().is_some() {
             self.threads.upsert_session_thread(session);
         }
-        submitted
+        Ok(submission)
     }
 
-    pub async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
-        let Some(session) = self.conversation.focused_session_mut() else {
-            return;
-        };
-        session.respond_to_approval(id, decision).await;
+    pub async fn respond_to_approval(
+        &mut self,
+        id: String,
+        decision: ApprovalDecision,
+    ) -> anyhow::Result<()> {
+        if let Some(session) = self.conversation.focused_session_mut() {
+            session.respond_to_approval(id, decision).await?;
+        }
+        Ok(())
     }
 
     pub fn cancel_run(&mut self) -> bool {
