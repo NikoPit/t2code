@@ -287,7 +287,7 @@ impl crate::App {
             .focused_session_mut()
             .expect("thread is open");
         session.pending_listing = true;
-        session.model_settings = self.new_thread_settings.clone();
+        session.model_settings = self.new_thread_model.settings().clone();
         self.threads.upsert_session_thread(session);
         self.threads.status = None;
     }
@@ -323,8 +323,8 @@ impl crate::App {
     ) -> impl Future<Output = Result<HarnessThread>> + use<'a, H> {
         self.mark_thread_creation_pending();
         let working_dir = self.working_dir.clone();
-        let settings = self.new_thread_settings.clone();
-        let harness = harnesses.resolve_harness(self.new_thread_harness_id.as_ref());
+        let settings = self.new_thread_model.settings().clone();
+        let harness = harnesses.resolve_harness(self.new_thread_model.harness_id());
         let use_worktree = self.worktree_mode() == crate::WorktreeMode::On;
         async move {
             let harness = harness?;
