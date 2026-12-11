@@ -168,7 +168,7 @@ impl Tui {
                     self.threads.selected = self
                         .threads
                         .selected
-                        .min(self.app.threads().items().len().saturating_sub(1));
+                        .min(self.displayed_thread_count().saturating_sub(1));
                 }
             }
         }
@@ -186,7 +186,17 @@ impl Tui {
     }
 
     pub(crate) fn selected_thread(&self) -> Option<&HarnessThread> {
-        displayed_threads(&self.app, self.threads.order.as_deref()).nth(self.threads.selected)
+        displayed_threads(&self.app, &self.threads).nth(self.threads.selected)
+    }
+
+    fn displayed_thread_count(&self) -> usize {
+        displayed_threads(&self.app, &self.threads).count()
+    }
+
+    fn toggle_show_all_threads(&mut self) {
+        let selected = self.selected_thread().cloned();
+        self.threads.show_all = !self.threads.show_all;
+        self.restore_thread_selection(selected.as_ref());
     }
 
     #[cfg(test)]
@@ -228,13 +238,13 @@ impl Tui {
     pub(crate) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
         self.threads.selected = selected
             .and_then(|selected| {
-                displayed_threads(&self.app, self.threads.order.as_deref())
+                displayed_threads(&self.app, &self.threads)
                     .position(|thread| thread.same_thread(selected))
             })
             .unwrap_or_else(|| {
                 self.threads
                     .selected
-                    .min(self.app.threads().items().len().saturating_sub(1))
+                    .min(self.displayed_thread_count().saturating_sub(1))
             });
     }
 
@@ -246,7 +256,7 @@ impl Tui {
             .conversation()
             .focused_session()
             .and_then(|session| session.current_thread.as_ref())
-            && let Some(index) = displayed_threads(&self.app, self.threads.order.as_deref())
+            && let Some(index) = displayed_threads(&self.app, &self.threads)
                 .position(|thread| thread.same_thread(current))
         {
             self.threads.selected = index;
@@ -279,7 +289,7 @@ impl Tui {
                         MouseEventKind::ScrollUp => self.threads.move_selection_up(),
                         MouseEventKind::ScrollDown => self
                             .threads
-                            .move_selection_down(self.app.threads().items().len()),
+                            .move_selection_down(self.displayed_thread_count()),
                         _ => break,
                     }
                 }
@@ -298,14 +308,15 @@ impl Tui {
                     ModelPickerTarget::NewThread,
                 );
             }
+            KeyCode::Char('a') if key.modifiers.is_empty() => self.toggle_show_all_threads(),
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self
                 .threads
-                .move_selection_down(self.app.threads().items().len()),
+                .move_selection_down(self.displayed_thread_count()),
             KeyCode::Char('k') if key.modifiers.is_empty() => self.threads.move_selection_up(),
             KeyCode::Char('j') if key.modifiers.is_empty() => self
                 .threads
-                .move_selection_down(self.app.threads().items().len()),
+                .move_selection_down(self.displayed_thread_count()),
             _ => {}
         }
     }

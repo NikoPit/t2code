@@ -41,6 +41,10 @@ impl App {
         &self.working_dir
     }
 
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     pub fn threads(&self) -> &threads::Threads {
         &self.threads
     }
