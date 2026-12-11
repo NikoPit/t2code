@@ -40,8 +40,8 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, RunEvent,
-    RunHandle, RunOutcome, RunRequest, ThreadMessage,
+    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, RunHandle,
+    RunRequest, ThreadEventHandle, ThreadMessage,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -134,6 +134,7 @@ pub struct AcpHarness {
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     next_run_id: Arc<AtomicU64>,
+    sessions: Arc<run::SessionPool>,
     #[cfg(test)]
     test_transport: Option<TestTransportFactory>,
 }
@@ -167,6 +168,7 @@ impl AcpHarness {
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             next_run_id: Arc::new(AtomicU64::new(0)),
+            sessions: Arc::new(run::SessionPool::default()),
             #[cfg(test)]
             test_transport: None,
         }
@@ -564,7 +566,8 @@ impl Harness for AcpHarness {
         .map_err(|error| error::normalize(error).into())
     }
 
-    async fn delete_thread(&self, _working_dir: &Path, thread_id: &str) -> Result<()> {
+    async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
+        let _ = self.close_thread(working_dir, thread_id).await;
         let session_id = SessionId::new(thread_id.to_owned());
         let display_name = self.display_name;
         let is_turnless = self
@@ -739,40 +742,94 @@ impl Harness for AcpHarness {
         if !self.is_installed() {
             return Err(HarnessError::NotInstalled.into());
         }
+        let cwd = resolve_cwd(&request.working_dir).map_err(error::normalize)?;
         let (event_tx, event_rx) = mpsc::channel(128);
         let (approval_tx, approval_rx) = mpsc::channel(8);
         let (follow_up_tx, follow_up_rx) = mpsc::channel(8);
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let key = run::SessionKey {
+            cwd,
+            thread_id: request.thread_id.clone(),
+        };
+        let mut job = run::PromptJob {
+            run_id,
+            request,
+            events: event_tx,
+            approvals: approval_rx,
+            follow_ups: follow_up_rx,
+            cancel: run_cancel,
+        };
+
+        if !key.thread_id.is_empty()
+            && let Some(existing) = self.sessions.get(&key)
+        {
+            match existing.send(run::SessionCommand::RunPrompt(Box::new(job))) {
+                Ok(()) => return Ok(RunHandle::new(event_rx, cancel, approval_tx, follow_up_tx)),
+                Err(mpsc::error::SendError(run::SessionCommand::RunPrompt(returned))) => {
+                    self.sessions.remove_if_same(&key, &existing);
+                    job = *returned;
+                }
+                Err(_) => unreachable!("only RunPrompt is sent here"),
+            }
+        }
+
         let transport = self.transport();
-        let context = run::RunContext {
+        let context = run::LiveSessionContext {
             display_name: self.display_name,
-            run_id: self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1,
             session_configs: self.session_configs.clone(),
             pending_first_turn: Arc::clone(&self.pending_first_turn),
             model_cache: Arc::clone(&self.model_cache),
+            sessions: Arc::clone(&self.sessions),
         };
-
-        tokio::spawn(async move {
-            let result = run::run_prompt(
-                transport,
-                context,
-                request,
-                &event_tx,
-                approval_rx,
-                follow_up_rx,
-                &run_cancel,
-            )
-            .await;
-            let outcome = match result {
-                Ok(outcome) => outcome,
-                Err(_) if run_cancel.is_cancelled() => RunOutcome::Cancelled,
-                Err(error) => RunOutcome::Failed(error::normalize(error)),
-            };
-            let _ = event_tx.send(RunEvent::Finished(outcome)).await;
-        });
+        run::spawn_live_session(transport, context, key, job);
 
         Ok(RunHandle::new(event_rx, cancel, approval_tx, follow_up_tx))
+    }
+
+    async fn subscribe_thread(
+        &self,
+        working_dir: &Path,
+        thread_id: &str,
+    ) -> Option<ThreadEventHandle> {
+        if thread_id.is_empty() {
+            return None;
+        }
+        let cwd = resolve_cwd(working_dir).ok()?;
+        let key = run::SessionKey {
+            cwd,
+            thread_id: thread_id.to_owned(),
+        };
+        let handle = self.sessions.get(&key)?;
+        let (event_tx, event_rx) = mpsc::channel(128);
+        let (approval_tx, approval_rx) = mpsc::channel(8);
+        if handle
+            .send(run::SessionCommand::Subscribe {
+                events: event_tx,
+                approvals: approval_rx,
+            })
+            .is_err()
+        {
+            self.sessions.remove_if_same(&key, &handle);
+            return None;
+        }
+        Some(ThreadEventHandle::new(event_rx, approval_tx))
+    }
+
+    async fn close_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
+        if thread_id.is_empty() {
+            return Ok(());
+        }
+        let cwd = resolve_cwd(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+        let key = run::SessionKey {
+            cwd,
+            thread_id: thread_id.to_owned(),
+        };
+        if let Some(handle) = self.sessions.remove(&key) {
+            run::close_live_session(handle).await;
+        }
+        Ok(())
     }
 }
 
@@ -801,7 +858,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use t2code_harness::{
         ActivityStatus, AgentActivityKind, AgentStatus, ApprovalDecision, FileChangeKind,
-        HarnessError, ThreadMessageContent,
+        HarnessError, RunEvent, RunOutcome, ThreadMessageContent,
     };
 
     fn sample_config_options(model: &str, effort: &str) -> Vec<SessionConfigOption> {
@@ -864,6 +921,8 @@ mod tests {
         permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
         cancelled: Arc<AtomicBool>,
         prompt_count: Arc<AtomicUsize>,
+        connection_count: Arc<AtomicUsize>,
+        post_turn_update_trigger: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl MockAgentState {
@@ -890,6 +949,7 @@ mod tests {
     }
 
     fn spawn_mock_agent(state: MockAgentState) -> DynConnectTo<Client> {
+        state.connection_count.fetch_add(1, Ordering::SeqCst);
         let (client_channel, agent_channel) = Channel::duplex();
         tokio::spawn(async move {
             let current_model = Arc::new(Mutex::new("model-a".to_owned()));
@@ -1187,6 +1247,41 @@ mod tests {
                                 }
                                 return responder
                                     .respond(PromptResponse::new(StopReason::Cancelled));
+                            }
+
+                            if let Some(trigger) = state.post_turn_update_trigger.clone() {
+                                let bg_connection = connection.clone();
+                                let bg_session_id = req.session_id.clone();
+                                let bg_state = state.clone();
+                                tokio::spawn(async move {
+                                    trigger.notified().await;
+                                    let _ = bg_connection.send_notification(
+                                        SessionNotification::new(
+                                            bg_session_id.clone(),
+                                            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                                "tool-1",
+                                                ToolCallUpdateFields::new()
+                                                    .status(ToolCallStatus::Completed)
+                                                    .raw_output(
+                                                        json!({"output": "bg done", "exitCode": 0}),
+                                                    ),
+                                            )),
+                                        ),
+                                    );
+                                    let mut bg_chunk = ContentChunk::new(ContentBlock::Text(
+                                        TextContent::new("Background task finished."),
+                                    ));
+                                    if !bg_state.omit_message_ids {
+                                        bg_chunk = bg_chunk.message_id("bg-msg-1");
+                                    }
+                                    let _ = bg_connection.send_notification(
+                                        SessionNotification::new(
+                                            bg_session_id,
+                                            SessionUpdate::AgentMessageChunk(bg_chunk),
+                                        ),
+                                    );
+                                });
+                                return responder.respond(PromptResponse::new(StopReason::EndTurn));
                             }
 
                             connection.send_notification(SessionNotification::new(
@@ -1824,5 +1919,100 @@ mod tests {
             .err()
             .expect("start should fail when binary is missing");
         assert!(HarnessError::is_not_installed(&start_err));
+    }
+
+    #[tokio::test]
+    async fn keeps_session_alive_across_turns_and_delivers_post_turn_background_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger = Arc::new(tokio::sync::Notify::new());
+        let state = MockAgentState {
+            post_turn_update_trigger: Some(Arc::clone(&trigger)),
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+
+        let mut first_handle = harness
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "Start background build".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+        let mut subscriber = harness
+            .subscribe_thread(dir.path(), "sess-1")
+            .await
+            .expect("live session should accept thread subscription");
+
+        let mut first_finished = None;
+        while let Some(event) = first_handle.next_event().await {
+            if let RunEvent::Finished(outcome) = event {
+                first_finished = Some(outcome);
+            }
+        }
+        assert_eq!(first_finished, Some(RunOutcome::Succeeded));
+        assert!(state.closed_sessions.lock().unwrap().is_empty());
+        assert_eq!(state.connection_count.load(Ordering::SeqCst), 1);
+
+        trigger.notify_one();
+
+        let first_bg = timeout(std::time::Duration::from_secs(2), subscriber.next_event())
+            .await
+            .expect("timed out waiting for background activity update")
+            .expect("background channel closed early");
+        assert!(matches!(
+            first_bg,
+            RunEvent::Activity {
+                ref item_id,
+                ref activity,
+            } if item_id.as_str() == "tool-1"
+                && activity.status == Some(ActivityStatus::Completed)
+                && matches!(
+                    &activity.kind,
+                    AgentActivityKind::CommandExecution {
+                        output: Some(output),
+                        exit_code: Some(0),
+                        ..
+                    } if output == "bg done"
+                )
+        ));
+
+        let second_bg = timeout(std::time::Duration::from_secs(2), subscriber.next_event())
+            .await
+            .expect("timed out waiting for background assistant message")
+            .expect("background channel closed early");
+        assert!(matches!(
+            second_bg,
+            RunEvent::AssistantTextDelta { ref item_id, ref delta }
+                if item_id.as_str() == "bg-msg-1" && delta == "Background task finished."
+        ));
+
+        let mut second_handle = harness
+            .start(RunRequest {
+                working_dir: dir.path().to_path_buf(),
+                thread_id: "sess-1".to_owned(),
+                prompt: "Follow up".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+        let mut second_finished = None;
+        while let Some(event) = second_handle.next_event().await {
+            if let RunEvent::Finished(outcome) = event {
+                second_finished = Some(outcome);
+            }
+        }
+        assert_eq!(second_finished, Some(RunOutcome::Succeeded));
+        assert_eq!(state.connection_count.load(Ordering::SeqCst), 1);
+        assert_eq!(state.prompt_count.load(Ordering::SeqCst), 2);
+
+        harness.close_thread(dir.path(), "sess-1").await.unwrap();
+        assert_eq!(
+            state.closed_sessions.lock().unwrap().as_slice(),
+            &["sess-1"]
+        );
     }
 }

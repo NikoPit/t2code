@@ -361,6 +361,33 @@ impl Drop for RunHandle {
     }
 }
 
+/// Receives post-turn events and sends approval responses for a persistent thread session.
+pub struct ThreadEventHandle {
+    events: mpsc::Receiver<RunEvent>,
+    approvals: mpsc::Sender<ApprovalResponse>,
+}
+
+impl ThreadEventHandle {
+    /// Creates a thread event handle from backend-owned event and approval channels.
+    pub fn new(
+        events: mpsc::Receiver<RunEvent>,
+        approvals: mpsc::Sender<ApprovalResponse>,
+    ) -> Self {
+        Self { events, approvals }
+    }
+
+    pub async fn next_event(&mut self) -> Option<RunEvent> {
+        self.events.recv().await
+    }
+
+    pub async fn respond(&self, id: String, decision: ApprovalDecision) -> Result<()> {
+        self.approvals
+            .send(ApprovalResponse { id, decision })
+            .await
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))
+    }
+}
+
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn id(&self) -> &'static str;
@@ -389,6 +416,20 @@ pub trait Harness: Send + Sync {
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>>;
 
     async fn start(&self, request: RunRequest) -> Result<RunHandle>;
+
+    /// Subscribes to post-turn events from a persistent thread session, if supported.
+    async fn subscribe_thread(
+        &self,
+        _working_dir: &Path,
+        _thread_id: &str,
+    ) -> Option<ThreadEventHandle> {
+        None
+    }
+
+    /// Closes any persistent session held for the given thread.
+    async fn close_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Ordered collection of harnesses available to the application.

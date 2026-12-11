@@ -4,11 +4,14 @@ use std::{
 };
 
 use t2code_harness::{
-    AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread, ModelSettings,
-    PromptImage, RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage, ThreadMessageContent,
+    ActivityStatus, AgentActivity, AgentStatus, ApprovalDecision, ApprovalRequest, Harness,
+    HarnessThread, ModelSettings, PromptImage, RunEvent, RunHandle, RunOutcome, RunRequest,
+    ThreadEventHandle, ThreadMessage, ThreadMessageContent,
 };
 
 use super::{PendingFollowUp, TranscriptContent, TranscriptEntry, TranscriptMessageId};
+
+const BACKGROUND_RUNNING_STATUS: &str = "Running in background";
 
 pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
@@ -18,6 +21,7 @@ pub struct ThreadSession {
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
     pub active_run: Option<RunHandle>,
+    pub(crate) background_events: Option<ThreadEventHandle>,
     active_run_transcript_start: usize,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
@@ -34,6 +38,7 @@ impl ThreadSession {
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
             active_run: None,
+            background_events: None,
             active_run_transcript_start: 0,
             status: None,
             approvals: VecDeque::new(),
@@ -65,9 +70,49 @@ impl ThreadSession {
             })
             .collect();
         self.active_run_transcript_start = self.transcript.len();
+        self.background_events = None;
         self.approvals.clear();
         self.pending_follow_ups.clear();
         self.status = None;
+    }
+
+    pub(crate) fn has_running_activity(&self) -> bool {
+        self.transcript.iter().any(|entry| {
+            matches!(
+                entry.content,
+                TranscriptContent::Activity(AgentActivity {
+                    status: Some(ActivityStatus::Running),
+                    ..
+                })
+            )
+        })
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.active_run.is_some()
+            || (self.background_events.is_some() && self.has_running_activity())
+    }
+
+    fn sync_background_status(&mut self) {
+        if self.background_events.is_some() && self.has_running_activity() {
+            self.status = Some(AgentStatus::Custom {
+                text: BACKGROUND_RUNNING_STATUS.to_owned(),
+                show_spinner: true,
+            });
+        } else if matches!(
+            &self.status,
+            Some(AgentStatus::Custom { text, .. }) if text == BACKGROUND_RUNNING_STATUS
+        ) {
+            self.status = None;
+        }
+    }
+
+    pub(super) fn background_disconnected(&mut self) {
+        self.background_events = None;
+        if self.active_run.is_none() {
+            self.approvals.clear();
+            self.sync_background_status();
+        }
     }
 
     pub(crate) fn matches_thread(&self, thread: &HarnessThread) -> bool {
@@ -79,6 +124,15 @@ impl ThreadSession {
     }
 
     fn push_entry(&mut self, entry: TranscriptEntry) {
+        if matches!(entry.content, TranscriptContent::Activity(_))
+            && let Some(existing) = self.transcript.iter_mut().rev().find(|existing| {
+                existing.id == entry.id
+                    && matches!(existing.content, TranscriptContent::Activity(_))
+            })
+        {
+            *existing = entry;
+            return;
+        }
         let start = self.active_run_transcript_start.min(self.transcript.len());
         if let Some(existing) = self.transcript[start..]
             .iter_mut()
@@ -136,6 +190,9 @@ impl ThreadSession {
                     id: item_id,
                     content: TranscriptContent::Activity(activity),
                 });
+                if self.active_run.is_none() && self.approvals.is_empty() {
+                    self.sync_background_status();
+                }
             }
             RunEvent::FollowUpAccepted { id, text } => {
                 if let Some(index) = self
@@ -175,8 +232,12 @@ impl ThreadSession {
             }
             RunEvent::ApprovalResolved { id } => {
                 self.approvals.retain(|request| request.id != id);
-                if self.approvals.is_empty() && self.active_run.is_some() {
-                    self.status = Some(AgentStatus::Working);
+                if self.approvals.is_empty() {
+                    if self.active_run.is_some() {
+                        self.status = Some(AgentStatus::Working);
+                    } else {
+                        self.sync_background_status();
+                    }
                 }
             }
             RunEvent::Finished(outcome) => {
@@ -185,14 +246,21 @@ impl ThreadSession {
                         pending.error = Some("Run ended before delivery was confirmed".to_owned());
                     }
                 }
-                self.status = match outcome {
-                    RunOutcome::Succeeded => None,
-                    RunOutcome::Failed(error) => Some(AgentStatus::Error(error.to_string())),
-                    RunOutcome::Cancelled => Some(AgentStatus::Cancelled),
-                };
                 self.active_run = None;
                 self.active_run_transcript_start = self.transcript.len();
                 self.approvals.clear();
+                match outcome {
+                    RunOutcome::Succeeded => {
+                        self.status = None;
+                        self.sync_background_status();
+                    }
+                    RunOutcome::Failed(error) => {
+                        self.status = Some(AgentStatus::Error(error.to_string()));
+                    }
+                    RunOutcome::Cancelled => {
+                        self.status = Some(AgentStatus::Cancelled);
+                    }
+                }
             }
         }
     }
@@ -212,20 +280,27 @@ impl ThreadSession {
     }
 
     pub(super) async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
-        let Some(run) = &self.active_run else {
-            return;
-        };
         if !self.approvals.iter().any(|approval| approval.id == id) {
             return;
         }
-        match run.respond(id.clone(), decision).await {
+        let result = if let Some(run) = &self.active_run {
+            run.respond(id.clone(), decision).await
+        } else if let Some(background) = &self.background_events {
+            background.respond(id.clone(), decision).await
+        } else {
+            return;
+        };
+        match result {
             Ok(()) => {
                 self.approvals.retain(|approval| approval.id != id);
-                self.status = Some(if self.approvals.is_empty() {
-                    AgentStatus::Working
+                if !self.approvals.is_empty() {
+                    self.status = Some(AgentStatus::WaitingForApproval);
+                } else if self.active_run.is_some() {
+                    self.status = Some(AgentStatus::Working);
                 } else {
-                    AgentStatus::WaitingForApproval
-                });
+                    self.status = None;
+                    self.sync_background_status();
+                }
             }
             Err(error) => self.status = Some(AgentStatus::Error(error.to_string())),
         }
@@ -304,15 +379,21 @@ impl ThreadSession {
 
         match harness
             .start(RunRequest {
-                working_dir,
-                thread_id,
+                working_dir: working_dir.clone(),
+                thread_id: thread_id.clone(),
                 prompt,
                 images,
                 model_settings: self.model_settings.clone(),
             })
             .await
         {
-            Ok(run) => self.active_run = Some(run),
+            Ok(run) => {
+                self.active_run = Some(run);
+                if self.background_events.is_none() {
+                    self.background_events =
+                        harness.subscribe_thread(&working_dir, &thread_id).await;
+                }
+            }
             Err(error) => {
                 self.status = Some(AgentStatus::Error(error.to_string()));
             }

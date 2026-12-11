@@ -415,7 +415,7 @@ async fn run_terminal(
     terminal.draw(|frame| draw(frame, &mut ui))?;
     let mut input_events = EventStream::new();
     let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
-    ui.app.shutdown().await;
+    ui.app.shutdown_with_harnesses(&harnesses).await;
     result
 }
 

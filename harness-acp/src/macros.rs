@@ -131,6 +131,22 @@ macro_rules! define_acp_harness {
             > {
                 self.inner.start(request).await
             }
+
+            async fn subscribe_thread(
+                &self,
+                working_dir: &::std::path::Path,
+                thread_id: &str,
+            ) -> Option<$crate::__private::t2code_harness::ThreadEventHandle> {
+                self.inner.subscribe_thread(working_dir, thread_id).await
+            }
+
+            async fn close_thread(
+                &self,
+                working_dir: &::std::path::Path,
+                thread_id: &str,
+            ) -> $crate::__private::anyhow::Result<()> {
+                self.inner.close_thread(working_dir, thread_id).await
+            }
         }
     };
 }

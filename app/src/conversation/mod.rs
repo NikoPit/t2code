@@ -124,12 +124,12 @@ impl Conversation {
     pub fn thread_is_running(&self, thread: &HarnessThread) -> bool {
         self.sessions
             .values()
-            .any(|session| session.active_run.is_some() && session.matches_thread(thread))
+            .any(|session| session.is_running() && session.matches_thread(thread))
     }
 
     pub fn thread_is_waiting_for_approval(&self, thread: &HarnessThread) -> bool {
         self.sessions.values().any(|session| {
-            session.active_run.is_some()
+            (session.active_run.is_some() || session.background_events.is_some())
                 && !session.approvals.is_empty()
                 && session.matches_thread(thread)
         })
@@ -1144,5 +1144,92 @@ mod tests {
         assert_eq!(transcript[3].primary_text(), "First reply");
         assert_eq!(transcript[4].primary_text(), "Turn 2");
         assert_eq!(transcript[5].primary_text(), "Second reply");
+    }
+
+    #[tokio::test]
+    async fn background_activity_keeps_running_status_and_updates_in_place_after_end_turn() {
+        let mut app = conversation_app();
+        let thread = test_thread();
+        let (bg_event_tx, bg_event_rx) = mpsc::channel(16);
+        let (bg_approval_tx, _bg_approval_rx) = mpsc::channel(4);
+        app.conversation
+            .focused_session_mut()
+            .expect("thread is open")
+            .background_events = Some(t2code_harness::ThreadEventHandle::new(
+            bg_event_rx,
+            bg_approval_tx,
+        ));
+
+        app.apply_run_event(RunEvent::Activity {
+            item_id: "tool-1".into(),
+            activity: AgentActivity {
+                status: Some(t2code_harness::ActivityStatus::Running),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "cargo test".to_owned(),
+                    display_command: None,
+                    output: None,
+                    exit_code: None,
+                },
+            },
+        });
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+
+        {
+            let session = app.conversation.focused_session().expect("thread is open");
+            assert!(session.active_run.is_none());
+            assert_eq!(
+                session.status,
+                Some(AgentStatus::Custom {
+                    text: "Running in background".to_owned(),
+                    show_spinner: true,
+                })
+            );
+            assert!(app.conversation.thread_is_running(&thread));
+        }
+
+        bg_event_tx
+            .send(RunEvent::Activity {
+                item_id: "tool-1".into(),
+                activity: AgentActivity {
+                    status: Some(t2code_harness::ActivityStatus::Completed),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: Some("ok".to_owned()),
+                        exit_code: Some(0),
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        bg_event_tx
+            .send(RunEvent::AssistantTextDelta {
+                item_id: "bg-msg-1".into(),
+                delta: "All tests passed.".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        let update = app.next_run_event().await.expect("background activity");
+        app.apply_session_run_update(update.session_id, update.event);
+        let update = app.next_run_event().await.expect("background message");
+        app.apply_session_run_update(update.session_id, update.event);
+
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert_eq!(session.status, None);
+        assert!(!app.conversation.thread_is_running(&thread));
+        assert_eq!(session.transcript.len(), 2);
+        assert!(matches!(
+            &session.transcript[0].content,
+            TranscriptContent::Activity(AgentActivity {
+                status: Some(t2code_harness::ActivityStatus::Completed),
+                kind: AgentActivityKind::CommandExecution {
+                    output: Some(output),
+                    exit_code: Some(0),
+                    ..
+                },
+            }) if output == "ok"
+        ));
+        assert_eq!(session.transcript[1].primary_text(), "All tests passed.");
     }
 }
