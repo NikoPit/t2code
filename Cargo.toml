@@ -5,6 +5,7 @@ members = [
     "harness-acp",
     "harness-antigravity",
     "harness-codex",
+    "harness-hermes",
     "harness-mistral-vibe",
     "harness-omp",
     "harness-opencode",
@@ -23,6 +24,7 @@ t2code-harness = { path = "harness", version = "0.1.0" }
 t2code-harness-acp = { path = "harness-acp", version = "0.1.0" }
 t2code-harness-antigravity = { path = "harness-antigravity", version = "0.1.0" }
 t2code-harness-codex = { path = "harness-codex", version = "0.1.0" }
+t2code-harness-hermes = { path = "harness-hermes", version = "0.1.0" }
 t2code-harness-mistral-vibe = { path = "harness-mistral-vibe", version = "0.1.0" }
 t2code-harness-omp = { path = "harness-omp", version = "0.1.0" }
 t2code-harness-opencode = { path = "harness-opencode", version = "0.1.0" }

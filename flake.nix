@@ -35,6 +35,7 @@
                 ./harness-acp
                 ./harness-antigravity
                 ./harness-codex
+                ./harness-hermes
                 ./harness-mistral-vibe
                 ./harness-omp
                 ./harness-opencode
