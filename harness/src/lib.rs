@@ -271,6 +271,10 @@ pub enum RunEvent {
         item_id: TranscriptMessageId,
         activity: AgentActivity,
     },
+    /// Removes an activity that a backend update no longer represents.
+    ActivityRemoved {
+        item_id: TranscriptMessageId,
+    },
     /// The backend accepted a follow-up for the active run.
     FollowUpAccepted {
         id: String,

@@ -1350,6 +1350,46 @@ mod tests {
         assert_eq!(session.transcript[1].primary_text(), "All tests passed.");
     }
 
+    #[test]
+    fn removing_replaced_activity_clears_background_status() {
+        use t2code_harness::ActivityStatus;
+
+        let mut app = conversation_app();
+        let thread = test_thread();
+        let (_events, event_rx) = mpsc::channel(1);
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        app.conversation.focused_session_mut().unwrap().session = SessionState::InTurn(
+            SessionHandle::new(event_rx, cmd_tx, CancellationToken::new()),
+        );
+        let activity = |status| AgentActivity {
+            status: Some(status),
+            kind: AgentActivityKind::ToolCall {
+                name: "Edit".to_owned(),
+                input: serde_json::Value::Null,
+                output: None,
+            },
+        };
+        app.apply_run_event(RunEvent::Activity {
+            item_id: "edit-1".into(),
+            activity: activity(ActivityStatus::Running),
+        });
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        assert!(app.conversation.thread_is_running(&thread));
+        app.apply_run_event(RunEvent::Activity {
+            item_id: "edit-1:file:src/lib.rs".into(),
+            activity: activity(ActivityStatus::Completed),
+        });
+        app.apply_run_event(RunEvent::ActivityRemoved {
+            item_id: "edit-1".into(),
+        });
+
+        let session = app.conversation.focused_session().unwrap();
+        assert_eq!(session.status, None);
+        assert!(!app.conversation.thread_is_running(&thread));
+        assert_eq!(session.transcript.len(), 1);
+        assert_eq!(session.transcript[0].id.as_str(), "edit-1:file:src/lib.rs");
+    }
+
     #[tokio::test]
     async fn send_failure_returns_send_failed_and_appends_error_to_transcript() {
         struct StartFailingHarness(TestHarness);
