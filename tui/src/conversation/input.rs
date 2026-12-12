@@ -174,10 +174,9 @@ impl Tui {
                     .is_empty() =>
             {
                 if text.is_empty() {
-                    self.paste_image(true);
+                    self.paste_image();
                 } else {
                     self.conversation.input.insert_str(text);
-                    self.paste_image(false);
                 }
             }
             _ => {}
@@ -304,7 +303,7 @@ impl Tui {
         }
 
         if is_image_paste_key(key.code, key.modifiers) {
-            self.paste_image(true);
+            self.paste_image();
             return;
         }
 
@@ -344,11 +343,10 @@ impl Tui {
         true
     }
 
-    fn paste_image(&mut self, report_error: bool) {
+    fn paste_image(&mut self) {
         match load_clipboard_image(self.image_picker.clone()) {
             Ok((image, preview)) => self.conversation.add_pasted_image(image, preview),
-            Err(error) if report_error => self.toasts.error(format!("Image paste failed: {error}")),
-            Err(_) => {}
+            Err(error) => self.toasts.error(format!("Image paste failed: {error}")),
         }
     }
 
