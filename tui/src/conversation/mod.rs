@@ -107,6 +107,11 @@ impl Default for ConversationView {
 }
 
 impl ConversationView {
+    pub(super) fn restore_draft(&mut self, draft: &str) {
+        self.input = prompt_editor();
+        self.input.insert_str(draft);
+    }
+
     fn sync_elicitation(
         &mut self,
         request: Option<&t2code_harness::ElicitationRequest>,
