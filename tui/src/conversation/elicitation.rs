@@ -36,7 +36,6 @@ struct FormState {
     skipped: Vec<bool>,
     focused_question: usize,
     questions: Vec<usize>,
-    editing_custom_answer: bool,
     fields: Vec<FieldState>,
     error: Option<String>,
 }
@@ -105,6 +104,12 @@ impl ElicitationState {
             return;
         };
         let input = state.input_field(form);
+        if let Some(&field) = state.questions.get(state.focused_question)
+            && input != field
+            && let FieldState::SingleSelect { cursor, selected } = &mut state.fields[field]
+        {
+            *selected = Some(*cursor);
+        }
         if let Some(FieldState::Text { value, cursor }) = state.fields.get_mut(input) {
             let sanitized = text.replace(['\r', '\n'], " ");
             let byte_index = char_to_byte_index(value, *cursor);
@@ -168,7 +173,6 @@ impl FormState {
                 })
                 .map(|(index, _)| index)
                 .collect(),
-            editing_custom_answer: false,
             fields: form.fields.iter().map(FieldState::new).collect(),
             error: None,
         }
@@ -188,15 +192,20 @@ impl FormState {
     }
 
     fn input_field(&self, form: &ElicitationForm) -> usize {
-        self.questions
-            .get(self.focused_question)
-            .map_or(self.fields.len(), |&field| {
-                if self.editing_custom_answer {
-                    Self::custom_field(form, field).unwrap_or(field)
-                } else {
-                    field
-                }
-            })
+        let Some(&field) = self.questions.get(self.focused_question) else {
+            return self.fields.len();
+        };
+        if let (
+            ElicitationFieldKind::SingleSelect { options, .. },
+            FieldState::SingleSelect { cursor, .. },
+        ) = (&form.fields[field].kind, &self.fields[field])
+            && let Some(option) = options.get(*cursor)
+            && Some(option.value.as_str()) == Self::custom_option(form, field)
+            && let Some(note) = Self::custom_field(form, field)
+        {
+            return note;
+        }
+        field
     }
 
     fn handle_key(&mut self, form: &ElicitationForm, key: KeyEvent) -> Option<ElicitationCommand> {
@@ -236,42 +245,27 @@ impl FormState {
                 self.skipped[current] = true;
             }
             self.focused_question = index;
-            self.editing_custom_answer = false;
             self.error = None;
             return None;
         }
 
         let field = self.questions[self.focused_question];
-        if key.code == KeyCode::Enter && self.skipped[field] {
-            if let (
-                ElicitationFieldKind::SingleSelect { options, .. },
-                FieldState::SingleSelect { cursor, selected },
-            ) = (&form.fields[field].kind, &mut self.fields[field])
-                && options.get(*cursor).is_some_and(|option| {
-                    Some(option.value.as_str()) == Self::custom_option(form, field)
-                })
-                && Self::custom_field(form, field).is_some()
-            {
+        let input = self.input_field(form);
+        if input != field && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            if let FieldState::SingleSelect { cursor, selected } = &mut self.fields[field] {
                 *selected = Some(*cursor);
-                self.editing_custom_answer = true;
-                self.skipped[field] = false;
-                return None;
             }
-            return self.try_submit(form);
-        }
-        if self.editing_custom_answer {
+            self.skipped[field] = false;
             if key.code == KeyCode::Enter {
-                self.editing_custom_answer = false;
                 return self.try_submit(form);
             }
-            if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
-                let index = self.input_field(form);
-                edit_text(&mut self.fields[index], key);
-                self.skipped[field] = false;
-                self.error = None;
-                return None;
-            }
-            self.editing_custom_answer = false;
+            edit_text(&mut self.fields[input], key);
+            self.confirmed[field] = false;
+            self.error = None;
+            return None;
+        }
+        if key.code == KeyCode::Enter && self.skipped[field] {
+            return self.try_submit(form);
         }
 
         let numbered_option = match key {
@@ -296,18 +290,12 @@ impl FormState {
                     } else {
                         numbered_option?
                     };
-                    let option = options.get(index)?;
+                    options.get(index)?;
                     *cursor = index;
                     *selected = Some(index);
                     self.skipped[field] = false;
                     self.confirmed[field] = false;
                     self.error = None;
-                    if Some(option.value.as_str()) == Self::custom_option(form, field)
-                        && Self::custom_field(form, field).is_some()
-                    {
-                        self.editing_custom_answer = true;
-                        return None;
-                    }
                     if key.code == KeyCode::Enter {
                         return self.try_submit(form);
                     }
@@ -391,7 +379,6 @@ impl FormState {
                 }
             };
             if !self.confirmed[index] {
-                self.editing_custom_answer = custom.is_some();
                 self.error = Some("Enter an answer".to_owned());
                 return None;
             }
@@ -401,7 +388,6 @@ impl FormState {
                 .find(|&question| !self.confirmed[self.questions[question]])
             {
                 self.focused_question = next;
-                self.editing_custom_answer = false;
                 self.error = None;
                 return None;
             }
@@ -421,13 +407,11 @@ impl FormState {
                             }
                             Ok(None) => {
                                 self.focused_question = question;
-                                self.editing_custom_answer = true;
                                 self.error = Some("Enter a custom answer".to_owned());
                                 return None;
                             }
                             Err(message) => {
                                 self.focused_question = question;
-                                self.editing_custom_answer = true;
                                 self.error = Some(message);
                                 return None;
                             }
@@ -438,7 +422,6 @@ impl FormState {
                 Ok(None) => {}
                 Err(message) => {
                     self.focused_question = question;
-                    self.editing_custom_answer = false;
                     self.error = Some(message);
                     return None;
                 }
@@ -810,13 +793,12 @@ impl ElicitationPrompt {
                         &mut lines,
                         field,
                         &form_state.fields[index],
-                        FormState::custom_option(form, index),
+                        FormState::custom_option(form, index).zip(
+                            FormState::custom_field(form, index)
+                                .map(|note| &form_state.fields[note]),
+                        ),
                         text_width,
                     );
-                    if form_state.editing_custom_answer {
-                        render_text(&mut lines, &form_state.fields[form_state.input_field(form)]);
-                        focus_line = lines.len() - 1;
-                    }
                 }
                 if let Some(error) = &form_state.error {
                     push_wrapped(
@@ -918,7 +900,7 @@ fn render_answer(
     lines: &mut Vec<Line<'static>>,
     field: &ElicitationField,
     state: &FieldState,
-    custom_option: Option<&str>,
+    custom_option: Option<(&str, &FieldState)>,
     width: u16,
 ) -> usize {
     let mut focused = lines.len();
@@ -928,15 +910,35 @@ fn render_answer(
             FieldState::SingleSelect { cursor, .. },
         ) => {
             for (index, option) in options.iter().enumerate() {
-                let label = if Some(option.value.as_str()) == custom_option {
-                    "Other"
-                } else {
-                    &option.title
-                };
-                if *cursor == index {
+                let active = *cursor == index;
+                if active {
                     focused = lines.len();
                 }
-                render_option(lines, label, *cursor == index, width);
+                if let Some((_, note @ FieldState::Text { value, .. })) =
+                    custom_option.filter(|(key, _)| *key == option.value)
+                {
+                    if value.is_empty() {
+                        let marker = if active { "› " } else { "  " };
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                marker,
+                                Style::default()
+                                    .fg(Color::Blue)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled("Other…", Style::default().fg(Color::DarkGray)),
+                        ]));
+                    } else if active {
+                        render_text(lines, note);
+                    } else {
+                        lines.push(Line::from(format!(
+                            "  {}",
+                            ellipsis_line(value, width.saturating_sub(2))
+                        )));
+                    }
+                } else {
+                    render_option(lines, &option.title, active, width);
+                }
             }
         }
         (
@@ -1299,7 +1301,26 @@ mod tests {
         let first = prompt(&state);
         assert!(first.contains("1 of 2"));
         assert!(first.lines().any(|line| line == "› Staging"));
-        assert!(first.lines().any(|line| line == "  Other"));
+        assert!(first.lines().any(|line| line == "  Other…"));
+        let mut draft = ElicitationState::for_request(&request);
+        assert!(draft.handle_key(&request, key(KeyCode::Up)).is_none());
+        assert!(prompt(&draft).contains("› Other…"));
+        assert_eq!(prompt(&draft).lines().count(), first.lines().count());
+        assert!(draft.handle_key(&request, key(KeyCode::Enter)).is_none());
+        for ch in "jk3".chars() {
+            assert!(draft.handle_key(&request, key(KeyCode::Char(ch))).is_none());
+        }
+        assert!(prompt(&draft).contains("› jk3"));
+        assert_eq!(prompt(&draft).lines().count(), first.lines().count());
+        for code in [KeyCode::Down, KeyCode::Up, KeyCode::Right, KeyCode::Left] {
+            assert!(draft.handle_key(&request, key(code)).is_none());
+        }
+        draft.handle_paste(&request, "Zed");
+        assert!(prompt(&draft).contains("› jk3Zed"));
+        assert!(draft.handle_key(&request, key(KeyCode::Right)).is_none());
+        assert!(draft.handle_key(&request, key(KeyCode::Left)).is_none());
+        assert!(draft.handle_key(&request, key(KeyCode::Enter)).is_none());
+        assert!(prompt(&draft).contains("2 of 2"));
         assert!(!first.contains("2 of 2"));
         assert!(!first.contains("enter"));
         assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
