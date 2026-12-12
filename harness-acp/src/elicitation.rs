@@ -34,7 +34,6 @@ pub(crate) fn from_acp_request(
     Some(ElicitationRequest {
         id,
         message: request.message.clone(),
-        blocks_turn: true,
         mode,
     })
 }
@@ -56,7 +55,6 @@ fn from_acp_schema(schema: &ElicitationSchema) -> Option<ElicitationForm> {
     }
 
     Some(ElicitationForm {
-        custom_answers: Default::default(),
         title: schema.title.clone(),
         description: schema.description.clone(),
         fields,
@@ -293,7 +291,6 @@ mod tests {
         );
 
         let converted = from_acp_request("1".to_owned(), &request).expect("form converts");
-        assert!(converted.blocks_turn);
         assert_eq!(converted.id, "1");
         assert_eq!(converted.message, "Provide deployment parameters");
         let ElicitationMode::Form(form) = converted.mode else {

@@ -2639,8 +2639,6 @@ dependencies = [
 name = "t2code-harness-codex"
 version = "0.1.0"
 dependencies = [
- "agent-client-protocol",
- "serde_json",
  "t2code-harness",
  "t2code-harness-acp",
  "tempfile",

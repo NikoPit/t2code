@@ -26,15 +26,14 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationMode, ElicitationRequest,
-    ElicitationResponse, FollowUpRequest, HarnessError, PromptImage, PromptInput, RunEvent,
-    RunOutcome, SessionCommand, SessionHandle,
+    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationResponse, FollowUpRequest,
+    HarnessError, PromptImage, PromptInput, RunEvent, RunOutcome, SessionCommand, SessionHandle,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ElicitationHooks, ModelMetadataCache,
+    ModelMetadataCache,
     activity::{approval_description, permission_response},
     connection::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
@@ -47,7 +46,6 @@ use crate::{
 };
 
 pub(crate) struct SessionContext {
-    pub(crate) elicitation_hooks: Option<ElicitationHooks>,
     pub(crate) display_name: &'static str,
     pub(crate) session_configs: Vec<(String, String)>,
     pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
@@ -70,11 +68,9 @@ static NEXT_ELICITATION_ID: AtomicU64 = AtomicU64::new(0);
 struct PendingElicitation {
     responder: Responder<CreateElicitationResponse>,
     url_id: Option<String>,
-    request: ElicitationRequest,
 }
 
 struct Elicitations {
-    hooks: Option<ElicitationHooks>,
     requests: mpsc::UnboundedReceiver<(
         CreateElicitationRequest,
         Responder<CreateElicitationResponse>,
@@ -93,31 +89,18 @@ impl Elicitations {
         let id = NEXT_ELICITATION_ID
             .fetch_add(1, Ordering::Relaxed)
             .to_string();
-        let Some(mut event) = from_acp_request(id.clone(), &request) else {
+        let Some(event) = from_acp_request(id.clone(), &request) else {
             let _ = responder.respond(CreateElicitationResponse::new(
                 AcpElicitationAction::Decline,
             ));
             return true;
         };
-        if let Some(hooks) = self.hooks {
-            let options = (hooks.request_options)(&request, &event);
-            event.blocks_turn = options.blocks_turn;
-            if let ElicitationMode::Form(form) = &mut event.mode {
-                form.custom_answers = options.custom_answers;
-            }
-        }
         let url_id = match &request.mode {
             AcpElicitationMode::Url(url) => Some(url.elicitation_id.to_string()),
             _ => None,
         };
-        self.pending.insert(
-            id,
-            PendingElicitation {
-                responder,
-                url_id,
-                request: event.clone(),
-            },
-        );
+        self.pending
+            .insert(id, PendingElicitation { responder, url_id });
         events
             .send(RunEvent::ElicitationRequired(event))
             .await
@@ -126,15 +109,8 @@ impl Elicitations {
 
     async fn respond(&mut self, response: ElicitationResponse, events: &mpsc::Sender<RunEvent>) {
         if let Some(pending) = self.pending.remove(&response.id) {
-            let text = self
-                .hooks
-                .and_then(|hooks| (hooks.reply_text)(&pending.request, &response.action));
             let reply = to_acp_response(response.action, pending.url_id.is_some());
-            if pending.responder.respond(reply).is_ok()
-                && let Some(text) = text
-            {
-                let _ = events.send(RunEvent::UserElicitationReply { text }).await;
-            }
+            let _ = pending.responder.respond(reply);
             let _ = events
                 .send(RunEvent::ElicitationResolved { id: response.id })
                 .await;
@@ -359,7 +335,6 @@ async fn run_session(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |connection| {
-            let hooks = context.elicitation_hooks;
             drive_session(
                 connection,
                 context,
@@ -373,7 +348,6 @@ async fn run_session(
                     updates: update_rx,
                     permissions: permission_rx,
                     elicitations: Elicitations {
-                        hooks,
                         requests: elicitation_rx,
                         completions: completion_rx,
                         pending: HashMap::new(),

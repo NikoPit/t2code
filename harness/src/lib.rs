@@ -6,9 +6,9 @@ mod error;
 pub mod test_support;
 
 pub use elicitation::{
-    ElicitationAction, ElicitationCustomAnswer, ElicitationField, ElicitationFieldKind,
-    ElicitationForm, ElicitationMode, ElicitationOption, ElicitationRequest, ElicitationResponse,
-    ElicitationStringFormat, ElicitationUrl, ElicitationValue,
+    ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm, ElicitationMode,
+    ElicitationOption, ElicitationRequest, ElicitationResponse, ElicitationStringFormat,
+    ElicitationUrl, ElicitationValue,
 };
 pub use error::HarnessError;
 
@@ -273,10 +273,6 @@ pub enum RunEvent {
     /// Complete assistant text for an item, replacing any streamed text for that item.
     AssistantMessage {
         item_id: TranscriptMessageId,
-        text: String,
-    },
-    /// A user reply submitted through a form during the current turn.
-    UserElicitationReply {
         text: String,
     },
     Activity {
