@@ -100,6 +100,11 @@ impl Default for ConversationView {
 }
 
 impl ConversationView {
+    pub(super) fn restore_draft(&mut self, draft: &str) {
+        self.input = prompt_editor();
+        self.input.insert_str(draft);
+    }
+
     fn image_preview_height(&self) -> u16 {
         self.pending_images
             .iter()

@@ -79,6 +79,7 @@ impl Tui {
         let sent_image_previews = std::mem::take(&mut self.conversation.sent_image_previews);
         self.conversation = ConversationView::default();
         self.conversation.sent_image_previews = sent_image_previews;
+        self.load_current_draft();
         let session_id = self
             .app
             .conversation()

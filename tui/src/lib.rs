@@ -9,7 +9,12 @@ mod wrapping;
 #[cfg(test)]
 mod test_support;
 
-use std::{ops::ControlFlow, path::PathBuf, time::Duration};
+use std::{
+    hash::{Hash, Hasher},
+    ops::ControlFlow,
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::Result;
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -72,6 +77,24 @@ struct Tui {
     image_picker: Option<Picker>,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
+}
+
+fn draft_path(working_dir: &std::path::Path, harness_id: &str, thread_id: &str) -> Option<PathBuf> {
+    let state_dir = std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    working_dir.hash(&mut hasher);
+    harness_id.hash(&mut hasher);
+    thread_id.hash(&mut hasher);
+    Some(
+        state_dir
+            .join("t2code/drafts")
+            .join(format!("{:016x}.txt", hasher.finish())),
+    )
 }
 
 impl Tui {
@@ -285,6 +308,42 @@ impl Tui {
         };
         self.conversation.input.insert_str(&pending.text);
         self.conversation.history_scroll = 0;
+    }
+
+    fn current_draft_path(&self) -> Option<PathBuf> {
+        let session = self.app.conversation().focused_session()?;
+        let thread = session.current_thread.as_ref()?;
+        let working_dir = thread
+            .working_dir
+            .as_deref()
+            .unwrap_or(self.app.working_dir());
+        draft_path(working_dir, thread.harness_id.as_ref(), &thread.id)
+    }
+
+    fn load_current_draft(&mut self) {
+        let Some(path) = self.current_draft_path() else {
+            return;
+        };
+        if let Ok(draft) = std::fs::read_to_string(path) {
+            self.conversation.restore_draft(&draft);
+        }
+    }
+
+    fn save_current_draft(&mut self) {
+        if self.screen != Screen::Conversation {
+            return;
+        }
+        let Some(path) = self.current_draft_path() else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let result = std::fs::create_dir_all(parent)
+            .and_then(|()| std::fs::write(&path, self.conversation.input.lines().join("\n")));
+        if let Err(error) = result {
+            self.toasts.error(format!("Could not save draft: {error}"));
+        }
     }
 }
 
@@ -544,8 +603,12 @@ where
                         thread_load = None;
                     }
                     pending_action = ui.start_thread_action(action, harnesses).await;
-                } else if ui.handle_terminal_event(event, harnesses).await.is_break() {
-                    break;
+                } else {
+                    let should_quit = ui.handle_terminal_event(event, harnesses).await.is_break();
+                    ui.save_current_draft();
+                    if should_quit {
+                        break;
+                    }
                 }
             }
             RuntimeInput::Terminal(Some(Err(error))) => return Err(error.into()),
