@@ -98,7 +98,7 @@ impl UpdateReducer {
         self.hidden_tool_call_id_prefixes.push(prefix);
     }
 
-    fn hides_tool_call(&self, id: &ToolCallId) -> bool {
+    fn is_tool_call_hidden(&self, id: &ToolCallId) -> bool {
         self.hidden_tool_call_id_prefixes
             .iter()
             .any(|prefix| id.0.starts_with(prefix))
@@ -150,14 +150,14 @@ impl UpdateReducer {
             SessionUpdate::ToolCall(tool_call) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                if !self.hides_tool_call(&tool_call.tool_call_id) {
+                if !self.is_tool_call_hidden(&tool_call.tool_call_id) {
                     events.extend(self.insert_tool_call(tool_call).live_events());
                 }
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                if !self.hides_tool_call(&update.tool_call_id) {
+                if !self.is_tool_call_hidden(&update.tool_call_id) {
                     events.extend(self.upsert_tool_call_update(update).live_events());
                 }
             }
@@ -204,14 +204,14 @@ impl UpdateReducer {
             SessionUpdate::ToolCall(tool_call) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                if !self.hides_tool_call(&tool_call.tool_call_id) {
+                if !self.is_tool_call_hidden(&tool_call.tool_call_id) {
                     self.insert_tool_call(tool_call).replay_messages(messages);
                 }
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                if !self.hides_tool_call(&update.tool_call_id) {
+                if !self.is_tool_call_hidden(&update.tool_call_id) {
                     self.upsert_tool_call_update(update)
                         .replay_messages(messages);
                 }
