@@ -15,23 +15,7 @@ use super::{ConversationView, PendingImage};
 pub(super) fn load_clipboard_image(
     picker: Option<Picker>,
 ) -> std::result::Result<(PromptImage, Option<Protocol>), String> {
-    let clipboard_rs_error = match ClipboardContext::new() {
-        Ok(clipboard) => match clipboard.get_image() {
-            Ok(image) => match image.to_rgba8() {
-                Ok(rgba) => {
-                    if let Some(image) = prepare_image(rgba, picker.as_ref()) {
-                        return Ok(image);
-                    }
-                    "clipboard-rs could not prepare the image".to_owned()
-                }
-                Err(error) => format!("clipboard-rs could not decode the image: {error}"),
-            },
-            Err(error) => format!("clipboard-rs found no image: {error}"),
-        },
-        Err(error) => format!("clipboard-rs could not open the clipboard: {error}"),
-    };
-
-    let arboard_result = (|| {
+    let arboard_error = match (|| {
         let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
         let image = clipboard.get_image().map_err(|error| error.to_string())?;
         let width = u32::try_from(image.width).map_err(|error| error.to_string())?;
@@ -39,10 +23,22 @@ pub(super) fn load_clipboard_image(
         let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())
             .ok_or_else(|| "invalid RGBA image data".to_owned())?;
         prepare_image(rgba, picker.as_ref()).ok_or_else(|| "could not prepare image".to_owned())
+    })() {
+        Ok(image) => return Ok(image),
+        Err(error) => error,
+    };
+
+    let clipboard_rs_result = (|| {
+        let clipboard = ClipboardContext::new().map_err(|error| error.to_string())?;
+        let image = clipboard.get_image().map_err(|error| error.to_string())?;
+        let rgba = image.to_rgba8().map_err(|error| error.to_string())?;
+        prepare_image(rgba, picker.as_ref()).ok_or_else(|| "could not prepare image".to_owned())
     })();
 
-    arboard_result.map_err(|arboard_error| {
-        format!("{clipboard_rs_error}. arboard fallback failed: {arboard_error}")
+    clipboard_rs_result.map_err(|clipboard_rs_error| {
+        format!(
+            "arboard failed: {arboard_error}. clipboard-rs fallback failed: {clipboard_rs_error}"
+        )
     })
 }
 
@@ -52,9 +48,13 @@ fn prepare_image(
 ) -> Option<(PromptImage, Option<Protocol>)> {
     let (width, height) = (rgba.width(), rgba.height());
     let mut encoded = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut encoded)
-        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
-        .ok()?;
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut encoded,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    )
+    .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+    .ok()?;
     let preview = picker.and_then(|picker| {
         picker
             .new_protocol(
@@ -174,7 +174,7 @@ impl Tui {
                     .is_empty() =>
             {
                 if text.is_empty() {
-                    self.paste_image();
+                    self.paste_image(true);
                 } else {
                     self.conversation.input.insert_str(text);
                 }
@@ -303,7 +303,7 @@ impl Tui {
         }
 
         if is_image_paste_key(key.code, key.modifiers) {
-            self.paste_image();
+            self.paste_image(true);
             return;
         }
 
@@ -343,10 +343,11 @@ impl Tui {
         true
     }
 
-    fn paste_image(&mut self) {
+    fn paste_image(&mut self, report_error: bool) {
         match load_clipboard_image(self.image_picker.clone()) {
             Ok((image, preview)) => self.conversation.add_pasted_image(image, preview),
-            Err(error) => self.toasts.error(format!("Image paste failed: {error}")),
+            Err(error) if report_error => self.toasts.error(format!("Image paste failed: {error}")),
+            Err(_) => {}
         }
     }
 
