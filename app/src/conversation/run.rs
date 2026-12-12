@@ -3,32 +3,37 @@ use t2code_harness::{
     AgentStatus, ApprovalDecision, ElicitationAction, HarnessSet, PromptImage, RunEvent,
 };
 
-use super::{RunUpdate, SessionId};
+use super::{PromptSubmission, RunUpdate, SessionId};
 use crate::App;
 
 impl App {
     pub async fn next_run_event(&mut self) -> Option<RunUpdate> {
         loop {
-            let mut runs = FuturesUnordered::new();
+            let mut sessions = FuturesUnordered::new();
             for (session_id, session) in &mut self.conversation.sessions {
-                if let Some(run) = session.active_run.as_mut() {
+                if let Some(handle) = session.session.handle_mut() {
                     let session_id = *session_id;
-                    runs.push(async move { (session_id, run.next_event().await) });
+                    sessions.push(async move { (session_id, handle.next_event().await) });
                 }
             }
-            if runs.is_empty() {
+            if sessions.is_empty() {
                 return pending().await;
             }
-            let Some((session_id, event)) = runs.next().await else {
-                return None;
-            };
-            drop(runs);
+            let (session_id, event) = sessions.next().await?;
+            drop(sessions);
+            if event.is_none()
+                && let Some(session) = self.conversation.session_mut(session_id)
+                && !session.has_active_turn()
+            {
+                session.session_closed();
+                continue;
+            }
             let update = RunUpdate { session_id, event };
             if self.config.auto_approve_requests
                 && let Some(RunEvent::ApprovalRequired(request)) = &update.event
                 && let Some(session) = self.conversation.session_mut(session_id)
-                && let Some(run) = &session.active_run
-                && run
+                && let Some(handle) = session.session.handle()
+                && handle
                     .respond(request.id.clone(), ApprovalDecision::Allow)
                     .await
                     .is_ok()
@@ -52,11 +57,19 @@ impl App {
         };
         let thread_id_changed = matches!(event, Some(RunEvent::ThreadIdChanged(_)));
         let finished = matches!(event, Some(RunEvent::Finished(_)) | None);
+        let post_turn_assistant = !session.has_active_turn()
+            && matches!(
+                event,
+                Some(RunEvent::AssistantMessage { .. } | RunEvent::AssistantTextDelta { .. })
+            );
+        let was_running = session.is_running();
         let previous_thread = session.current_thread.clone();
         match event {
             Some(event) => session.apply_run_event(event),
             None => session.run_disconnected(),
         }
+        let background_finished =
+            !session.has_active_turn() && was_running && !session.is_running();
         if thread_id_changed {
             self.threads.upsert_session_thread(session);
         }
@@ -69,7 +82,7 @@ impl App {
                     self.conversation.unread_threads.set(&previous, false);
                 }
             }
-            if finished {
+            if finished || background_finished || post_turn_assistant {
                 self.conversation.unread_threads.set(&thread, true);
             }
         }
@@ -77,8 +90,10 @@ impl App {
 
     pub async fn shutdown(&mut self) {
         for session in self.conversation.sessions.values() {
-            if let Some(run) = &session.active_run {
-                run.cancel();
+            if session.has_active_turn()
+                && let Some(handle) = session.session.handle()
+            {
+                handle.cancel_turn();
             }
         }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -91,23 +106,27 @@ impl App {
             }
         })
         .await;
+        for session in self.conversation.sessions.values_mut() {
+            session.close_session().await;
+        }
     }
 
     pub fn apply_run_event(&mut self, event: RunEvent) {
         self.apply_run_update(Some(event));
     }
 
-    /// Returns whether the prompt was accepted for dispatch.
+    /// Sends a prompt to the focused thread's agent.
     ///
-    /// Follow-ups stay pending until the run reports that the backend accepted them.
+    /// When the agent is idle, this dispatches the prompt as a new turn on the current thread.
+    /// When a turn is already active, it queues the prompt as a follow-up until accepted.
     pub async fn submit_prompt(
         &mut self,
         prompt: String,
         images: Vec<PromptImage>,
         harnesses: &(impl HarnessSet + ?Sized),
-    ) -> bool {
+    ) -> anyhow::Result<PromptSubmission> {
         let Some(session) = self.conversation.focused_session() else {
-            return false;
+            return Ok(PromptSubmission::Ignored);
         };
         let working_dir = session
             .current_thread
@@ -118,33 +137,29 @@ impl App {
             .current_thread
             .as_ref()
             .map(|thread| thread.harness_id.clone());
-        let harness = match harnesses.resolve_harness(harness_id.as_ref()) {
-            Ok(harness) => harness,
-            Err(error) => {
-                if let Some(session) = self.conversation.focused_session_mut() {
-                    session.status = Some(AgentStatus::Error(error.to_string()));
-                }
-                return false;
-            }
-        };
+        let harness = harnesses.resolve_harness(harness_id.as_ref())?;
         let session = self
             .conversation
             .focused_session_mut()
             .expect("focused session remains available");
-        let accepted = session
+        let submission = session
             .submit_prompt(working_dir, prompt, images, harness)
-            .await;
-        if accepted {
+            .await?;
+        if submission.entry_id().is_some() {
             self.threads.upsert_session_thread(session);
-            self.conversation.mark_focused_completion_seen();
         }
-        accepted
+        Ok(submission)
     }
 
-    pub async fn respond_to_approval(&mut self, id: String, decision: ApprovalDecision) {
+    pub async fn respond_to_approval(
+        &mut self,
+        id: String,
+        decision: ApprovalDecision,
+    ) -> anyhow::Result<()> {
         if let Some(session) = self.conversation.focused_session_mut() {
-            session.respond_to_approval(id, decision).await;
+            session.respond_to_approval(id, decision).await?;
         }
+        Ok(())
     }
 
     pub async fn respond_to_elicitation(&mut self, id: String, action: ElicitationAction) {
@@ -157,10 +172,13 @@ impl App {
         let Some(session) = self.conversation.focused_session_mut() else {
             return false;
         };
-        let Some(run) = &session.active_run else {
+        if !session.has_active_turn() {
+            return false;
+        }
+        let Some(handle) = session.session.handle() else {
             return false;
         };
-        run.cancel();
+        handle.cancel_turn();
         session.status = Some(AgentStatus::Cancelling);
         true
     }

@@ -34,6 +34,7 @@
                 ./harness
                 ./harness-acp
                 ./harness-antigravity
+                ./harness-claude-code
                 ./harness-codex
                 ./harness-command-code
                 ./harness-hermes

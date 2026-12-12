@@ -15,18 +15,21 @@ pub use error::HarnessError;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Result;
 use async_trait::async_trait;
 use derive_more::{AsRef, Display, From};
-use tokio::sync::mpsc;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
-pub struct RunRequest {
-    pub working_dir: PathBuf,
-    pub thread_id: String,
+pub struct PromptInput {
     pub prompt: String,
     pub images: Vec<PromptImage>,
     pub model_settings: ModelSettings,
@@ -38,7 +41,8 @@ pub struct PromptImage {
     pub data: std::sync::Arc<[u8]>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelSettings {
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -65,7 +69,7 @@ pub struct ModelCatalog {
 }
 
 /// Identifies a registered harness (for example, `"codex"` or `"antigravity"`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, From)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, From, Serialize, Deserialize)]
 #[as_ref(str)]
 #[from(forward)]
 pub struct HarnessId(String);
@@ -227,11 +231,10 @@ pub struct FollowUpRequest {
 pub enum AgentStatus {
     Starting,
     Working,
+    RunningInBackground,
     WaitingForApproval,
     WaitingForInput,
     Cancelling,
-    Cancelled,
-    Error(String),
     Custom { text: String, show_spinner: bool },
 }
 
@@ -240,27 +243,20 @@ impl AgentStatus {
         match self {
             Self::Starting => "Starting",
             Self::Working => "Working",
+            Self::RunningInBackground => "Running in background",
             Self::WaitingForApproval => "Waiting for approval",
             Self::WaitingForInput => "Waiting for input",
             Self::Cancelling => "Cancelling",
-            Self::Cancelled => "Cancelled",
-            Self::Error(text) => text,
             Self::Custom { text, .. } => text,
         }
     }
 
     pub fn show_spinner(&self) -> bool {
         match self {
-            Self::Starting | Self::Working | Self::Cancelling => true,
-            Self::WaitingForApproval | Self::WaitingForInput | Self::Cancelled | Self::Error(_) => {
-                false
-            }
+            Self::Starting | Self::Working | Self::RunningInBackground | Self::Cancelling => true,
+            Self::WaitingForApproval => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
-    }
-
-    pub fn is_error(&self) -> bool {
-        matches!(self, Self::Error(_))
     }
 }
 
@@ -311,36 +307,57 @@ pub enum RunOutcome {
     Cancelled,
 }
 
-pub struct RunHandle {
-    events: mpsc::Receiver<RunEvent>,
-    cancel: CancellationToken,
-    approvals: mpsc::Sender<ApprovalResponse>,
-    elicitations: mpsc::Sender<ElicitationResponse>,
-    follow_ups: mpsc::Sender<FollowUpRequest>,
+/// Requests from the app to a backend's session task, sent through a [`SessionHandle`].
+///
+/// Backends receive these on the channel passed to [`SessionHandle::new`].
+pub enum SessionCommand {
+    Prompt {
+        input: PromptInput,
+        ack: oneshot::Sender<Result<()>>,
+    },
+    FollowUp(FollowUpRequest),
+    Approval(ApprovalResponse),
+    CancelTurn,
+    Close {
+        done: oneshot::Sender<()>,
+    },
 }
 
-impl RunHandle {
-    /// Creates a run handle from backend-owned channels and a cancellation token.
+const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Persistent handle to an open thread session.
+///
+/// A single `SessionHandle` spans multiple prompt turns and receives post-turn
+/// updates and approval requests while the session stays open. Calling
+/// [`Self::cancel_turn`] cancels only the active turn; calling [`Self::close`]
+/// or dropping the handle tears down the session.
+pub struct SessionHandle {
+    events: mpsc::Receiver<RunEvent>,
+    commands: mpsc::UnboundedSender<SessionCommand>,
+    shutdown: CancellationToken,
+    supports_follow_ups: bool,
+}
+
+impl SessionHandle {
+    /// Creates a session handle from backend-owned event/command channels and a shutdown token.
     pub fn new(
         events: mpsc::Receiver<RunEvent>,
-        cancel: CancellationToken,
-        approvals: mpsc::Sender<ApprovalResponse>,
-        follow_ups: mpsc::Sender<FollowUpRequest>,
+        commands: mpsc::UnboundedSender<SessionCommand>,
+        shutdown: CancellationToken,
     ) -> Self {
         let (elicitations, _) = mpsc::channel(1);
         Self {
             events,
-            cancel,
-            approvals,
-            elicitations,
-            follow_ups,
+            commands,
+            shutdown,
+            supports_follow_ups: true,
         }
     }
 
-    /// Attaches a channel for delivering elicitation responses to the backend.
+    /// Configures whether [`Self::queue_follow_up`] accepts follow-up messages.
     #[must_use]
-    pub fn with_elicitations(mut self, elicitations: mpsc::Sender<ElicitationResponse>) -> Self {
-        self.elicitations = elicitations;
+    pub fn with_follow_ups(mut self, enabled: bool) -> Self {
+        self.supports_follow_ups = enabled;
         self
     }
 
@@ -348,8 +365,20 @@ impl RunHandle {
         self.events.recv().await
     }
 
-    pub fn cancel(&self) {
-        self.cancel.cancel();
+    /// Sends a prompt turn to this session and waits for the backend to accept it.
+    pub async fn send_prompt(&self, input: PromptInput) -> Result<()> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.commands
+            .send(SessionCommand::Prompt { input, ack: ack_tx })
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))?
+    }
+
+    /// Cancels the currently active turn without closing the session.
+    pub fn cancel_turn(&self) {
+        let _ = self.commands.send(SessionCommand::CancelTurn);
     }
 
     /// Queues a tracked follow-up without waiting for the backend response.
@@ -359,23 +388,36 @@ impl RunHandle {
         text: String,
         images: Vec<PromptImage>,
     ) -> Result<()> {
-        self.follow_ups
-            .try_send(FollowUpRequest { id, text, images })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Closed(_) => {
-                    anyhow::anyhow!("the run has already ended")
-                }
-                mpsc::error::TrySendError::Full(_) => {
-                    anyhow::anyhow!("too many follow-ups are queued")
-                }
-            })
+        if !self.supports_follow_ups {
+            anyhow::bail!("follow-up messages are not supported");
+        }
+        self.commands
+            .send(SessionCommand::FollowUp(FollowUpRequest {
+                id,
+                text,
+                images,
+            }))
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 
+    /// Responds to an approval request from either the active turn or a background task.
     pub async fn respond(&self, id: String, decision: ApprovalDecision) -> Result<()> {
-        self.approvals
-            .send(ApprovalResponse { id, decision })
-            .await
-            .map_err(|_| anyhow::anyhow!("the run has already ended"))
+        self.commands
+            .send(SessionCommand::Approval(ApprovalResponse { id, decision }))
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))
+    }
+
+    /// Gracefully closes the session and waits briefly for backend cleanup.
+    pub async fn close(self) {
+        let (done_tx, done_rx) = oneshot::channel();
+        if self
+            .commands
+            .send(SessionCommand::Close { done: done_tx })
+            .is_ok()
+        {
+            let _ = timeout(SESSION_CLOSE_TIMEOUT, done_rx).await;
+        }
+        self.shutdown.cancel();
     }
 
     pub async fn respond_elicitation(&self, id: String, action: ElicitationAction) -> Result<()> {
@@ -386,9 +428,9 @@ impl RunHandle {
     }
 }
 
-impl Drop for RunHandle {
+impl Drop for SessionHandle {
     fn drop(&mut self) {
-        self.cancel();
+        self.shutdown.cancel();
     }
 }
 
@@ -419,7 +461,8 @@ pub trait Harness: Send + Sync {
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>>;
 
-    async fn start(&self, request: RunRequest) -> Result<RunHandle>;
+    /// Opens a persistent session handle for the given thread.
+    async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
 }
 
 /// Ordered collection of harnesses available to the application.
@@ -566,7 +609,11 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn start(&self, _request: RunRequest) -> Result<RunHandle> {
+        async fn open_session(
+            &self,
+            _working_dir: &Path,
+            _thread_id: &str,
+        ) -> Result<SessionHandle> {
             Err(HarnessError::NotInstalled.into())
         }
     }

@@ -6,7 +6,7 @@ use t2code_harness::{HarnessSet, HarnessThread, ThreadMessage};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
-use super::{ThreadAction, ThreadKey, displayed_threads, thread_title};
+use super::{ThreadAction, ThreadKey, displayed_threads};
 
 pub(crate) enum ThreadActionOutcome {
     Created(anyhow::Result<HarnessThread>),
@@ -80,10 +80,8 @@ impl Tui {
         match action {
             ThreadAction::ToggleWorktrees => {
                 if let Err(error) = self.app.toggle_worktrees() {
-                    self.app
-                        .set_thread_status(Some(t2code_app::threads::ThreadStatus::error(
-                            format!("Could not toggle worktrees: {error:#}"),
-                        )));
+                    self.toasts
+                        .error(format!("Could not toggle worktrees: {error:#}"));
                 }
                 None
             }
@@ -97,11 +95,7 @@ impl Tui {
                 }))
             }
             ThreadAction::Open(thread) => {
-                let name = thread_title(&thread);
-                if self
-                    .app
-                    .prepare_thread_open(&thread, format!("Opening {name}"))
-                {
+                if self.app.prepare_thread_open(&thread) {
                     self.open_conversation();
                     return None;
                 }
@@ -120,7 +114,6 @@ impl Tui {
             }
             ThreadAction::RequestDelete(thread) => {
                 self.threads.pending_delete = Some(thread);
-                self.app.set_thread_status(None);
                 None
             }
             ThreadAction::Delete(thread) => {
@@ -141,7 +134,6 @@ impl Tui {
             }
             ThreadAction::CancelDelete => {
                 self.threads.pending_delete = None;
-                self.app.set_thread_status(None);
                 None
             }
         }
@@ -150,25 +142,26 @@ impl Tui {
     pub(crate) fn finish_thread_action(&mut self, outcome: ThreadActionOutcome) {
         match outcome {
             ThreadActionOutcome::Created(result) => {
-                if self.app.apply_thread_creation_result(result).is_ok() {
-                    self.open_conversation();
+                match self.app.apply_thread_creation_result(result) {
+                    Ok(()) => self.open_conversation(),
+                    Err(error) => self.toasts.error(format!("{error:#}")),
                 }
             }
             ThreadActionOutcome::Opened { thread, result } => {
-                if self.app.apply_thread_open_result(thread, result).is_ok() {
-                    self.open_conversation();
+                match self.app.apply_thread_open_result(thread, result) {
+                    Ok(()) => self.open_conversation(),
+                    Err(error) => self.toasts.error(error.to_string()),
                 }
             }
             ThreadActionOutcome::Deleted { thread, result } => {
-                if self
-                    .app
-                    .apply_thread_deletion_result(&thread, result)
-                    .is_ok()
-                {
-                    self.threads.selected = self
-                        .threads
-                        .selected
-                        .min(self.app.threads().items().len().saturating_sub(1));
+                match self.app.apply_thread_deletion_result(&thread, result) {
+                    Ok(()) => {
+                        self.threads.selected = self
+                            .threads
+                            .selected
+                            .min(self.displayed_thread_count().saturating_sub(1));
+                    }
+                    Err(error) => self.toasts.error(error.to_string()),
                 }
             }
         }
@@ -186,32 +179,50 @@ impl Tui {
     }
 
     pub(crate) fn selected_thread(&self) -> Option<&HarnessThread> {
-        displayed_threads(&self.app, self.threads.order.as_deref()).nth(self.threads.selected)
+        displayed_threads(&self.app, &self.threads).nth(self.threads.selected)
+    }
+
+    fn displayed_thread_count(&self) -> usize {
+        displayed_threads(&self.app, &self.threads).count()
+    }
+
+    fn toggle_show_all_threads(&mut self) {
+        let selected = self.selected_thread().cloned();
+        self.threads.show_all = !self.threads.show_all;
+        self.restore_thread_selection(selected.as_ref());
     }
 
     #[cfg(test)]
     pub(crate) async fn refresh_threads(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
         let selected = self.selected_thread().cloned();
-        if self.app.refresh_threads(harnesses).await {
+        let outcome = self.app.refresh_threads(harnesses).await;
+        if outcome.updated {
             self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
+        }
+        if let Some(error) = outcome.error {
+            self.toasts.error(error);
         }
     }
 
     pub(crate) fn apply_thread_refresh_results(&mut self, results: Vec<HarnessThreadListResult>) {
         let selected = self.selected_thread().cloned();
-        if self.app.apply_thread_refresh_results(results) {
+        let outcome = self.app.apply_thread_refresh_results(results);
+        if outcome.updated {
             self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
+        }
+        if let Some(error) = outcome.error {
+            self.toasts.error(error);
         }
     }
 
     fn update_thread_order(&mut self) {
-        let current = self
-            .app
-            .threads()
-            .items()
-            .iter()
+        let snapshot = super::ThreadListView {
+            show_all: true,
+            ..super::ThreadListView::default()
+        };
+        let current = displayed_threads(&self.app, &snapshot)
             .map(ThreadKey::from)
             .collect::<Vec<_>>();
         let Some(order) = &mut self.threads.order else {
@@ -228,13 +239,13 @@ impl Tui {
     pub(crate) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
         self.threads.selected = selected
             .and_then(|selected| {
-                displayed_threads(&self.app, self.threads.order.as_deref())
+                displayed_threads(&self.app, &self.threads)
                     .position(|thread| thread.same_thread(selected))
             })
             .unwrap_or_else(|| {
                 self.threads
                     .selected
-                    .min(self.app.threads().items().len().saturating_sub(1))
+                    .min(self.displayed_thread_count().saturating_sub(1))
             });
     }
 
@@ -246,7 +257,7 @@ impl Tui {
             .conversation()
             .focused_session()
             .and_then(|session| session.current_thread.as_ref())
-            && let Some(index) = displayed_threads(&self.app, self.threads.order.as_deref())
+            && let Some(index) = displayed_threads(&self.app, &self.threads)
                 .position(|thread| thread.same_thread(current))
         {
             self.threads.selected = index;
@@ -262,6 +273,9 @@ impl Tui {
     ) {
         if self.threads.models.is_open() {
             self.threads.models.handle_event(event, &mut self.app);
+            if let Some(error) = self.threads.models.take_save_error() {
+                self.toasts.error(error);
+            }
             return;
         }
         if let Some(action) = self.thread_action_for_event(&event) {
@@ -279,7 +293,7 @@ impl Tui {
                         MouseEventKind::ScrollUp => self.threads.move_selection_up(),
                         MouseEventKind::ScrollDown => self
                             .threads
-                            .move_selection_down(self.app.threads().items().len()),
+                            .move_selection_down(self.displayed_thread_count()),
                         _ => break,
                     }
                 }
@@ -291,6 +305,9 @@ impl Tui {
             return;
         }
         match key.code {
+            KeyCode::Esc if key.modifiers.is_empty() => {
+                self.toasts.clear();
+            }
             KeyCode::Char('m') if key.modifiers.is_empty() => {
                 self.threads.models.open(
                     self.app.new_thread_harness_id(),
@@ -298,14 +315,15 @@ impl Tui {
                     ModelPickerTarget::NewThread,
                 );
             }
+            KeyCode::Char('a') if key.modifiers.is_empty() => self.toggle_show_all_threads(),
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self
                 .threads
-                .move_selection_down(self.app.threads().items().len()),
+                .move_selection_down(self.displayed_thread_count()),
             KeyCode::Char('k') if key.modifiers.is_empty() => self.threads.move_selection_up(),
             KeyCode::Char('j') if key.modifiers.is_empty() => self
                 .threads
-                .move_selection_down(self.app.threads().items().len()),
+                .move_selection_down(self.displayed_thread_count()),
             _ => {}
         }
     }

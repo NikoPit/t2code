@@ -26,7 +26,8 @@ pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
     match &entry.content {
         TranscriptContent::User { text, .. }
         | TranscriptContent::Assistant { text }
-        | TranscriptContent::System { text } => text,
+        | TranscriptContent::System { text }
+        | TranscriptContent::Error { text } => text,
         TranscriptContent::Activity(activity) => match &activity.kind {
             AgentActivityKind::CommandExecution { command, .. } => command,
             AgentActivityKind::FileChange { change } => &change.path,

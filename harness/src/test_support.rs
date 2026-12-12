@@ -7,19 +7,19 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Harness, HarnessId, HarnessModel, HarnessThread, ModelCatalog, ModelSettings, ReasoningEffort,
-    RunHandle, RunRequest, ThreadMessage, ThreadMessageContent,
+    SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Default)]
 pub struct TestHarness {
     pub harness_id: Option<&'static str>,
     pub harness_display_name: Option<&'static str>,
-    pub started_threads: Mutex<Vec<String>>,
-    pub started_prompts: Mutex<Vec<String>>,
-    pub started_working_dirs: Mutex<Vec<std::path::PathBuf>>,
+    pub started_threads: Arc<Mutex<Vec<String>>>,
+    pub started_prompts: Arc<Mutex<Vec<String>>>,
+    pub started_working_dirs: Arc<Mutex<Vec<std::path::PathBuf>>>,
     pub created_working_dirs: Mutex<Vec<std::path::PathBuf>>,
     pub created_settings: Mutex<Vec<ModelSettings>>,
-    pub started_settings: Mutex<Vec<ModelSettings>>,
+    pub started_settings: Arc<Mutex<Vec<ModelSettings>>>,
     pub model_catalog: Option<ModelCatalog>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub deleted_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
@@ -159,25 +159,44 @@ impl Harness for TestHarness {
         }])
     }
 
-    async fn start(&self, request: RunRequest) -> Result<RunHandle> {
-        self.started_settings
-            .lock()
-            .unwrap()
-            .push(request.model_settings);
-        self.started_threads.lock().unwrap().push(request.thread_id);
-        self.started_prompts.lock().unwrap().push(request.prompt);
-        self.started_working_dirs
-            .lock()
-            .unwrap()
-            .push(request.working_dir);
-        let (_, events) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        Ok(RunHandle::new(
-            events,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ))
+    async fn open_session(
+        &self,
+        working_dir: &std::path::Path,
+        thread_id: &str,
+    ) -> Result<SessionHandle> {
+        let started_settings = Arc::clone(&self.started_settings);
+        let started_threads = Arc::clone(&self.started_threads);
+        let started_prompts = Arc::clone(&self.started_prompts);
+        let started_working_dirs = Arc::clone(&self.started_working_dirs);
+        let working_dir = working_dir.to_owned();
+        let thread_id = thread_id.to_owned();
+        let (event_tx, events) = mpsc::channel(1);
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let _keep_events_open = event_tx;
+            loop {
+                tokio::select! {
+                    _ = task_shutdown.cancelled() => break,
+                    command = cmd_rx.recv() => match command {
+                        Some(SessionCommand::Prompt { input, ack }) => {
+                            started_settings.lock().unwrap().push(input.model_settings);
+                            started_threads.lock().unwrap().push(thread_id.clone());
+                            started_prompts.lock().unwrap().push(input.prompt);
+                            started_working_dirs.lock().unwrap().push(working_dir.clone());
+                            let _ = ack.send(Ok(()));
+                        }
+                        Some(SessionCommand::Close { done }) => {
+                            let _ = done.send(());
+                            break;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                }
+            }
+        });
+        Ok(SessionHandle::new(events, cmd_tx, shutdown).with_follow_ups(false))
     }
 }

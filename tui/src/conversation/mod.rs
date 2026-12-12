@@ -40,7 +40,6 @@ pub(super) struct ConversationView {
     input_area: Option<Rect>,
     pub(super) pending_images: Vec<PendingImage>,
     pub(super) sent_image_previews: HashMap<SessionId, HashMap<TranscriptMessageId, Vec<Protocol>>>,
-    pub(super) image_paste_error: Option<String>,
     pub(super) history_scroll: usize,
     pub(super) full_activity_details: bool,
     pub(super) expanded_activity_groups: bool,
@@ -74,6 +73,7 @@ struct RenderedTranscript {
 struct TranscriptRenderCache {
     key: Option<(u16, bool, bool)>,
     transcript_len: usize,
+    extra_lines: usize,
     dirty: bool,
     lines: Rc<[Line<'static>]>,
     content_starts: Rc<[usize]>,
@@ -89,7 +89,6 @@ impl Default for ConversationView {
             input_area: None,
             pending_images: Vec::new(),
             sent_image_previews: HashMap::new(),
-            image_paste_error: None,
             history_scroll: 0,
             full_activity_details: false,
             expanded_activity_groups: false,
@@ -139,6 +138,7 @@ impl ConversationView {
         self.transcript_cache.dirty = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
         frame: &mut ratatui::Frame<'_>,
@@ -146,7 +146,6 @@ impl ConversationView {
         session_id: SessionId,
         location: ConversationLocation<'_>,
         spinner_frame: usize,
-        quit_pending: bool,
         harness_name: &str,
         model_settings: &ModelSettings,
         model_display_name: Option<&str>,
@@ -156,25 +155,6 @@ impl ConversationView {
             .approvals
             .front()
             .map(|request| ApprovalPrompt::new(&request.description, frame.area().width));
-        let elicitation_request = conversation.elicitations.front();
-        self.sync_elicitation(elicitation_request);
-        let elicitation = if approval.is_none() {
-            elicitation_request.and_then(|request| {
-                self.elicitation
-                    .as_ref()
-                    .map(|state| ElicitationPrompt::new(request, state, frame.area().width))
-            })
-        } else {
-            None
-        };
-        let status = conversation.status.as_ref().filter(|status| {
-            !matches!(
-                status,
-                AgentStatus::WaitingForApproval | AgentStatus::WaitingForInput
-            )
-        });
-        let status_height =
-            u16::from(quit_pending || status.is_some() || self.image_paste_error.is_some());
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let command_input = self.input.lines().join("\n");
@@ -184,7 +164,7 @@ impl ConversationView {
         let max_composer_height = frame
             .area()
             .height
-            .saturating_sub(status_height + pending_height + footer_height + 1);
+            .saturating_sub(pending_height + footer_height + 1);
         let composer_height = if let Some(approval) = &approval {
             approval.height().min(max_composer_height)
         } else if let Some(elicitation) = &elicitation {
@@ -203,38 +183,30 @@ impl ConversationView {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(1),
-                Constraint::Length(status_height),
                 Constraint::Length(pending_height),
                 Constraint::Length(composer_height),
                 Constraint::Length(footer_height),
             ])
             .split(frame.area());
 
-        self.draw_transcript(frame, areas[0], conversation, session_id);
-        if quit_pending {
-            super::status::draw_quit_confirmation(frame, areas[1]);
-        } else if let Some(error) = &self.image_paste_error {
-            super::status::draw_error(frame, areas[1], &format!("Image paste failed: {error}"));
-        } else if let Some(status) = status {
-            super::status::draw_run(frame, areas[1], status, spinner_frame);
-        }
+        self.draw_transcript(frame, areas[0], conversation, session_id, spinner_frame);
         if pending_height > 0 {
             frame.render_widget(
                 Paragraph::new(pending_lines).wrap(Wrap { trim: false }),
-                areas[2],
+                areas[1],
             );
         }
         let footer_marker;
         if let Some(approval) = &approval {
-            approval.draw(frame, areas[3]);
+            approval.draw(frame, areas[2]);
             footer_marker = (
                 Rect::new(
-                    areas[3].x,
-                    areas[3].bottom().saturating_sub(1),
-                    2.min(areas[3].width),
-                    areas[4]
+                    areas[2].x,
+                    areas[2].bottom().saturating_sub(1),
+                    2.min(areas[2].width),
+                    areas[3]
                         .bottom()
-                        .saturating_sub(areas[3].bottom().saturating_sub(1)),
+                        .saturating_sub(areas[2].bottom().saturating_sub(1)),
                 ),
                 Color::Yellow,
             );
@@ -252,7 +224,7 @@ impl ConversationView {
                 Color::Yellow,
             );
         } else {
-            let visible_suggestions = suggestion_height.min(areas[3].height.saturating_sub(2));
+            let visible_suggestions = suggestion_height.min(areas[2].height.saturating_sub(2));
             if visible_suggestions > 0 {
                 let items = command_suggestions
                     .iter()
@@ -280,15 +252,15 @@ impl ConversationView {
                     List::new(items)
                         .highlight_symbol("› ")
                         .highlight_style(Style::default().add_modifier(Modifier::BOLD)),
-                    Rect::new(areas[3].x, areas[3].y, areas[3].width, visible_suggestions),
+                    Rect::new(areas[2].x, areas[2].y, areas[2].width, visible_suggestions),
                     &mut ListState::default().with_selected(Some(selected)),
                 );
             }
             let prompt_area = Rect::new(
-                areas[3].x,
-                areas[3].y.saturating_add(visible_suggestions),
-                areas[3].width,
-                areas[3].height.saturating_sub(visible_suggestions),
+                areas[2].x,
+                areas[2].y.saturating_add(visible_suggestions),
+                areas[2].width,
+                areas[2].height.saturating_sub(visible_suggestions),
             );
             let input_area = prompt_area.inner(Margin {
                 horizontal: 0,
@@ -345,7 +317,7 @@ impl ConversationView {
                     input_area.x,
                     input_area.y,
                     2.min(input_area.width),
-                    areas[4].bottom().saturating_sub(input_area.y),
+                    areas[3].bottom().saturating_sub(input_area.y),
                 ),
                 Color::Cyan,
             );
@@ -353,7 +325,7 @@ impl ConversationView {
         }
         draw_footer(
             frame,
-            areas[4],
+            areas[3],
             location.working_dir,
             conversation.current_thread.as_ref(),
             harness_name,
@@ -375,6 +347,7 @@ impl ConversationView {
         area: Rect,
         conversation: &ThreadSession,
         session_id: SessionId,
+        spinner_frame: usize,
     ) {
         let empty_previews = HashMap::new();
         let image_previews = self
@@ -386,10 +359,17 @@ impl ConversationView {
             self.full_activity_details,
             self.expanded_activity_groups,
         );
+        let live_status_line = conversation
+            .status
+            .as_ref()
+            .filter(|status| !matches!(status, AgentStatus::WaitingForApproval))
+            .map(|status| live_status_line(status, spinner_frame));
+        let extra_lines = usize::from(live_status_line.is_some());
         let previous_max_scroll = self.transcript_viewport.map(|(area, _)| {
             self.transcript_cache
                 .lines
                 .len()
+                .saturating_add(self.transcript_cache.extra_lines)
                 .saturating_sub(usize::from(area.height))
         });
         if self.transcript_cache.key != Some(key)
@@ -417,6 +397,7 @@ impl ConversationView {
             self.transcript_cache.transcript_len = conversation.transcript.len();
             self.transcript_cache.dirty = false;
         }
+        self.transcript_cache.extra_lines = extra_lines;
 
         if self.history_scroll > 0
             && let Some(previous_max_scroll) = previous_max_scroll
@@ -427,6 +408,7 @@ impl ConversationView {
                 .transcript_cache
                 .lines
                 .len()
+                .saturating_add(extra_lines)
                 .saturating_sub(usize::from(area.height));
             self.history_scroll = max_scroll.saturating_sub(top);
         }
@@ -436,11 +418,12 @@ impl ConversationView {
             Rc::clone(&self.transcript_cache.content_starts),
             Rc::clone(&self.transcript_cache.source_text),
             Rc::clone(&self.transcript_cache.source_ranges),
+            extra_lines,
             area,
             self.history_scroll,
         );
         self.transcript_viewport = Some((area, scroll));
-        let visible_lines = self
+        let mut visible_lines = self
             .transcript_cache
             .lines
             .iter()
@@ -448,13 +431,19 @@ impl ConversationView {
             .take(usize::from(area.height))
             .cloned()
             .collect::<Vec<_>>();
+        let cached_len = self.transcript_cache.lines.len();
+        if let Some(status_line) = live_status_line
+            && cached_len >= scroll
+            && cached_len - scroll < usize::from(area.height)
+        {
+            visible_lines.push(status_line);
+        }
         let image_rows = transcript_image_rows(&self.transcript_cache.entries, image_previews);
 
         if let Some((hover_x, hover_y)) = self.hover_position
             && area.contains((hover_x, hover_y).into())
         {
             let line_index = scroll + usize::from(hover_y.saturating_sub(area.y));
-            let mut visible_lines = visible_lines;
             if let Some(line) = visible_lines.get_mut(line_index.saturating_sub(scroll))
                 && self.link_at(hover_x, hover_y).is_some()
             {
@@ -503,6 +492,21 @@ impl ConversationView {
                 |_, _| {},
             );
         }
+
+        if let Some((hover_x, hover_y)) = self.hover_position
+            && area.height >= 2
+            && let Some(url) = self.link_at(hover_x, hover_y)
+        {
+            let preview_y = area.bottom().saturating_sub(1);
+            let label = truncate_with_ellipsis(&url, area.width.saturating_sub(1));
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    label,
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Rect::new(area.x, preview_y, area.width, 1),
+            );
+        }
     }
 
     pub(super) fn link_at(&self, column: u16, row: u16) -> Option<String> {
@@ -514,9 +518,17 @@ impl ConversationView {
         let mut entry_start = 0;
         for rendered in &self.transcript_cache.entries {
             let entry_end = entry_start + rendered.lines.len();
-            if (entry_start..entry_end).contains(&line_index)
-                && let TranscriptContent::Assistant { text } = &rendered.entry.content
-            {
+            if (entry_start..entry_end).contains(&line_index) {
+                let text = match &rendered.entry.content {
+                    TranscriptContent::Assistant { text } => text.as_str(),
+                    TranscriptContent::User { text, .. } => text.as_str(),
+                    TranscriptContent::System { text } => text.as_str(),
+                    TranscriptContent::Error { text } => text.as_str(),
+                    TranscriptContent::Activity(_) => {
+                        entry_start = entry_end;
+                        continue;
+                    }
+                };
                 return super::markdown::link_at(
                     text,
                     &rendered.lines[line_index - entry_start],
@@ -739,15 +751,16 @@ fn render_transcript(
                 source_ranges.push(None);
             }
         }
-        let (text, marker, text_style) = match &entry.content {
+        let (text, (marker, marker_style), repeat_marker, text_style) = match &entry.content {
             TranscriptContent::User { text, .. } => (
                 text.as_str(),
-                Some((
+                (
                     "▎ ",
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
-                )),
+                ),
+                true,
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             TranscriptContent::Assistant { text } => {
@@ -785,23 +798,66 @@ fn render_transcript(
                 index += 1;
                 continue;
             }
-            TranscriptContent::System { text } => (text.as_str(), None, Style::default()),
+            TranscriptContent::System { text } => (
+                text.as_str(),
+                ("• ", Style::default().fg(Color::DarkGray)),
+                false,
+                Style::default().fg(Color::DarkGray),
+            ),
+            TranscriptContent::Error { text } => (
+                text.as_str(),
+                (
+                    "• ",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ),
+                false,
+                Style::default().fg(Color::Red),
+            ),
             TranscriptContent::Activity(_) => unreachable!(),
         };
 
         let text = strip_ansi_escapes::strip_str(text);
-        let indent = marker.map_or("", |(marker, _)| marker);
+        let marker_width = UnicodeWidthStr::width(marker);
+        let continuation_indent = if repeat_marker {
+            marker.to_owned()
+        } else {
+            " ".repeat(marker_width)
+        };
+        let mut is_first_line = true;
         for text_line in text.lines() {
-            for wrapped_line in wrap_with_indent(text_line, width, indent, indent) {
-                let content = wrapped_line.strip_prefix(indent).unwrap_or(&wrapped_line);
-                let mut spans = Vec::new();
-                if let Some((marker, style)) = marker {
-                    spans.push(Span::styled(marker, style));
-                }
-                spans.push(Span::styled(content.to_owned(), text_style));
-                lines.push(Line::from(spans));
-                content_starts.push(UnicodeWidthStr::width(indent));
+            let first_indent = if is_first_line || repeat_marker {
+                marker
+            } else {
+                continuation_indent.as_str()
+            };
+            for wrapped_line in
+                wrap_with_indent(text_line, width, first_indent, &continuation_indent)
+            {
+                let (use_marker, content) = if is_first_line || repeat_marker {
+                    (
+                        true,
+                        wrapped_line.strip_prefix(marker).unwrap_or(&wrapped_line),
+                    )
+                } else {
+                    (
+                        false,
+                        wrapped_line
+                            .strip_prefix(continuation_indent.as_str())
+                            .unwrap_or(&wrapped_line),
+                    )
+                };
+                let prefix = if use_marker {
+                    Span::styled(marker, marker_style)
+                } else {
+                    Span::raw(continuation_indent.clone())
+                };
+                lines.push(Line::from(vec![
+                    prefix,
+                    Span::styled(content.to_owned(), text_style),
+                ]));
+                content_starts.push(marker_width);
                 source_ranges.push(None);
+                is_first_line = false;
             }
         }
         lines.push(Line::default());
@@ -822,6 +878,21 @@ fn render_transcript(
         source_text,
         source_ranges,
         entries: rendered_entries,
+    }
+}
+
+fn live_status_line(status: &AgentStatus, spinner_frame: usize) -> Line<'static> {
+    let text_style = Style::default().fg(Color::DarkGray);
+    if status.show_spinner() {
+        Line::from(vec![
+            Span::styled(
+                super::spinner_glyph(spinner_frame),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(format!(" {}", status.text()), text_style),
+        ])
+    } else {
+        Line::from(Span::styled(status.text().to_owned(), text_style))
     }
 }
 
@@ -996,8 +1067,8 @@ mod tests {
     };
     use t2code_harness::{
         ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, ApprovalRequest,
-        FileChangeKind, HarnessError, PromptImage, RunEvent, RunHandle, RunOutcome,
-        test_support::TestHarness,
+        FileChangeKind, HarnessError, PromptImage, RunEvent, RunOutcome, SessionCommand,
+        SessionHandle, test_support::TestHarness,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -1261,6 +1332,7 @@ mod tests {
             Rc::from(rendered.content_starts),
             Rc::from(rendered.source_text),
             Rc::from(rendered.source_ranges),
+            0,
             ratatui::layout::Rect::new(0, 0, 40, 10),
             0,
         );
@@ -1492,16 +1564,15 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         let (_events, receiver) = mpsc::channel(1);
-        let (approvals, mut responses) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
 
         for (id, answer, decision) in [
             ("allow", 'y', ApprovalDecision::Allow),
@@ -1530,7 +1601,9 @@ mod tests {
             assert!(session.transcript.is_empty());
 
             dispatch(&mut ui, key(KeyCode::Char(answer)), &harness).await;
-            let response = responses.try_recv().unwrap();
+            let Ok(SessionCommand::Approval(response)) = commands.try_recv() else {
+                panic!("expected Approval command");
+            };
             assert_eq!(response.id, id);
             assert!(matches!(
                 (response.decision, decision),
@@ -1553,7 +1626,7 @@ mod tests {
     }
 
     #[test]
-    fn run_status_appears_above_composer_and_errors_are_red() {
+    fn run_progress_and_errors_render_in_transcript_with_red_errors() {
         use ratatui::style::Color;
 
         let mut ui = conversation_ui();
@@ -1565,12 +1638,13 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
-        let status_y = 10 - 1 - 3 - 1;
-        let status_text = (0..80)
-            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
-            .collect::<String>();
-        assert!(status_text.starts_with("⠋ Working"));
-        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Cyan);
+        let row_text = |terminal: &Terminal<TestBackend>, y: u16| {
+            (0..80)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert!(row_text(&terminal, 0).starts_with("⠋ Working"));
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Cyan);
         assert!(
             !ui.app
                 .conversation()
@@ -1583,25 +1657,52 @@ mod tests {
 
         apply_run_event(&mut ui, RunEvent::Diagnostic("Codex failed".to_owned()));
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
-        let status_text = (0..80)
-            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
-            .collect::<String>();
-        assert!(status_text.starts_with("Codex failed"));
-        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Red);
+        assert_eq!(row_text(&terminal, 0).trim_end(), "• Codex failed");
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::Red);
+        assert_eq!(terminal.backend().buffer()[(2, 0)].fg, Color::Red);
+        assert!(row_text(&terminal, 2).starts_with("⠋ Working"));
 
         apply_run_event(
             &mut ui,
             RunEvent::Finished(RunOutcome::Failed(HarnessError::ThreadBusy)),
         );
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
-        let status_text = (0..80)
-            .map(|x| terminal.backend().buffer()[(x, status_y)].symbol())
-            .collect::<String>();
         assert_eq!(
-            status_text.trim_end(),
-            "This conversation already has a run in progress."
+            row_text(&terminal, 2).trim_end(),
+            "• This conversation already has a run in progress."
         );
-        assert_eq!(terminal.backend().buffer()[(0, status_y)].fg, Color::Red);
+        assert_eq!(terminal.backend().buffer()[(0, 2)].fg, Color::Red);
+        assert_eq!(terminal.backend().buffer()[(2, 2)].fg, Color::Red);
+        assert!(!(0..10).any(|y| row_text(&terminal, y).contains("Working")));
+    }
+
+    #[test]
+    fn system_messages_render_with_dark_gray_dot_and_indented_continuations() {
+        use ratatui::style::Color;
+
+        let mut ui = conversation_ui();
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "system-1".into(),
+                content: TranscriptContent::System {
+                    text: "Cancelled\nsecond line".to_owned(),
+                },
+            });
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+
+        let row_text = |y: u16| {
+            (0..40)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        };
+        assert_eq!(row_text(0).trim_end(), "• Cancelled");
+        assert_eq!(terminal.backend().buffer()[(0, 0)].fg, Color::DarkGray);
+        assert_eq!(terminal.backend().buffer()[(2, 0)].fg, Color::DarkGray);
+        assert_eq!(row_text(1).trim_end(), "  second line");
+        assert_eq!(terminal.backend().buffer()[(2, 1)].fg, Color::DarkGray);
     }
 
     #[test]
@@ -2153,16 +2254,15 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
         let (events, receiver) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _follow_up_requests) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            receiver,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
         drop(events);
 
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
@@ -2241,6 +2341,9 @@ mod tests {
             ui.app
                 .submit_prompt("first".to_owned(), Vec::new(), &harness)
                 .await
+                .unwrap()
+                .entry_id()
+                .is_some()
         );
         ui.conversation.input.insert_str("next prompt");
         ui.conversation.history_scroll = 5;
@@ -2256,18 +2359,19 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         let (_events, event_rx) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, mut requests) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            event_rx,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                event_rx,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
         let backend = tokio::spawn(async move {
-            let request = requests.recv().await.unwrap();
+            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
+                panic!("expected FollowUp command");
+            };
             assert_eq!(request.text, "please check this");
             request.id
         });
@@ -2402,13 +2506,10 @@ mod tests {
                 .pending_follow_ups
                 .is_empty()
         );
-        assert!(matches!(
-            ui.app
-                .conversation()
-                .focused_session()
-                .expect("thread is open")
-                .status,
-            Some(t2code_harness::AgentStatus::Error(_))
-        ));
+        assert_eq!(ui.toasts.items().len(), 1);
+        assert_eq!(
+            ui.toasts.items()[0].message,
+            "Could not send follow-up: turn already completed"
+        );
     }
 }

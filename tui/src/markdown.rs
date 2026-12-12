@@ -1,8 +1,8 @@
 use super::wrapping::{ASSISTANT_MARKER, wrap_styled_line};
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options as ParseOptions, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Text},
 };
 use std::ops::Range;
 use std::path::Path;
@@ -42,14 +42,48 @@ impl StyleSheet for CodexStyle {
     }
 }
 
+fn parse_options() -> ParseOptions {
+    let mut parse_opts = ParseOptions::empty();
+    parse_opts.insert(ParseOptions::ENABLE_STRIKETHROUGH);
+    parse_opts.insert(ParseOptions::ENABLE_TASKLISTS);
+    parse_opts.insert(ParseOptions::ENABLE_HEADING_ATTRIBUTES);
+    parse_opts.insert(ParseOptions::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    parse_opts.insert(ParseOptions::ENABLE_SUPERSCRIPT);
+    parse_opts.insert(ParseOptions::ENABLE_SUBSCRIPT);
+    parse_opts.insert(ParseOptions::ENABLE_MATH);
+    parse_opts.insert(ParseOptions::ENABLE_FOOTNOTES);
+    parse_opts.insert(ParseOptions::ENABLE_DEFINITION_LIST);
+    parse_opts.insert(ParseOptions::ENABLE_GFM);
+    parse_opts.insert(ParseOptions::ENABLE_TABLES);
+    parse_opts
+}
+
+fn render_markdown<'a>(text: &'a str, width: u16) -> Text<'a> {
+    let options = Options::new(CodexStyle).table_width(width.saturating_sub(2));
+    let mut link_depth = 0usize;
+    let events = Parser::new_ext(text, parse_options()).map(|event| match event {
+        Event::Start(tag @ Tag::Link { .. }) => {
+            link_depth += 1;
+            Event::Start(tag)
+        }
+        Event::End(TagEnd::Link) => {
+            link_depth = link_depth.saturating_sub(1);
+            // Pop link inline style without emitting ` (destination)`.
+            Event::End(TagEnd::Emphasis)
+        }
+        Event::Code(code) if link_depth > 0 => Event::Text(code),
+        other => other,
+    });
+    options.render_events(events)
+}
+
 pub(crate) fn render(
     text: &str,
     width: u16,
     marker_style: Style,
 ) -> (Vec<Line<'static>>, Vec<Range<usize>>, String) {
     let text = strip_ansi_escapes::strip_str(text);
-    let options = Options::new(CodexStyle).table_width(width.saturating_sub(2));
-    let markdown = tui_markdown::from_str_with_options(&text, &options);
+    let markdown = render_markdown(&text, width);
     let mut lines = Vec::new();
     let mut source_ranges = Vec::new();
     let mut logical_text = String::new();
@@ -94,7 +128,7 @@ pub(crate) fn link_at(
     let text = strip_ansi_escapes::strip_str(text);
     let mut links = Vec::new();
     let mut active_link: Option<(String, String)> = None;
-    for event in Parser::new(&text) {
+    for event in Parser::new_ext(&text, parse_options()) {
         match event {
             Event::Start(Tag::Link { dest_url, .. }) => {
                 active_link = Some((dest_url.into_string(), String::new()));
@@ -102,6 +136,11 @@ pub(crate) fn link_at(
             Event::Text(label) | Event::Code(label) => {
                 if let Some((_, text)) = &mut active_link {
                     text.push_str(&label);
+                }
+            }
+            Event::SoftBreak => {
+                if let Some((_, text)) = &mut active_link {
+                    text.push(' ');
                 }
             }
             Event::End(TagEnd::Link) => {
@@ -126,10 +165,24 @@ pub(crate) fn link_at(
             && usize::from(column) >= span_start
             && usize::from(column) < span_start + span_width
         {
-            if let Some(url) = links.iter().find_map(|(label, url)| {
-                (span.content.contains(label.as_str()) || span.content.contains(url.as_str()))
+            let content = span.content.as_ref();
+            if let Some(url) = links
+                .iter()
+                .find_map(|(label, url)| {
+                    (!label.is_empty() && content.contains(label.as_str())
+                        || !url.is_empty() && content.contains(url.as_str()))
                     .then_some(url)
-            }) {
+                })
+                .or_else(|| {
+                    (!content.trim().is_empty())
+                        .then(|| {
+                            links
+                                .iter()
+                                .find_map(|(label, url)| label.contains(content).then_some(url))
+                        })
+                        .flatten()
+                })
+            {
                 return Some(url.clone());
             }
         }
@@ -154,6 +207,15 @@ pub(crate) fn link_at(
             '`' | '*' | '_' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.'
         )
     });
+    // Check for a bare URL within the word at the cursor. This handles URLs that
+    // weren't parsed as markdown links — for example because a non-ASCII character
+    // (like a full-width colon) immediately precedes the scheme.
+    for scheme in ["https://", "http://", "file://"] {
+        if let Some(scheme_start) = candidate.find(scheme) {
+            return Some(candidate[scheme_start..].to_owned());
+        }
+    }
+
     let path_text = candidate.split(':').next().unwrap_or(candidate);
     let path = Path::new(path_text);
     if path.components().count() > 0 {
@@ -239,11 +301,14 @@ mod tests {
 
     #[test]
     fn inline_code_and_links_use_accent_colors_without_backgrounds() {
-        let (lines, _, _) = super::render(
+        let (lines, _, logical_text) = super::render(
             "`code` and [docs](https://example.com)",
             80,
             Style::default(),
         );
+        assert_eq!(lines[0].to_string(), "• code and docs");
+        assert_eq!(logical_text, "code and docs");
+
         let code = lines
             .iter()
             .flat_map(|line| &line.spans)
@@ -255,32 +320,116 @@ mod tests {
         let link = lines
             .iter()
             .flat_map(|line| &line.spans)
-            .find(|span| span.content.contains("docs"))
+            .find(|span| span.content.as_ref() == "docs")
             .unwrap();
         assert_eq!(link.style.fg, Some(Color::Cyan));
         assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
     }
 
     #[test]
-    fn link_at_returns_the_url_for_link_label_and_destination() {
-        let source = "[docs](https://example.com)";
-        let (lines, _, _) = super::render(source, 80, Style::default());
-        let line = &lines[0];
-        let mut start = 0;
-        let mut positions = Vec::new();
-        for span in &line.spans {
-            if span.content.contains("docs") || span.content.contains("https://example.com") {
-                positions.push(start as u16);
-            }
-            start += unicode_width::UnicodeWidthStr::width(span.content.as_ref());
+    fn links_render_only_their_label_and_preserve_surrounding_styles() {
+        let (lines, _, logical_text) = super::render(
+            "See [foo](bar), [**bold**](https://example.com), [`src/lib.rs`](file:///src/lib.rs), and <https://example.org>.",
+            120,
+            Style::default(),
+        );
+        assert_eq!(
+            lines[0].to_string(),
+            "• See foo, bold, src/lib.rs, and https://example.org."
+        );
+        assert_eq!(
+            logical_text,
+            "See foo, bold, src/lib.rs, and https://example.org."
+        );
+
+        for label in ["foo", "bold", "src/lib.rs", "https://example.org"] {
+            let span = lines[0]
+                .spans
+                .iter()
+                .find(|span| span.content.as_ref() == label)
+                .unwrap();
+            assert_eq!(span.style.fg, Some(Color::Cyan));
+            assert!(span.style.add_modifier.contains(Modifier::UNDERLINED));
         }
 
-        for position in positions {
+        let bold_span = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.as_ref() == "bold")
+            .unwrap();
+        assert!(bold_span.style.add_modifier.contains(Modifier::BOLD));
+
+        let trailing = lines[0].spans.last().unwrap();
+        assert_eq!(trailing.content.as_ref(), ".");
+        assert!(!trailing.style.add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn links_in_tables_measure_only_the_label_width() {
+        let (lines, _, _) = super::render(
+            "| File | Note |\n| --- | --- |\n| [foo](https://example.com/a/very/long/path) | ok |",
+            40,
+            Style::default(),
+        );
+        let text = lines.iter().map(Line::to_string).collect::<Vec<_>>();
+        assert!(
+            text.iter()
+                .all(|line| !line.contains("https://example.com"))
+        );
+        assert!(text.iter().any(|line| line.contains("│ foo  │ ok   │")));
+    }
+
+    #[test]
+    fn link_at_returns_the_url_for_rendered_link_labels() {
+        let source = "[docs](https://example.com) and [`src/main.rs`](file:///src/main.rs)";
+        let (lines, _, _) = super::render(source, 80, Style::default());
+        let line = &lines[0];
+        assert_eq!(line.to_string(), "• docs and src/main.rs");
+
+        for (label, expected_url) in [
+            ("docs", "https://example.com"),
+            ("src/main.rs", "file:///src/main.rs"),
+        ] {
+            let mut start = 0;
+            let mut position = None;
+            for span in &line.spans {
+                if span.content.as_ref() == label {
+                    position = Some(start as u16);
+                    break;
+                }
+                start += unicode_width::UnicodeWidthStr::width(span.content.as_ref());
+            }
             assert_eq!(
-                super::link_at(source, line, position, Path::new(".")),
-                Some("https://example.com".to_owned())
+                super::link_at(source, line, position.unwrap(), Path::new(".")),
+                Some(expected_url.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn link_at_detects_bare_https_url_in_plain_text() {
+        // A URL preceded by a full-width colon is not parsed as a GFM autolink, so it
+        // appears in the rendered line as plain text. link_at should still return it.
+        let source = "PR opened: https://github.com/example/repo/pull/1";
+        let line = Line::from(source);
+        // cursor on the 'h' of 'https'
+        let col = "PR opened: ".chars().count() as u16;
+        assert_eq!(
+            super::link_at(source, &line, col, Path::new(".")),
+            Some("https://github.com/example/repo/pull/1".to_owned())
+        );
+    }
+
+    #[test]
+    fn link_at_detects_bare_url_after_fullwidth_punctuation() {
+        let source = "PR\u{ff1a}https://example.com/path";
+        let line = Line::from(source);
+        // cursor on 'h' of https
+        let col = "PR\u{ff1a}".chars().count() as u16;
+        assert_eq!(
+            super::link_at(source, &line, col, Path::new(".")),
+            Some("https://example.com/path".to_owned())
+        );
     }
 
     #[test]
