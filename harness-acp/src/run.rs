@@ -12,10 +12,7 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo, Responder,
         schema::{
-            CancelNotification, CompleteElicitationNotification, ContentBlock,
-            CreateElicitationRequest, CreateElicitationResponse,
-            ElicitationAction as AcpElicitationAction, ElicitationMode as AcpElicitationMode,
-            ElicitationScope, ImageContent, InitializeResponse, LoadSessionRequest,
+            CancelNotification, ContentBlock, ImageContent, InitializeResponse, LoadSessionRequest,
             NewSessionRequest, PermissionOption, PromptRequest, RequestPermissionOutcome,
             RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
             SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason,
@@ -59,22 +56,11 @@ struct ConnectionStreams {
         RequestPermissionRequest,
         Responder<RequestPermissionResponse>,
     )>,
-    elicitations: mpsc::UnboundedReceiver<(
-        CreateElicitationRequest,
-        Responder<CreateElicitationResponse>,
-    )>,
-    elicitation_completions: mpsc::UnboundedReceiver<CompleteElicitationNotification>,
 }
 
 struct PendingApproval {
     responder: Responder<RequestPermissionResponse>,
     options: Vec<PermissionOption>,
-}
-
-struct PendingElicitation {
-    responder: Responder<CreateElicitationResponse>,
-    is_url_mode: bool,
-    url_elicitation_id: Option<String>,
 }
 
 struct SessionTarget {
@@ -106,13 +92,6 @@ impl SessionTarget {
                 .expect("session target lock poisoned")
                 .as_ref()
                 .is_some_and(|current| current == session_id)
-    }
-    fn matches_scope(&self, scope: &ElicitationScope) -> bool {
-        match scope {
-            ElicitationScope::Session(session) => self.matches(&session.session_id),
-            ElicitationScope::Request(_) => self.accepting_updates.load(Ordering::Acquire),
-            _ => false,
-        }
     }
 }
 
@@ -189,18 +168,11 @@ async fn run_session(
         RequestPermissionRequest,
         Responder<RequestPermissionResponse>,
     )>();
-    let (elicitation_tx, elicitation_rx) = mpsc::unbounded_channel::<(
-        CreateElicitationRequest,
-        Responder<CreateElicitationResponse>,
-    )>();
-    let (elicitation_complete_tx, elicitation_complete_rx) =
-        mpsc::unbounded_channel::<CompleteElicitationNotification>();
     let target = Arc::new(SessionTarget::new());
 
     let notification_target = Arc::clone(&target);
     let notification_tx = update_tx.clone();
     let permission_target = Arc::clone(&target);
-    let elicitation_target = Arc::clone(&target);
 
     let turn_active = Arc::new(AtomicBool::new(true));
     let turn_active_slot = Arc::clone(&turn_active);
@@ -214,13 +186,6 @@ async fn run_session(
                 if notification_target.matches(&notification.session_id) {
                     let _ = notification_tx.send(notification.update);
                 }
-                Ok(())
-            },
-            agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_notification(
-            async move |notification: CompleteElicitationNotification, _cx| {
-                let _ = elicitation_complete_tx.send(notification);
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -242,21 +207,6 @@ async fn run_session(
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .on_receive_request(
-            async move |request: CreateElicitationRequest,
-                        responder: Responder<CreateElicitationResponse>,
-                        _cx| {
-                if elicitation_target.matches_scope(request.scope()) {
-                    if elicitation_tx.send((request, responder)).is_err() {
-                        return Ok(());
-                    }
-                    Ok(())
-                } else {
-                    responder.respond(CreateElicitationResponse::new(AcpElicitationAction::Cancel))
-                }
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
         .connect_with(transport, async move |connection| {
             drive_session(
                 connection,
@@ -270,8 +220,6 @@ async fn run_session(
                     target,
                     updates: update_rx,
                     permissions: permission_rx,
-                    elicitations: elicitation_rx,
-                    elicitation_completions: elicitation_complete_rx,
                 },
                 commands,
                 shutdown,
@@ -345,8 +293,6 @@ async fn drive_session(
         target,
         mut updates,
         mut permissions,
-        mut elicitations,
-        mut elicitation_completions,
     } = streams;
 
     let initialize = tokio::select! {
@@ -768,33 +714,6 @@ async fn run_turn(
                     break Err(anyhow!("Run closed"));
                 }
             }
-            Some((elicitation, responder)) = elicitations.recv() => {
-                next_elicitation_id += 1;
-                let id = next_elicitation_id.to_string();
-                let (is_url_mode, url_elicitation_id) = match &elicitation.mode {
-                    AcpElicitationMode::Url(url) => (true, Some(url.elicitation_id.to_string())),
-                    _ => (false, None),
-                };
-                match from_acp_request(id.clone(), &elicitation) {
-                    Some(request) => {
-                        pending_elicitations.insert(
-                            id,
-                            PendingElicitation {
-                                responder,
-                                is_url_mode,
-                                url_elicitation_id,
-                            },
-                        );
-                        events
-                            .send(RunEvent::ElicitationRequired(request))
-                            .await?;
-                    }
-                    None => {
-                        let _ = responder
-                            .respond(CreateElicitationResponse::new(AcpElicitationAction::Decline));
-                    }
-                }
-            }
             response = &mut prompt_future => {
                 // Flush any updates queued before the prompt response arrived.
                 while let Ok(update) = updates.try_recv() {
@@ -1006,7 +925,6 @@ async fn cancel_active_turn<F>(
     connection: &ConnectionTo<Agent>,
     session_id: &SessionId,
     pending_approvals: &mut HashMap<String, PendingApproval>,
-    pending_elicitations: &mut HashMap<String, PendingElicitation>,
     prompt_future: &mut F,
 ) where
     F: std::future::Future + Unpin,
@@ -1016,11 +934,6 @@ async fn cancel_active_turn<F>(
         let _ = pending.responder.respond(RequestPermissionResponse::new(
             RequestPermissionOutcome::Cancelled,
         ));
-    }
-    for (_, pending) in pending_elicitations.drain() {
-        let _ = pending
-            .responder
-            .respond(CreateElicitationResponse::new(AcpElicitationAction::Cancel));
     }
     let _ = timeout(SHUTDOWN_TIMEOUT, prompt_future).await;
 }

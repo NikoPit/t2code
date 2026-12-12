@@ -80,7 +80,6 @@ pub struct ThreadSession {
     active_run_transcript_start: usize,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
-    pub elicitations: VecDeque<ElicitationRequest>,
     next_follow_up_id: u64,
 }
 
@@ -97,7 +96,6 @@ impl ThreadSession {
             active_run_transcript_start: 0,
             status: None,
             approvals: VecDeque::new(),
-            elicitations: VecDeque::new(),
             next_follow_up_id: 0,
         }
     }
@@ -128,7 +126,6 @@ impl ThreadSession {
         self.active_run_transcript_start = self.transcript.len();
         self.session = SessionState::Disconnected;
         self.approvals.clear();
-        self.elicitations.clear();
         self.pending_follow_ups.clear();
         self.status = None;
     }
@@ -333,7 +330,6 @@ impl ThreadSession {
                 }
                 self.active_run_transcript_start = self.transcript.len();
                 self.approvals.clear();
-                self.elicitations.clear();
             }
         }
     }
@@ -400,13 +396,6 @@ impl ThreadSession {
             if !self.approvals.is_empty() {
                 anyhow::bail!("Resolve the pending approval first");
             }
-            if !self.elicitations.is_empty() {
-                self.status = Some(AgentStatus::Custom {
-                    text: "Resolve the pending question first".to_owned(),
-                    show_spinner: false,
-                });
-                return false;
-            }
 
             let Some(session) = self.session.handle() else {
                 return Ok(PromptSubmission::Ignored);
@@ -431,7 +420,6 @@ impl ThreadSession {
         }
 
         self.approvals.clear();
-        self.elicitations.clear();
         self.status = Some(AgentStatus::Starting);
         if let Some(thread) = &mut self.current_thread
             && thread.preview.trim().is_empty()

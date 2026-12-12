@@ -15,12 +15,10 @@ use unicode_width::UnicodeWidthStr;
 mod activity;
 mod approval;
 mod commands;
-mod elicitation;
 mod input;
 
 use self::activity::render_activity;
 use self::approval::ApprovalPrompt;
-use self::elicitation::{ElicitationCommand, ElicitationPrompt, ElicitationState};
 use self::input::prompt_editor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
@@ -49,7 +47,6 @@ pub(super) struct ConversationView {
     hover_position: Option<(u16, u16)>,
     working_dir: std::path::PathBuf,
     pub(super) command_suggestion_selected: usize,
-    elicitation: Option<ElicitationState>,
 }
 
 #[derive(Clone)]
@@ -98,33 +95,11 @@ impl Default for ConversationView {
             hover_position: None,
             working_dir: std::path::PathBuf::from("."),
             command_suggestion_selected: 0,
-            elicitation: None,
         }
     }
 }
 
 impl ConversationView {
-    fn sync_elicitation(
-        &mut self,
-        request: Option<&t2code_harness::ElicitationRequest>,
-    ) -> Option<&mut ElicitationState> {
-        match request {
-            Some(request) => {
-                if !self
-                    .elicitation
-                    .as_ref()
-                    .is_some_and(|state| state.matches(request))
-                {
-                    self.elicitation = Some(ElicitationState::for_request(request));
-                }
-                self.elicitation.as_mut()
-            }
-            None => {
-                self.elicitation = None;
-                None
-            }
-        }
-    }
     fn image_preview_height(&self) -> u16 {
         self.pending_images
             .iter()
@@ -167,8 +142,6 @@ impl ConversationView {
             .saturating_sub(pending_height + footer_height + 1);
         let composer_height = if let Some(approval) = &approval {
             approval.height().min(max_composer_height)
-        } else if let Some(elicitation) = &elicitation {
-            elicitation.height().min(max_composer_height)
         } else {
             let input_width = frame.area().width.saturating_sub(2);
             let input_height = wrapped_input_line_count(self.input.lines(), input_width)
@@ -207,19 +180,6 @@ impl ConversationView {
                     areas[3]
                         .bottom()
                         .saturating_sub(areas[2].bottom().saturating_sub(1)),
-                ),
-                Color::Yellow,
-            );
-        } else if let Some(elicitation) = &elicitation {
-            elicitation.draw(frame, areas[3]);
-            footer_marker = (
-                Rect::new(
-                    areas[3].x,
-                    areas[3].bottom().saturating_sub(1),
-                    2.min(areas[3].width),
-                    areas[4]
-                        .bottom()
-                        .saturating_sub(areas[3].bottom().saturating_sub(1)),
                 ),
                 Color::Yellow,
             );

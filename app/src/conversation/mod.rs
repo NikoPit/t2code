@@ -183,14 +183,6 @@ impl Conversation {
         })
     }
 
-    pub fn thread_is_waiting_for_input(&self, thread: &HarnessThread) -> bool {
-        self.sessions.values().any(|session| {
-            session.active_run.is_some()
-                && !session.elicitations.is_empty()
-                && session.matches_thread(thread)
-        })
-    }
-
     /// Whether an ended run has an unviewed result and should display `(Unread)`.
     /// An ended run may have succeeded, failed, been cancelled, or disconnected.
     pub fn thread_has_unread_completion(&self, thread: &HarnessThread) -> bool {

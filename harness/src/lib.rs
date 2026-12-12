@@ -1,15 +1,9 @@
-mod elicitation;
 mod error;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
 
-pub use elicitation::{
-    ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm, ElicitationMode,
-    ElicitationOption, ElicitationRequest, ElicitationResponse, ElicitationStringFormat,
-    ElicitationUrl, ElicitationValue,
-};
 pub use error::HarnessError;
 
 use std::{
@@ -233,7 +227,6 @@ pub enum AgentStatus {
     Working,
     RunningInBackground,
     WaitingForApproval,
-    WaitingForInput,
     Cancelling,
     Custom { text: String, show_spinner: bool },
 }
@@ -245,7 +238,6 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::RunningInBackground => "Running in background",
             Self::WaitingForApproval => "Waiting for approval",
-            Self::WaitingForInput => "Waiting for input",
             Self::Cancelling => "Cancelling",
             Self::Custom { text, .. } => text,
         }
@@ -291,10 +283,6 @@ pub enum RunEvent {
     Diagnostic(String),
     ApprovalRequired(ApprovalRequest),
     ApprovalResolved {
-        id: String,
-    },
-    ElicitationRequired(ElicitationRequest),
-    ElicitationResolved {
         id: String,
     },
     Finished(RunOutcome),
@@ -345,7 +333,6 @@ impl SessionHandle {
         commands: mpsc::UnboundedSender<SessionCommand>,
         shutdown: CancellationToken,
     ) -> Self {
-        let (elicitations, _) = mpsc::channel(1);
         Self {
             events,
             commands,
@@ -418,13 +405,6 @@ impl SessionHandle {
             let _ = timeout(SESSION_CLOSE_TIMEOUT, done_rx).await;
         }
         self.shutdown.cancel();
-    }
-
-    pub async fn respond_elicitation(&self, id: String, action: ElicitationAction) -> Result<()> {
-        self.elicitations
-            .send(ElicitationResponse { id, action })
-            .await
-            .map_err(|_| anyhow::anyhow!("the run has already ended"))
     }
 }
 
