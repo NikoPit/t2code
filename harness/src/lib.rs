@@ -1,9 +1,15 @@
+mod elicitation;
 mod error;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
 
+pub use elicitation::{
+    ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm, ElicitationMode,
+    ElicitationOption, ElicitationRequest, ElicitationResponse, ElicitationStringFormat,
+    ElicitationUrl, ElicitationValue,
+};
 pub use error::HarnessError;
 
 use std::{
@@ -228,6 +234,7 @@ pub enum AgentStatus {
     Working,
     RunningInBackground,
     WaitingForApproval,
+    WaitingForInput,
     Cancelling,
     Custom { text: String, show_spinner: bool },
 }
@@ -239,6 +246,7 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::RunningInBackground => "Running in background",
             Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForInput => "Waiting for input",
             Self::Cancelling => "Cancelling",
             Self::Custom { text, .. } => text,
         }
@@ -247,7 +255,7 @@ impl AgentStatus {
     pub fn show_spinner(&self) -> bool {
         match self {
             Self::Starting | Self::Working | Self::RunningInBackground | Self::Cancelling => true,
-            Self::WaitingForApproval => false,
+            Self::WaitingForApproval | Self::WaitingForInput => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
     }
@@ -290,6 +298,10 @@ pub enum RunEvent {
     ApprovalResolved {
         id: String,
     },
+    ElicitationRequired(ElicitationRequest),
+    ElicitationResolved {
+        id: String,
+    },
     Finished(RunOutcome),
 }
 
@@ -310,6 +322,7 @@ pub enum SessionCommand {
     },
     FollowUp(FollowUpRequest),
     Approval(ApprovalResponse),
+    Elicitation(ElicitationResponse),
     CancelTurn,
     Close {
         done: oneshot::Sender<()>,
@@ -396,6 +409,16 @@ impl SessionHandle {
     pub async fn respond(&self, id: String, decision: ApprovalDecision) -> Result<()> {
         self.commands
             .send(SessionCommand::Approval(ApprovalResponse { id, decision }))
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))
+    }
+
+    /// Responds to a structured request from the backend.
+    pub async fn respond_elicitation(&self, id: String, action: ElicitationAction) -> Result<()> {
+        self.commands
+            .send(SessionCommand::Elicitation(ElicitationResponse {
+                id,
+                action,
+            }))
             .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 

@@ -280,10 +280,28 @@ impl Tui {
         {
             return;
         }
+        if !self.conversation.pending_images.is_empty() {
+            return;
+        }
         let Some(pending) = self.app.take_failed_follow_up() else {
             return;
         };
+        if let Some(previews) = self
+            .app
+            .conversation()
+            .focused_id()
+            .and_then(|id| self.conversation.sent_image_previews.get_mut(&id))
+        {
+            previews.remove(&format!("accepted-{}", pending.id).into());
+        }
         self.conversation.input.insert_str(&pending.text);
+        for image in pending.images {
+            let preview = self
+                .image_picker
+                .as_ref()
+                .and_then(|picker| crate::conversation::image_preview(picker, &image));
+            self.conversation.add_pasted_image(image, preview);
+        }
         self.conversation.history_scroll = 0;
     }
 }

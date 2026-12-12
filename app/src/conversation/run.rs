@@ -1,5 +1,7 @@
 use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
-use t2code_harness::{AgentStatus, ApprovalDecision, HarnessSet, PromptImage, RunEvent};
+use t2code_harness::{
+    AgentStatus, ApprovalDecision, ElicitationAction, HarnessSet, PromptImage, RunEvent,
+};
 
 use super::{PromptSubmission, RunUpdate, SessionId};
 use crate::App;
@@ -167,6 +169,17 @@ impl App {
     ) -> anyhow::Result<()> {
         if let Some(session) = self.conversation.focused_session_mut() {
             session.respond_to_approval(id, decision).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn respond_to_elicitation(
+        &mut self,
+        id: String,
+        action: ElicitationAction,
+    ) -> anyhow::Result<()> {
+        if let Some(session) = self.conversation.focused_session_mut() {
+            session.respond_to_elicitation(id, action).await?;
         }
         Ok(())
     }
