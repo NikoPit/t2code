@@ -1505,6 +1505,7 @@ mod tests {
             id: "elicit-1".to_owned(),
             message: "Pick a branch".to_owned(),
             mode: ElicitationMode::Form(ElicitationForm {
+                custom_answers: Default::default(),
                 title: None,
                 description: None,
                 fields: Vec::new(),

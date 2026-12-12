@@ -32,7 +32,9 @@ enum ElicitationModeState {
 }
 
 struct FormState {
-    focused_field: usize,
+    focused_question: usize,
+    questions: Vec<usize>,
+    editing_custom_answer: bool,
     fields: Vec<FieldState>,
     error: Option<String>,
 }
@@ -100,15 +102,14 @@ impl ElicitationState {
         let ElicitationModeState::Form(state) = &mut self.mode else {
             return;
         };
-        if let Some(FieldState::Text { value, cursor }) = state.fields.get_mut(state.focused_field)
-        {
+        let input = state.input_field(form);
+        if let Some(FieldState::Text { value, cursor }) = state.fields.get_mut(input) {
             let sanitized = text.replace(['\r', '\n'], " ");
             let byte_index = char_to_byte_index(value, *cursor);
             value.insert_str(byte_index, &sanitized);
             *cursor += sanitized.chars().count();
             state.error = None;
         }
-        let _ = form;
     }
 
     pub(super) fn handle_key(
@@ -146,32 +147,51 @@ impl ElicitationState {
 
 impl FormState {
     fn new(form: &ElicitationForm) -> Self {
-        let fields = form.fields.iter().map(FieldState::new).collect();
         Self {
-            focused_field: 0,
-            fields,
+            focused_question: 0,
+            questions: form
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| !form.custom_answers.values().any(|name| name == &field.name))
+                .map(|(index, _)| index)
+                .collect(),
+            editing_custom_answer: false,
+            fields: form.fields.iter().map(FieldState::new).collect(),
             error: None,
         }
     }
 
+    fn custom_field(form: &ElicitationForm, field: usize) -> Option<usize> {
+        let name = form.custom_answers.get(&form.fields[field].name)?;
+        form.fields.iter().position(|field| field.name == *name)
+    }
+
+    fn input_field(&self, form: &ElicitationForm) -> usize {
+        self.questions
+            .get(self.focused_question)
+            .map_or(self.fields.len(), |&field| {
+                if self.editing_custom_answer {
+                    Self::custom_field(form, field).unwrap_or(field)
+                } else {
+                    field
+                }
+            })
+    }
+
     fn handle_key(&mut self, form: &ElicitationForm, key: KeyEvent) -> Option<ElicitationCommand> {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('d' | 'D') => {
-                    return Some(ElicitationCommand::Respond(ElicitationAction::Decline));
-                }
-                KeyCode::Char('s' | 'S') | KeyCode::Enter => {
-                    return self.try_submit(form);
-                }
-                _ => return None,
-            }
-        }
-
-        if form.fields.is_empty() {
             return match key.code {
-                KeyCode::Enter | KeyCode::Char('y' | 'Y') => Some(ElicitationCommand::Respond(
-                    ElicitationAction::Accept(BTreeMap::new()),
-                )),
+                KeyCode::Char('d' | 'D') => {
+                    Some(ElicitationCommand::Respond(ElicitationAction::Decline))
+                }
+                KeyCode::Char('s' | 'S') | KeyCode::Enter => self.try_submit(form),
+                _ => None,
+            };
+        }
+        if self.questions.is_empty() {
+            return match key.code {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') => self.try_submit(form),
                 KeyCode::Char('n' | 'N') => {
                     Some(ElicitationCommand::Respond(ElicitationAction::Decline))
                 }
@@ -179,28 +199,35 @@ impl FormState {
             };
         }
 
-        match key.code {
-            KeyCode::Tab => {
-                self.focused_field = (self.focused_field + 1) % form.fields.len();
-                self.error = None;
-                return None;
-            }
-            KeyCode::BackTab => {
-                self.focused_field = self
-                    .focused_field
-                    .checked_sub(1)
-                    .unwrap_or(form.fields.len() - 1);
-                self.error = None;
-                return None;
-            }
-            _ => {}
+        let count = self.questions.len();
+        let navigation = match key.code {
+            KeyCode::Left if count > 1 => Some((self.focused_question + count - 1) % count),
+            KeyCode::Right if count > 1 => Some((self.focused_question + 1) % count),
+            KeyCode::BackTab => Some((self.focused_question + count - 1) % count),
+            KeyCode::Tab => Some((self.focused_question + 1) % count),
+            _ => None,
+        };
+        if let Some(index) = navigation {
+            self.focused_question = index;
+            self.editing_custom_answer = false;
+            self.error = None;
+            return None;
         }
 
-        let field_index = self.focused_field;
-        let is_last_field = field_index + 1 >= form.fields.len();
-        let field_count = form.fields.len();
-        let field_schema = &form.fields[field_index];
-        let field_state = &mut self.fields[field_index];
+        let field = self.questions[self.focused_question];
+        if self.editing_custom_answer {
+            if key.code == KeyCode::Enter {
+                self.editing_custom_answer = false;
+                return self.try_submit(form);
+            }
+            if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+                let index = self.input_field(form);
+                edit_text(&mut self.fields[index], key);
+                self.error = None;
+                return None;
+            }
+            self.editing_custom_answer = false;
+        }
 
         let numbered_option = match key {
             KeyEvent {
@@ -212,183 +239,110 @@ impl FormState {
             _ => None,
         };
 
-        match field_state {
-            FieldState::SingleSelect { cursor, selected } => {
-                let option_count = match &field_schema.kind {
-                    ElicitationFieldKind::SingleSelect { options, .. } => options.len(),
-                    _ => 0,
-                };
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
-                        if option_count > 0 {
-                            *cursor = cursor.checked_sub(1).unwrap_or(option_count - 1);
-                        }
-                    }
-                    KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-                        if option_count > 0 {
-                            *cursor = (*cursor + 1) % option_count;
-                        }
-                    }
-                    KeyCode::Char(' ') => {
-                        if option_count > 0 {
-                            *selected = Some(*cursor);
-                            self.error = None;
-                        }
-                    }
-                    KeyCode::Enter | KeyCode::Char('1'..='9') => {
-                        if key.code != KeyCode::Enter {
-                            *cursor = numbered_option.filter(|&index| index < option_count)?;
-                        }
-                        if option_count > 0 {
-                            *selected = Some(*cursor);
-                            self.error = None;
-                        }
-                        if is_last_field {
-                            return self.try_submit(form);
-                        }
-                        self.focused_field += 1;
-                    }
-                    KeyCode::Char('d' | 'D') if key.modifiers.is_empty() => {
-                        return Some(ElicitationCommand::Respond(ElicitationAction::Decline));
-                    }
-                    _ => {}
-                }
-            }
-            FieldState::MultiSelect { cursor, selected } => {
-                let option_count = selected.len();
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
-                        if option_count > 0 {
-                            *cursor = cursor.checked_sub(1).unwrap_or(option_count - 1);
-                        }
-                    }
-                    KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
-                        if option_count > 0 {
-                            *cursor = (*cursor + 1) % option_count;
-                        }
-                    }
-                    KeyCode::Char(' ' | '1'..='9') => {
-                        if key.code != KeyCode::Char(' ') {
-                            *cursor = numbered_option.filter(|&index| index < option_count)?;
-                        }
-                        if let Some(slot) = selected.get_mut(*cursor) {
-                            *slot = !*slot;
-                            self.error = None;
-                        }
-                    }
-                    KeyCode::Enter => {
-                        if is_last_field {
-                            return self.try_submit(form);
-                        }
-                        self.focused_field += 1;
-                    }
-                    KeyCode::Char('d' | 'D') if key.modifiers.is_empty() => {
-                        return Some(ElicitationCommand::Respond(ElicitationAction::Decline));
-                    }
-                    _ => {}
-                }
-            }
-            FieldState::Boolean { value } => match key.code {
-                KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
-                    *value = !*value;
+        match (&form.fields[field].kind, &mut self.fields[field]) {
+            (
+                ElicitationFieldKind::SingleSelect { options, .. },
+                FieldState::SingleSelect { cursor, selected },
+            ) => match key.code {
+                KeyCode::Enter if options.is_empty() => return self.try_submit(form),
+                KeyCode::Enter | KeyCode::Char(' ' | '1'..='9') => {
+                    let index = if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                        *cursor
+                    } else {
+                        numbered_option?
+                    };
+                    let option = options.get(index)?;
+                    *cursor = index;
+                    *selected = Some(index);
                     self.error = None;
-                }
-                KeyCode::Char('y' | 'Y') if key.modifiers.is_empty() => {
-                    *value = true;
-                    self.error = None;
-                }
-                KeyCode::Char('n' | 'N') if key.modifiers.is_empty() => {
-                    *value = false;
-                    self.error = None;
-                }
-                KeyCode::Up if field_count > 1 => {
-                    self.focused_field =
-                        self.focused_field.checked_sub(1).unwrap_or(field_count - 1);
-                }
-                KeyCode::Down if field_count > 1 => {
-                    self.focused_field = (self.focused_field + 1) % field_count;
-                }
-                KeyCode::Enter => {
-                    if is_last_field {
+                    if option.value == "None of the above"
+                        && Self::custom_field(form, field).is_some()
+                    {
+                        self.editing_custom_answer = true;
+                        return None;
+                    }
+                    if key.code == KeyCode::Enter {
                         return self.try_submit(form);
                     }
-                    self.focused_field += 1;
                 }
-                KeyCode::Char('d' | 'D') if key.modifiers.is_empty() => {
-                    return Some(ElicitationCommand::Respond(ElicitationAction::Decline));
-                }
-                _ => {}
-            },
-            FieldState::Text { value, cursor } => match key.code {
-                KeyCode::Up if field_count > 1 => {
-                    self.focused_field =
-                        self.focused_field.checked_sub(1).unwrap_or(field_count - 1);
-                }
-                KeyCode::Down if field_count > 1 => {
-                    self.focused_field = (self.focused_field + 1) % field_count;
-                }
-                KeyCode::Left => {
-                    *cursor = cursor.saturating_sub(1);
-                }
-                KeyCode::Right => {
-                    *cursor = (*cursor + 1).min(value.chars().count());
-                }
-                KeyCode::Home => {
-                    *cursor = 0;
-                }
-                KeyCode::End => {
-                    *cursor = value.chars().count();
-                }
-                KeyCode::Backspace => {
-                    if *cursor > 0 {
-                        let remove_at = *cursor - 1;
-                        let start = char_to_byte_index(value, remove_at);
-                        let end = char_to_byte_index(value, *cursor);
-                        value.replace_range(start..end, "");
-                        *cursor = remove_at;
-                        self.error = None;
-                    }
-                }
-                KeyCode::Delete => {
-                    let len = value.chars().count();
-                    if *cursor < len {
-                        let start = char_to_byte_index(value, *cursor);
-                        let end = char_to_byte_index(value, *cursor + 1);
-                        value.replace_range(start..end, "");
-                        self.error = None;
-                    }
-                }
-                KeyCode::Enter => {
-                    if is_last_field {
-                        return self.try_submit(form);
-                    }
-                    self.focused_field += 1;
-                }
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    let byte_index = char_to_byte_index(value, *cursor);
-                    value.insert(byte_index, c);
-                    *cursor += 1;
+                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if !options.is_empty() => {
+                    *cursor = move_option(*cursor, options.len(), key.code);
+                    *selected = Some(*cursor);
                     self.error = None;
                 }
                 _ => {}
             },
+            (_, FieldState::MultiSelect { cursor, selected }) => match key.code {
+                KeyCode::Enter => return self.try_submit(form),
+                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if !selected.is_empty() => {
+                    *cursor = move_option(*cursor, selected.len(), key.code);
+                }
+                KeyCode::Char(' ' | '1'..='9') => {
+                    let index = if key.code == KeyCode::Char(' ') {
+                        *cursor
+                    } else {
+                        numbered_option?
+                    };
+                    let slot = selected.get_mut(index)?;
+                    *slot = !*slot;
+                    *cursor = index;
+                    self.error = None;
+                }
+                _ => {}
+            },
+            (_, FieldState::Boolean { value }) => match key.code {
+                KeyCode::Enter => return self.try_submit(form),
+                KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') => *value = !*value,
+                KeyCode::Char('y' | 'Y' | '1') => *value = true,
+                KeyCode::Char('n' | 'N' | '2') => *value = false,
+                _ => {}
+            },
+            (_, state @ FieldState::Text { .. }) => {
+                if key.code == KeyCode::Enter {
+                    return self.try_submit(form);
+                }
+                edit_text(state, key);
+                self.error = None;
+            }
+            _ => {}
         }
         None
     }
 
     fn try_submit(&mut self, form: &ElicitationForm) -> Option<ElicitationCommand> {
         let mut values = BTreeMap::new();
-        for (index, (field, state)) in form.fields.iter().zip(&self.fields).enumerate() {
-            match validate_field(field, state) {
+        for (question, &index) in self.questions.iter().enumerate() {
+            let field = &form.fields[index];
+            match validate_field(field, &self.fields[index]) {
                 Ok(Some(value)) => {
+                    if let Some(custom) = Self::custom_field(form, index)
+                        && matches!(&value, ElicitationValue::String(value) if value == "None of the above")
+                    {
+                        let note = &form.fields[custom];
+                        match validate_field(note, &self.fields[custom]) {
+                            Ok(Some(answer)) => {
+                                values.insert(note.name.clone(), answer);
+                            }
+                            Ok(None) => {
+                                self.focused_question = question;
+                                self.editing_custom_answer = true;
+                                self.error = Some("Enter a custom answer".to_owned());
+                                return None;
+                            }
+                            Err(message) => {
+                                self.focused_question = question;
+                                self.editing_custom_answer = true;
+                                self.error = Some(message);
+                                return None;
+                            }
+                        }
+                    }
                     values.insert(field.name.clone(), value);
                 }
                 Ok(None) => {}
                 Err(message) => {
-                    self.focused_field = index;
+                    self.focused_question = question;
+                    self.editing_custom_answer = false;
                     self.error = Some(message);
                     return None;
                 }
@@ -398,6 +352,48 @@ impl FormState {
         Some(ElicitationCommand::Respond(ElicitationAction::Accept(
             values,
         )))
+    }
+}
+
+fn move_option(cursor: usize, count: usize, key: KeyCode) -> usize {
+    if matches!(key, KeyCode::Up | KeyCode::Char('k')) {
+        (cursor + count - 1) % count
+    } else {
+        (cursor + 1) % count
+    }
+}
+
+fn edit_text(state: &mut FieldState, key: KeyEvent) {
+    let FieldState::Text { value, cursor } = state else {
+        return;
+    };
+    match key.code {
+        KeyCode::Left => *cursor = cursor.saturating_sub(1),
+        KeyCode::Right => *cursor = (*cursor + 1).min(value.chars().count()),
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = value.chars().count(),
+        KeyCode::Backspace if *cursor > 0 => {
+            value.replace_range(
+                char_to_byte_index(value, *cursor - 1)..char_to_byte_index(value, *cursor),
+                "",
+            );
+            *cursor -= 1;
+        }
+        KeyCode::Delete if *cursor < value.chars().count() => {
+            value.replace_range(
+                char_to_byte_index(value, *cursor)..char_to_byte_index(value, *cursor + 1),
+                "",
+            );
+        }
+        KeyCode::Char(character)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            value.insert(char_to_byte_index(value, *cursor), character);
+            *cursor += 1;
+        }
+        _ => {}
     }
 }
 
@@ -631,7 +627,6 @@ fn char_to_byte_index(s: &str, char_index: usize) -> usize {
 pub(super) struct ElicitationPrompt {
     lines: Vec<Line<'static>>,
     focus_line: usize,
-    actions: Line<'static>,
 }
 
 impl ElicitationPrompt {
@@ -640,7 +635,7 @@ impl ElicitationPrompt {
         let mut lines = vec![Line::default()];
         let mut focus_line = 1;
 
-        let actions = match (&request.mode, &state.mode) {
+        match (&request.mode, &state.mode) {
             (ElicitationMode::Url(url), ElicitationModeState::Url(url_state)) => {
                 let message = strip_ansi_escapes::strip_str(&request.message);
                 let title = if message.trim().is_empty() {
@@ -678,103 +673,81 @@ impl ElicitationPrompt {
                         Style::default().fg(Color::DarkGray),
                     ));
                 }
-                lines.push(Line::default());
-                action_bar(&[
-                    ("open ", "o"),
-                    ("confirm ", "y"),
-                    ("decline ", "n"),
-                    ("cancel ", "esc"),
-                ])
             }
             (ElicitationMode::Form(form), ElicitationModeState::Form(form_state)) => {
-                let title_text = form
-                    .title
-                    .as_deref()
-                    .filter(|title| !title.trim().is_empty())
-                    .unwrap_or(&request.message);
-                let title_clean = strip_ansi_escapes::strip_str(title_text);
-                for line in title_clean.lines() {
-                    lines.extend(wrap_with_indent(line, text_width, "", "").into_iter().map(
-                        |wrapped| {
-                            Line::styled(wrapped, Style::default().add_modifier(Modifier::BOLD))
-                        },
+                if form_state.questions.len() > 1 {
+                    lines.push(Line::styled(
+                        format!(
+                            "{} of {}",
+                            form_state.focused_question + 1,
+                            form_state.questions.len()
+                        ),
+                        Style::default().fg(Color::Gray),
                     ));
                 }
-
-                let subtitle = if form
-                    .title
-                    .as_deref()
-                    .is_some_and(|title| !title.trim().is_empty())
-                {
-                    let msg = request.message.trim();
-                    if !msg.is_empty() && Some(msg) != form.title.as_deref().map(str::trim) {
-                        Some(msg)
-                    } else {
-                        form.description
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|d| !d.is_empty())
+                let focused = form_state
+                    .questions
+                    .get(form_state.focused_question)
+                    .copied();
+                let title = focused
+                    .map(|index| form.fields[index].label())
+                    .or(form.title.as_deref())
+                    .unwrap_or(&request.message);
+                push_wrapped(
+                    &mut lines,
+                    title,
+                    text_width,
+                    Style::default().fg(Color::Blue),
+                );
+                if let Some(index) = focused {
+                    let field = &form.fields[index];
+                    if let Some(description) = &field.description {
+                        push_wrapped(
+                            &mut lines,
+                            description,
+                            text_width,
+                            Style::default().fg(Color::Gray),
+                        );
                     }
-                } else {
-                    form.description
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|d| !d.is_empty())
-                };
-                if let Some(subtitle) = subtitle {
-                    let clean = strip_ansi_escapes::strip_str(subtitle);
-                    for line in clean.lines() {
-                        lines.extend(wrap_with_indent(line, text_width, "", "").into_iter().map(
-                            |wrapped| Line::styled(wrapped, Style::default().fg(Color::Gray)),
-                        ));
-                    }
-                }
-
-                lines.push(Line::default());
-                for (index, (field, field_state)) in
-                    form.fields.iter().zip(&form_state.fields).enumerate()
-                {
-                    let focused = index == form_state.focused_field;
-                    if focused {
-                        focus_line = lines.len();
-                    }
-                    render_field(&mut lines, field, field_state, focused, text_width);
-                    if focused {
-                        focus_line = lines.len().saturating_sub(1);
+                    lines.push(Line::default());
+                    focus_line = render_answer(
+                        &mut lines,
+                        field,
+                        &form_state.fields[index],
+                        FormState::custom_field(form, index).is_some(),
+                        text_width,
+                    );
+                    if form_state.editing_custom_answer {
+                        render_text(&mut lines, &form_state.fields[form_state.input_field(form)]);
+                        focus_line = lines.len() - 1;
                     }
                 }
-
                 if let Some(error) = &form_state.error {
-                    lines.push(Line::styled(error.clone(), Style::default().fg(Color::Red)));
+                    push_wrapped(
+                        &mut lines,
+                        error,
+                        text_width,
+                        Style::default().fg(Color::Red),
+                    );
+                    focus_line = lines.len() - 1;
                 }
-                lines.push(Line::default());
-
-                form_action_bar(form, form_state)
             }
-            _ => action_bar(&[("cancel ", "esc")]),
-        };
-
-        Self {
-            lines,
-            focus_line,
-            actions,
+            _ => {}
         }
+        lines.push(Line::default());
+
+        Self { lines, focus_line }
     }
 
     pub(super) fn height(&self) -> u16 {
-        self.lines
-            .len()
-            .saturating_add(2)
-            .min(usize::from(u16::MAX)) as u16
+        self.lines.len().min(usize::from(u16::MAX)) as u16
     }
 
     pub(super) fn draw(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         if area.is_empty() {
             return;
         }
-        let actions_y = area.bottom().saturating_sub(2).max(area.y);
-        let body_area = Rect::new(area.x, area.y, area.width, actions_y - area.y);
-        let body_height = usize::from(body_area.height);
+        let body_height = usize::from(area.height);
 
         let mut lines = if self.lines.len() > body_height && body_height > 0 {
             let max_scroll = self.lines.len().saturating_sub(body_height);
@@ -808,14 +781,11 @@ impl ElicitationPrompt {
         }
 
         let marker_style = Style::default().fg(ELICITATION_MARKER_COLOR);
-        let action_row = actions_y.saturating_sub(area.y);
         let first_text_row = lines.iter().position(|line| !line.to_string().is_empty());
         let marker_lines = (0..area.height)
             .map(|row| {
                 let row_index = usize::from(row);
-                let is_between_text_and_actions = first_text_row
-                    .is_some_and(|first| (first..=usize::from(action_row)).contains(&row_index));
-                if is_between_text_and_actions {
+                if first_text_row.is_some_and(|first| row_index >= first) {
                     Line::from(Span::styled("▎ ", marker_style))
                 } else {
                     Line::default()
@@ -828,324 +798,138 @@ impl ElicitationPrompt {
         );
 
         let text_area = Rect::new(
-            body_area.x.saturating_add(2),
-            body_area.y,
-            body_area.width.saturating_sub(2),
-            body_area.height,
+            area.x.saturating_add(2),
+            area.y,
+            area.width.saturating_sub(2),
+            area.height,
         );
         frame.render_widget(Paragraph::new(lines), text_area);
+    }
+}
 
-        frame.render_widget(
-            Paragraph::new(self.actions.clone()),
-            Rect::new(
-                area.x.saturating_add(2),
-                actions_y,
-                area.width.saturating_sub(2),
-                1,
-            ),
+fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: u16, style: Style) {
+    let text = strip_ansi_escapes::strip_str(text);
+    for line in text.lines() {
+        lines.extend(
+            wrap_with_indent(line, width, "", "")
+                .into_iter()
+                .map(|wrapped| Line::styled(wrapped, style)),
         );
     }
 }
 
-fn render_field(
+fn render_answer(
     lines: &mut Vec<Line<'static>>,
     field: &ElicitationField,
     state: &FieldState,
-    focused: bool,
-    text_width: u16,
-) {
-    let prefix = if focused { "› " } else { "  " };
-    let prefix_style = if focused {
-        Style::default()
-            .fg(Color::Blue)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    let label_style = if focused {
-        Style::default().add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Gray)
-    };
-    let hint = field_hint(&field.kind);
-
+    has_custom_answer: bool,
+    width: u16,
+) -> usize {
+    let mut focused = lines.len();
     match (&field.kind, state) {
-        (ElicitationFieldKind::Boolean { .. }, FieldState::Boolean { value }) => {
-            let mut spans = vec![
-                Span::styled(prefix, prefix_style),
-                Span::styled(field.label().to_owned(), label_style),
-            ];
-            if field.required {
-                spans.push(Span::styled("*", Style::default().fg(Color::Blue)));
-            }
-            spans.push(Span::raw("  "));
-            let (yes_marker, no_marker) = if *value {
-                ("●", "○")
-            } else {
-                ("○", "●")
-            };
-            let yes_style = if *value {
-                Style::default()
-                    .fg(Color::Blue)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            let no_style = if !*value {
-                Style::default()
-                    .fg(Color::Blue)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            spans.push(Span::styled(format!("{yes_marker} Yes"), yes_style));
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(format!("{no_marker} No"), no_style));
-            lines.push(Line::from(spans));
-            push_description(lines, field, focused, text_width);
-        }
-        (
-            ElicitationFieldKind::Text { .. }
-            | ElicitationFieldKind::Integer { .. }
-            | ElicitationFieldKind::Number { .. },
-            FieldState::Text { value, cursor },
-        ) => {
-            let mut header_spans = vec![
-                Span::styled(prefix, prefix_style),
-                Span::styled(field.label().to_owned(), label_style),
-            ];
-            if field.required {
-                header_spans.push(Span::styled("*", Style::default().fg(Color::Blue)));
-            }
-            if let Some(hint) = hint {
-                header_spans.push(Span::styled(
-                    format!(" ({hint})"),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-            header_spans.push(Span::raw(": "));
-            if focused {
-                let byte_index = char_to_byte_index(value, *cursor);
-                let before = &value[..byte_index];
-                let after = &value[byte_index..];
-                if !before.is_empty() {
-                    header_spans.push(Span::raw(before.to_owned()));
-                }
-                if let Some(ch) = after.chars().next() {
-                    let rest = &after[ch.len_utf8()..];
-                    header_spans.push(Span::styled(
-                        ch.to_string(),
-                        Style::default().add_modifier(Modifier::REVERSED),
-                    ));
-                    if !rest.is_empty() {
-                        header_spans.push(Span::raw(rest.to_owned()));
-                    }
-                } else {
-                    header_spans.push(Span::styled(
-                        " ",
-                        Style::default().add_modifier(Modifier::REVERSED),
-                    ));
-                }
-            } else if value.is_empty() {
-                header_spans.push(Span::styled(
-                    "(empty)",
-                    Style::default().fg(Color::DarkGray),
-                ));
-            } else {
-                header_spans.push(Span::styled(
-                    value.clone(),
-                    Style::default().fg(Color::Gray),
-                ));
-            }
-            lines.push(Line::from(header_spans));
-            push_description(lines, field, focused, text_width);
-        }
         (
             ElicitationFieldKind::SingleSelect { options, .. },
-            FieldState::SingleSelect { cursor, selected },
+            FieldState::SingleSelect { cursor, .. },
         ) => {
-            push_field_header(lines, field, prefix, prefix_style, label_style, hint);
-            push_description(lines, field, focused, text_width);
-            for (opt_index, option) in options.iter().enumerate() {
-                let is_selected = *selected == Some(opt_index);
-                let is_cursor = focused && *cursor == opt_index;
-                let marker = if is_selected { "●" } else { "○" };
-                let pointer = if is_cursor { "› " } else { "  " };
-                let style = if is_cursor {
-                    Style::default()
-                        .fg(Color::Blue)
-                        .add_modifier(Modifier::BOLD)
-                } else if is_selected {
-                    Style::default().add_modifier(Modifier::BOLD)
+            for (index, option) in options.iter().enumerate() {
+                let label = if has_custom_answer && option.value == "None of the above" {
+                    "Other"
                 } else {
-                    Style::default().fg(Color::Gray)
+                    &option.title
                 };
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(pointer, prefix_style),
-                    Span::styled(format!("{marker} {}", option.title), style),
-                ]));
+                if *cursor == index {
+                    focused = lines.len();
+                }
+                render_option(lines, index, label, *cursor == index, width);
             }
         }
         (
             ElicitationFieldKind::MultiSelect { options, .. },
             FieldState::MultiSelect { cursor, selected },
         ) => {
-            push_field_header(lines, field, prefix, prefix_style, label_style, hint);
-            push_description(lines, field, focused, text_width);
-            for (opt_index, option) in options.iter().enumerate() {
-                let checked = selected.get(opt_index).copied().unwrap_or(false);
-                let is_cursor = focused && *cursor == opt_index;
-                let marker = if checked { "[x]" } else { "[ ]" };
-                let pointer = if is_cursor { "› " } else { "  " };
-                let style = if is_cursor {
-                    Style::default()
-                        .fg(Color::Blue)
-                        .add_modifier(Modifier::BOLD)
-                } else if checked {
-                    Style::default().add_modifier(Modifier::BOLD)
+            for (index, option) in options.iter().enumerate() {
+                let label = if selected[index] {
+                    format!("✓ {}", option.title)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    option.title.clone()
                 };
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(pointer, prefix_style),
-                    Span::styled(format!("{marker} {}", option.title), style),
-                ]));
+                if *cursor == index {
+                    focused = lines.len();
+                }
+                render_option(lines, index, &label, *cursor == index, width);
             }
         }
+        (_, FieldState::Boolean { value }) => {
+            render_option(lines, 0, "Yes", *value, width);
+            render_option(lines, 1, "No", !*value, width);
+            if !*value {
+                focused = lines.len() - 1;
+            }
+        }
+        (_, FieldState::Text { .. }) => render_text(lines, state),
         _ => {}
     }
+    focused
 }
 
-fn push_field_header(
+fn render_option(
     lines: &mut Vec<Line<'static>>,
-    field: &ElicitationField,
-    prefix: &'static str,
-    prefix_style: Style,
-    label_style: Style,
-    hint: Option<String>,
-) {
-    let mut spans = vec![
-        Span::styled(prefix, prefix_style),
-        Span::styled(field.label().to_owned(), label_style),
-    ];
-    if field.required {
-        spans.push(Span::styled("*", Style::default().fg(Color::Blue)));
-    }
-    if let Some(hint) = hint {
-        spans.push(Span::styled(
-            format!(" ({hint})"),
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    lines.push(Line::from(spans));
-}
-
-fn push_description(
-    lines: &mut Vec<Line<'static>>,
-    field: &ElicitationField,
+    index: usize,
+    title: &str,
     focused: bool,
-    text_width: u16,
+    width: u16,
 ) {
-    if !focused {
-        return;
+    let marker_style = if focused {
+        Style::default()
+            .fg(Color::Blue)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let title_style = if focused {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    let prefix = format!("{}{}. ", if focused { "› " } else { "  " }, index + 1);
+    let label = strip_ansi_escapes::strip_str(title).replace(['\r', '\n'], " ");
+    let indent = " ".repeat(prefix.len() - usize::from(focused));
+    let mut wrapped = wrap_with_indent(&label, width, &indent, &indent).into_iter();
+    if let Some(first) = wrapped.next() {
+        lines.push(Line::from(vec![
+            Span::styled(prefix, marker_style),
+            Span::styled(
+                first.strip_prefix(&indent).unwrap_or(&first).to_owned(),
+                title_style,
+            ),
+        ]));
+        lines.extend(wrapped.map(|line| Line::styled(line, title_style)));
     }
-    let Some(description) = field
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-    else {
+}
+
+fn render_text(lines: &mut Vec<Line<'static>>, state: &FieldState) {
+    let FieldState::Text { value, cursor } = state else {
         return;
     };
-    let clean = strip_ansi_escapes::strip_str(description);
-    for wrapped in wrap_with_indent(&clean, text_width.saturating_sub(2), "  ", "  ") {
-        lines.push(Line::styled(wrapped, Style::default().fg(Color::DarkGray)));
-    }
-}
-
-fn field_hint(kind: &ElicitationFieldKind) -> Option<String> {
-    match kind {
-        ElicitationFieldKind::Text { format, .. } => format.map(|f| f.label().to_owned()),
-        ElicitationFieldKind::Integer {
-            minimum, maximum, ..
-        } => match (minimum, maximum) {
-            (Some(min), Some(max)) => Some(format!("{min}..{max}")),
-            (Some(min), None) => Some(format!(">={min}")),
-            (None, Some(max)) => Some(format!("<={max}")),
-            (None, None) => Some("integer".to_owned()),
-        },
-        ElicitationFieldKind::Number {
-            minimum, maximum, ..
-        } => match (minimum, maximum) {
-            (Some(min), Some(max)) => Some(format!("{min}..{max}")),
-            (Some(min), None) => Some(format!(">={min}")),
-            (None, Some(max)) => Some(format!("<={max}")),
-            (None, None) => Some("number".to_owned()),
-        },
-        ElicitationFieldKind::MultiSelect {
-            min_items,
-            max_items,
-            ..
-        } => match (min_items, max_items) {
-            (Some(min), Some(max)) => Some(format!("choose {min}..{max}")),
-            (Some(min), None) => Some(format!("choose >={min}")),
-            (None, Some(max)) => Some(format!("choose <={max}")),
-            (None, None) => None,
-        },
-        ElicitationFieldKind::SingleSelect { .. } | ElicitationFieldKind::Boolean { .. } => None,
-    }
-}
-
-fn form_action_bar(form: &ElicitationForm, state: &FormState) -> Line<'static> {
-    if form.fields.is_empty() {
-        return action_bar(&[("confirm ", "y"), ("decline ", "n"), ("cancel ", "esc")]);
-    }
-    let focused_kind = &form.fields[state.focused_field].kind;
-    let multi_field = form.fields.len() > 1;
-    let is_last = state.focused_field + 1 >= form.fields.len();
-    let enter_label = if is_last { "submit " } else { "next " };
-
-    let mut items: Vec<(&'static str, &'static str)> = Vec::new();
-    match focused_kind {
-        ElicitationFieldKind::SingleSelect { .. } => {
-            items.push(("move ", "↑↓"));
-            items.push(("select ", "space"));
-        }
-        ElicitationFieldKind::MultiSelect { .. } => {
-            items.push(("move ", "↑↓"));
-            items.push(("toggle ", "space"));
-        }
-        ElicitationFieldKind::Boolean { .. } => {
-            items.push(("toggle ", "space"));
-        }
-        ElicitationFieldKind::Text { .. }
-        | ElicitationFieldKind::Integer { .. }
-        | ElicitationFieldKind::Number { .. } => {}
-    }
-    if multi_field {
-        items.push(("field ", "tab"));
-    }
-    items.push((enter_label, "enter"));
-    items.push(("decline ", "ctrl+d"));
-    items.push(("cancel ", "esc"));
-    action_bar(&items)
-}
-
-fn action_bar(items: &[(&str, &str)]) -> Line<'static> {
-    let action_style = Style::default().fg(Color::Gray);
-    let key_style = action_style.add_modifier(Modifier::BOLD);
-    let sep_style = Style::default().fg(Color::DarkGray);
-    let mut spans = Vec::with_capacity(items.len() * 3);
-    for (index, (label, key)) in items.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::styled(" · ", sep_style));
-        }
-        spans.push(Span::styled((*label).to_owned(), action_style));
-        spans.push(Span::styled((*key).to_owned(), key_style));
-    }
-    Line::from(spans)
+    let (before, after) = value.split_at(char_to_byte_index(value, *cursor));
+    let (character, rest) = after
+        .chars()
+        .next()
+        .map_or((" ", ""), |character| after.split_at(character.len_utf8()));
+    lines.push(Line::from(vec![
+        Span::styled(
+            "› ",
+            Style::default()
+                .fg(Color::Blue)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(before.to_owned()),
+        Span::styled(
+            character.to_owned(),
+            Style::default().add_modifier(Modifier::REVERSED),
+        ),
+        Span::raw(rest.to_owned()),
+    ]));
 }
 
 #[cfg(test)]
@@ -1173,6 +957,7 @@ mod tests {
             id: "q-1".to_owned(),
             message: "Choose how to configure the deployment".to_owned(),
             mode: ElicitationMode::Form(ElicitationForm {
+                custom_answers: Default::default(),
                 title: Some("Deploy settings".to_owned()),
                 description: None,
                 fields: vec![
@@ -1246,18 +1031,17 @@ mod tests {
         let request = sample_form_request();
         let mut state = ElicitationState::for_request(&request);
 
-        // Field 0 (SingleSelect): move down to Production and press Enter -> selects & moves to field 1
         assert!(state.handle_key(&request, key(KeyCode::Down)).is_none());
-        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
 
-        // Field 1 (MultiSelect): US is checked by default; move down to EU, Space to check, Enter to advance
+        // US is checked by default. Select EU as well.
         assert!(state.handle_key(&request, key(KeyCode::Down)).is_none());
         assert!(
             state
                 .handle_key(&request, key(KeyCode::Char(' ')))
                 .is_none()
         );
-        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
 
         // Field 2 (Integer): default is "2"; backspace and type "5", Enter to advance
         assert!(
@@ -1270,7 +1054,7 @@ mod tests {
                 .handle_key(&request, key(KeyCode::Char('5')))
                 .is_none()
         );
-        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
 
         // Field 3 (Boolean): default is true; press 'n' for false, Enter to submit
         assert!(
@@ -1308,15 +1092,14 @@ mod tests {
         let request = sample_form_request();
         let mut state = ElicitationState::for_request(&request);
 
-        for code in ['9', '2', '2'] {
-            assert!(
-                state
-                    .handle_key(&request, key(KeyCode::Char(code)))
-                    .is_none()
-            );
+        for code in [
+            KeyCode::Char('9'),
+            KeyCode::Char('2'),
+            KeyCode::Right,
+            KeyCode::Char('2'),
+        ] {
+            assert!(state.handle_key(&request, key(code)).is_none());
         }
-        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
-        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
         let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
             state.handle_key(&request, key(KeyCode::Enter))
         else {
@@ -1336,11 +1119,89 @@ mod tests {
     }
 
     #[test]
+    fn displays_one_question_and_edits_the_other_option() {
+        let mut request = sample_form_request();
+        let ElicitationMode::Form(form) = &mut request.mode else {
+            unreachable!();
+        };
+        let ElicitationFieldKind::SingleSelect { options, .. } = &mut form.fields[0].kind else {
+            unreachable!();
+        };
+        options.push(t2code_harness::ElicitationOption {
+            value: "None of the above".to_owned(),
+            title: "None of the above".to_owned(),
+        });
+        form.fields.truncate(2);
+        let mut note = sample_text_field();
+        note.name = "env_note".to_owned();
+        form.fields.push(note);
+        form.custom_answers
+            .insert("env".to_owned(), "env_note".to_owned());
+        let mut state = ElicitationState::for_request(&request);
+
+        let prompt = |state: &ElicitationState| {
+            ElicitationPrompt::new(&request, state, 60)
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let first = prompt(&state);
+        assert!(first.contains("1 of 2"));
+        assert!(first.contains("› 1. Staging"));
+        assert!(first.contains("  3. Other"));
+        assert!(!first.contains("2 of 2"));
+        assert!(!first.contains("enter"));
+        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
+        assert!(prompt(&state).contains("2 of 2"));
+        assert!(!prompt(&state).contains("Staging"));
+        assert!(state.handle_key(&request, key(KeyCode::Left)).is_none());
+
+        assert!(
+            state
+                .handle_key(&request, key(KeyCode::Char('3')))
+                .is_none()
+        );
+        state.handle_paste(&request, "Preview");
+        let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
+            state.handle_key(&request, key(KeyCode::Enter))
+        else {
+            panic!("expected a submitted form");
+        };
+        assert_eq!(
+            values.get("env"),
+            Some(&ElicitationValue::String("None of the above".into()))
+        );
+        assert_eq!(
+            values.get("env_note"),
+            Some(&ElicitationValue::String("Preview".into()))
+        );
+    }
+
+    fn sample_text_field() -> ElicitationField {
+        ElicitationField {
+            name: "text".to_owned(),
+            title: None,
+            description: None,
+            required: false,
+            kind: ElicitationFieldKind::Text {
+                default: None,
+                min_length: None,
+                max_length: None,
+                pattern: None,
+                format: None,
+            },
+        }
+    }
+
+    #[test]
     fn validates_constraints_before_submitting() {
         let request = ElicitationRequest {
             id: "q-2".to_owned(),
             message: "Contact".to_owned(),
             mode: ElicitationMode::Form(ElicitationForm {
+                custom_answers: Default::default(),
                 title: None,
                 description: None,
                 fields: vec![ElicitationField {
@@ -1422,8 +1283,8 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("▎ Sign in to GitHub to continue"));
         assert!(rendered.contains("▎ https://github.com/login/device"));
-        assert!(rendered.contains("open o"));
-        assert!(rendered.contains("confirm y"));
+        assert!(!rendered.contains("open o"));
+        assert!(!rendered.contains("confirm y"));
 
         assert!(matches!(
             state.handle_key(&request, key(KeyCode::Char('y'))),

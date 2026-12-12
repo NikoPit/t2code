@@ -2058,6 +2058,7 @@ mod tests {
                 id: "elicitation-1".to_owned(),
                 message: "Continue?".to_owned(),
                 mode: ElicitationMode::Form(ElicitationForm {
+                    custom_answers: Default::default(),
                     title: None,
                     description: None,
                     fields: Vec::new(),

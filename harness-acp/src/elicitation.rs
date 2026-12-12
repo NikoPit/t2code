@@ -54,7 +54,31 @@ fn from_acp_schema(schema: &ElicitationSchema) -> Option<ElicitationForm> {
         fields.push(field);
     }
 
+    let custom_answers = schema
+        .properties
+        .iter()
+        .filter_map(|(name, property)| {
+            let ElicitationPropertySchema::String(property) = property else {
+                return None;
+            };
+            let codex = property.meta.as_ref()?.get("codex")?;
+            let question = codex.get("questionId")?.as_str()?;
+            if codex.get("role")?.as_str()? != "user_note" {
+                return None;
+            }
+            fields.iter().find(|field| {
+                field.name == question
+                    && matches!(&field.kind,
+                ElicitationFieldKind::SingleSelect { options, .. }
+                    if options.iter().any(|option| option.value == "None of the above"))
+            })?;
+            Some((question.to_owned(), name.clone()))
+        })
+        .collect();
+
     Some(ElicitationForm {
+        custom_answers,
+
         title: schema.title.clone(),
         description: schema.description.clone(),
         fields,
