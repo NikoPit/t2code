@@ -32,6 +32,7 @@ enum ElicitationModeState {
 }
 
 struct FormState {
+    answered: Vec<bool>,
     focused_question: usize,
     questions: Vec<usize>,
     editing_custom_answer: bool,
@@ -109,6 +110,7 @@ impl ElicitationState {
             value.insert_str(byte_index, &sanitized);
             *cursor += sanitized.chars().count();
             state.error = None;
+            state.answered[state.questions[state.focused_question]] = !value.trim().is_empty();
         }
     }
 
@@ -148,6 +150,7 @@ impl ElicitationState {
 impl FormState {
     fn new(form: &ElicitationForm) -> Self {
         Self {
+            answered: vec![false; form.fields.len()],
             focused_question: 0,
             questions: form
                 .fields
@@ -180,6 +183,9 @@ impl FormState {
     }
 
     fn handle_key(&mut self, form: &ElicitationForm, key: KeyEvent) -> Option<ElicitationCommand> {
+        if key.code == KeyCode::Enter && key.kind != KeyEventKind::Press {
+            return None;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
                 KeyCode::Char('d' | 'D') => {
@@ -223,6 +229,7 @@ impl FormState {
             if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
                 let index = self.input_field(form);
                 edit_text(&mut self.fields[index], key);
+                self.answered[field] = matches!(&self.fields[index], FieldState::Text { value, .. } if !value.trim().is_empty());
                 self.error = None;
                 return None;
             }
@@ -254,11 +261,13 @@ impl FormState {
                     let option = options.get(index)?;
                     *cursor = index;
                     *selected = Some(index);
+                    self.answered[field] = true;
                     self.error = None;
                     if option.value == "None of the above"
                         && Self::custom_field(form, field).is_some()
                     {
                         self.editing_custom_answer = true;
+                        self.answered[field] = false;
                         return None;
                     }
                     if key.code == KeyCode::Enter {
@@ -268,6 +277,8 @@ impl FormState {
                 KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if !options.is_empty() => {
                     *cursor = move_option(*cursor, options.len(), key.code);
                     *selected = Some(*cursor);
+                    self.answered[field] = options[*cursor].value != "None of the above"
+                        || Self::custom_field(form, field).is_none();
                     self.error = None;
                 }
                 _ => {}
@@ -285,23 +296,29 @@ impl FormState {
                     };
                     let slot = selected.get_mut(index)?;
                     *slot = !*slot;
+                    self.answered[field] = selected.iter().any(|value| *value);
                     *cursor = index;
                     self.error = None;
                 }
                 _ => {}
             },
-            (_, FieldState::Boolean { value }) => match key.code {
-                KeyCode::Enter => return self.try_submit(form),
-                KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') => *value = !*value,
-                KeyCode::Char('y' | 'Y' | '1') => *value = true,
-                KeyCode::Char('n' | 'N' | '2') => *value = false,
-                _ => {}
-            },
+            (_, FieldState::Boolean { value }) => {
+                match key.code {
+                    KeyCode::Enter => return self.try_submit(form),
+                    KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') => *value = !*value,
+                    KeyCode::Char('y' | 'Y' | '1') => *value = true,
+                    KeyCode::Char('n' | 'N' | '2') => *value = false,
+                    _ => return None,
+                }
+                self.answered[field] = true;
+            }
             (_, state @ FieldState::Text { .. }) => {
                 if key.code == KeyCode::Enter {
                     return self.try_submit(form);
                 }
                 edit_text(state, key);
+                self.answered[field] =
+                    matches!(state, FieldState::Text { value, .. } if !value.trim().is_empty());
                 self.error = None;
             }
             _ => {}
@@ -310,6 +327,41 @@ impl FormState {
     }
 
     fn try_submit(&mut self, form: &ElicitationForm) -> Option<ElicitationCommand> {
+        if let Some(&index) = self.questions.get(self.focused_question) {
+            let field = &form.fields[index];
+            let result = validate_field(field, &self.fields[index]);
+            let custom = Self::custom_field(form, index).filter(|_| {
+                matches!(&result, Ok(Some(ElicitationValue::String(value))) if value == "None of the above")
+            });
+            let answer = match custom {
+                Some(note) => validate_field(&form.fields[note], &self.fields[note]),
+                None => result,
+            };
+            self.answered[index] = match answer {
+                Ok(Some(ElicitationValue::String(text))) => !text.trim().is_empty(),
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(error) => {
+                    self.error = Some(error);
+                    return None;
+                }
+            };
+            if !self.answered[index] {
+                self.editing_custom_answer = custom.is_some();
+                self.error = Some("Enter an answer".to_owned());
+                return None;
+            }
+            let count = self.questions.len();
+            if let Some(next) = (1..count)
+                .map(|offset| (self.focused_question + offset) % count)
+                .find(|&question| !self.answered[self.questions[question]])
+            {
+                self.focused_question = next;
+                self.editing_custom_answer = false;
+                self.error = None;
+                return None;
+            }
+        }
         let mut values = BTreeMap::new();
         for (question, &index) in self.questions.iter().enumerate() {
             let field = &form.fields[index];
@@ -1079,7 +1131,11 @@ mod tests {
 
     #[test]
     fn number_keys_choose_single_options_and_toggle_multiple_options() {
-        let request = sample_form_request();
+        let mut request = sample_form_request();
+        let ElicitationMode::Form(form) = &mut request.mode else {
+            unreachable!()
+        };
+        form.fields.truncate(2);
         let mut state = ElicitationState::for_request(&request);
 
         for code in [
@@ -1154,6 +1210,8 @@ mod tests {
                 .is_none()
         );
         state.handle_paste(&request, "Preview");
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        assert!(prompt(&state).contains("2 of 2"));
         let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
             state.handle_key(&request, key(KeyCode::Enter))
         else {
@@ -1175,6 +1233,22 @@ mod tests {
         render_option(&mut lines, "Alpha Beta", true, 8);
         assert_eq!(lines[0].to_string(), "› Alpha");
         assert_eq!(lines[1].to_string(), "  Beta");
+    }
+
+    #[test]
+    fn enter_confirms_only_the_current_default_and_wraps_to_skipped_questions() {
+        let request = sample_form_request();
+        let mut state = ElicitationState::for_request(&request);
+        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
+        for expected in [3, 4, 1] {
+            assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+            let prompt = ElicitationPrompt::new(&request, &state, 60);
+            assert_eq!(prompt.lines[1].to_string(), format!("{expected} of 4"));
+        }
+        assert!(matches!(
+            state.handle_key(&request, key(KeyCode::Enter)),
+            Some(ElicitationCommand::Respond(ElicitationAction::Accept(_)))
+        ));
     }
 
     fn sample_text_field() -> ElicitationField {
