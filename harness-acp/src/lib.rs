@@ -17,7 +17,7 @@ pub mod __private {
 }
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicU64},
@@ -39,8 +39,8 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    ElicitationAction, ElicitationRequest, Harness, HarnessError, HarnessId, HarnessThread,
-    ModelCatalog, ModelSettings, SessionHandle, ThreadMessage,
+    ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness, HarnessError,
+    HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle, ThreadMessage,
 };
 use tokio::time::timeout;
 
@@ -134,10 +134,18 @@ pub enum DeleteSessionOutcome {
 /// Adapter-specific extensions to standard ACP elicitation.
 #[derive(Clone, Copy)]
 pub struct ElicitationHooks {
-    /// Applies adapter metadata to a decoded request.
-    pub on_request: fn(&CreateElicitationRequest, &mut ElicitationRequest),
+    /// Reads adapter metadata, using the decoded request to validate field references.
+    pub on_request: fn(&CreateElicitationRequest, &ElicitationRequest) -> ElicitationOptions,
     /// Returns the local transcript text for a submitted response, when applicable.
     pub on_reply: fn(&ElicitationRequest, &ElicitationAction) -> Option<String>,
+}
+
+/// Adapter-specific settings for an incoming elicitation.
+pub struct ElicitationOptions {
+    /// Whether the agent pauses its work until the user answers.
+    pub blocks_turn: bool,
+    /// Maps each choice field to its custom answer configuration.
+    pub custom_answers: BTreeMap<String, ElicitationCustomAnswer>,
 }
 
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.

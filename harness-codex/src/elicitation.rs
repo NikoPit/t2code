@@ -5,9 +5,13 @@ use t2code_harness::{
     ElicitationAction, ElicitationCustomAnswer, ElicitationFieldKind, ElicitationMode,
     ElicitationRequest, ElicitationValue,
 };
+use t2code_harness_acp::ElicitationOptions;
 
-pub(super) fn on_request(raw: &CreateElicitationRequest, request: &mut ElicitationRequest) {
-    request.blocks_turn = raw
+pub(super) fn on_request(
+    raw: &CreateElicitationRequest,
+    request: &ElicitationRequest,
+) -> ElicitationOptions {
+    let blocks_turn = raw
         .meta
         .as_ref()
         .and_then(|meta| meta.get("codex"))
@@ -16,11 +20,14 @@ pub(super) fn on_request(raw: &CreateElicitationRequest, request: &mut Elicitati
         != Some("async");
 
     let (AcpElicitationMode::Form(schema), ElicitationMode::Form(form)) =
-        (&raw.mode, &mut request.mode)
+        (&raw.mode, &request.mode)
     else {
-        return;
+        return ElicitationOptions {
+            blocks_turn,
+            custom_answers: Default::default(),
+        };
     };
-    form.custom_answers = schema
+    let custom_answers = schema
         .requested_schema
         .properties
         .iter()
@@ -48,6 +55,10 @@ pub(super) fn on_request(raw: &CreateElicitationRequest, request: &mut Elicitati
             ))
         })
         .collect();
+    ElicitationOptions {
+        blocks_turn,
+        custom_answers,
+    }
 }
 
 /// Mirrors the quoted question and answer that codex-acp includes in history replay.
@@ -149,8 +160,14 @@ mod tests {
                 custom_answers: Default::default(),
             }),
         };
-        on_request(&raw, &mut request);
-        assert!(!request.blocks_turn);
+        let options = on_request(&raw, &request);
+        assert!(!options.blocks_turn);
+        assert_eq!(options.custom_answers["editor"].field_name, "note");
+        request.blocks_turn = options.blocks_turn;
+        let ElicitationMode::Form(form) = &mut request.mode else {
+            panic!("Expected a form request");
+        };
+        form.custom_answers = options.custom_answers;
         let choice = ElicitationAction::Accept(
             [(
                 "editor".to_owned(),
@@ -182,8 +199,9 @@ mod tests {
         assert_eq!(on_reply(&request, &ElicitationAction::Decline), None);
 
         raw.meta = None;
-        on_request(&raw, &mut request);
-        assert!(request.blocks_turn);
+        let options = on_request(&raw, &request);
+        assert!(options.blocks_turn);
+        request.blocks_turn = options.blocks_turn;
         assert_eq!(on_reply(&request, &choice), None);
     }
 }

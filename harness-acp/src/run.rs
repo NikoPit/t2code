@@ -26,9 +26,9 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationRequest, ElicitationResponse,
-    FollowUpRequest, HarnessError, PromptImage, PromptInput, RunEvent, RunOutcome, SessionCommand,
-    SessionHandle,
+    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationMode, ElicitationRequest,
+    ElicitationResponse, FollowUpRequest, HarnessError, PromptImage, PromptInput, RunEvent,
+    RunOutcome, SessionCommand, SessionHandle,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -100,7 +100,11 @@ impl Elicitations {
             return true;
         };
         if let Some(hooks) = self.hooks {
-            (hooks.on_request)(&request, &mut event);
+            let options = (hooks.on_request)(&request, &event);
+            event.blocks_turn = options.blocks_turn;
+            if let ElicitationMode::Form(form) = &mut event.mode {
+                form.custom_answers = options.custom_answers;
+            }
         }
         let url_id = match &request.mode {
             AcpElicitationMode::Url(url) => Some(url.elicitation_id.to_string()),
