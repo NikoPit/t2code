@@ -67,6 +67,10 @@ pub(crate) fn tool_call_activities(
     tool_call: &ToolCall,
     terminal_meta: &ToolCallTerminalMeta,
 ) -> Vec<(TranscriptMessageId, AgentActivity)> {
+    if tool_call.tool_call_id.0.starts_with("guardian_assessment:") {
+        return Vec::new();
+    }
+
     let status = Some(tool_status(tool_call.status));
 
     let diffs = tool_call
