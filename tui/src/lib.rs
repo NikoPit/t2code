@@ -238,6 +238,7 @@ impl Tui {
                     RunEvent::AssistantTextDelta { .. }
                         | RunEvent::AssistantMessage { .. }
                         | RunEvent::Activity { .. }
+                        | RunEvent::ActivityRemoved { .. }
                         | RunEvent::FollowUpAccepted { .. }
                         | RunEvent::Diagnostic(_)
                         | RunEvent::Finished(
