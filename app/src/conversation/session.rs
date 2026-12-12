@@ -256,6 +256,16 @@ impl ThreadSession {
                     content: TranscriptContent::Assistant { text },
                 });
             }
+            RunEvent::UserMessage { text } => {
+                self.push_local_entry(
+                    "user-message",
+                    TranscriptContent::User {
+                        text,
+                        images: Vec::new(),
+                    },
+                );
+                self.active_run_transcript_start = self.transcript.len();
+            }
             RunEvent::Activity { item_id, activity } => {
                 if self.session.is_connected() && activity.status == Some(ActivityStatus::Running) {
                     self.running_activity_ids.insert(item_id.clone());
@@ -406,6 +416,10 @@ impl ThreadSession {
         Ok(())
     }
 
+    pub(super) fn has_blocking_elicitation(&self) -> bool {
+        self.elicitations.iter().any(|request| request.blocks_turn)
+    }
+
     fn resolve_approval(&mut self, id: &str) {
         let previous_count = self.approvals.len();
         self.approvals.retain(|approval| approval.id != id);
@@ -417,7 +431,7 @@ impl ThreadSession {
     fn sync_waiting_status(&mut self) {
         if !self.approvals.is_empty() {
             self.status = Some(AgentStatus::WaitingForApproval);
-        } else if !self.elicitations.is_empty() {
+        } else if self.has_blocking_elicitation() {
             self.status = Some(AgentStatus::WaitingForInput);
         } else if self.has_active_turn() {
             self.status = Some(AgentStatus::Working);

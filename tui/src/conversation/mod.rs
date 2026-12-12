@@ -2069,8 +2069,10 @@ mod tests {
             &mut ui,
             RunEvent::ElicitationRequired(ElicitationRequest {
                 id: "elicitation-1".to_owned(),
+                blocks_turn: true,
                 message: "Continue?".to_owned(),
                 mode: ElicitationMode::Form(ElicitationForm {
+                    custom_answers: Default::default(),
                     title: None,
                     description: None,
                     fields: Vec::new(),

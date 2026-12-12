@@ -6,9 +6,9 @@ mod error;
 pub mod test_support;
 
 pub use elicitation::{
-    ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm, ElicitationMode,
-    ElicitationOption, ElicitationRequest, ElicitationResponse, ElicitationStringFormat,
-    ElicitationUrl, ElicitationValue,
+    ElicitationAction, ElicitationCustomAnswer, ElicitationField, ElicitationFieldKind,
+    ElicitationForm, ElicitationMode, ElicitationOption, ElicitationRequest, ElicitationResponse,
+    ElicitationStringFormat, ElicitationUrl, ElicitationValue,
 };
 pub use error::HarnessError;
 
@@ -273,6 +273,10 @@ pub enum RunEvent {
     /// Complete assistant text for an item, replacing any streamed text for that item.
     AssistantMessage {
         item_id: TranscriptMessageId,
+        text: String,
+    },
+    /// A user message to append without sending another prompt.
+    UserMessage {
         text: String,
     },
     Activity {
