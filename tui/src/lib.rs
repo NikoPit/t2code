@@ -220,7 +220,9 @@ impl Tui {
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
-        let mut selected_thread = self.selected_thread().cloned();
+        let mut selected_thread = (self.screen == Screen::Threads)
+            .then(|| self.selected_thread().cloned())
+            .flatten();
         if let Some(RunEvent::ThreadIdChanged(id)) = &update.event
             && let Some(selected) = &mut selected_thread
             && let Some(current) = self
@@ -232,8 +234,6 @@ impl Tui {
         {
             selected.id.clone_from(id);
         }
-        let restore_selection = matches!(update.event, Some(RunEvent::ThreadIdChanged(_)))
-            || self.threads.order.is_none();
         let focused_session = self.app.conversation().focused_id() == Some(update.session_id);
         let follow_up_rejected = if focused_session
             && let Some(RunEvent::FollowUpRejected { error, .. }) = &update.event
@@ -249,6 +249,7 @@ impl Tui {
                     RunEvent::AssistantTextDelta { .. }
                         | RunEvent::AssistantMessage { .. }
                         | RunEvent::Activity { .. }
+                        | RunEvent::ActivityRemoved { .. }
                         | RunEvent::FollowUpAccepted { .. }
                         | RunEvent::Diagnostic(_)
                         | RunEvent::Finished(
@@ -272,7 +273,7 @@ impl Tui {
             // A focused thread can also be hidden behind the threads menu.
             self.app.mark_focused_completion_seen();
         }
-        if restore_selection && let Some(selected) = selected_thread {
+        if let Some(selected) = selected_thread {
             self.restore_thread_selection(Some(&selected));
         }
         if self.app.conversation().focused_id() == Some(update.session_id) {
@@ -290,10 +291,28 @@ impl Tui {
         {
             return;
         }
+        if !self.conversation.pending_images.is_empty() {
+            return;
+        }
         let Some(pending) = self.app.take_failed_follow_up() else {
             return;
         };
+        if let Some(previews) = self
+            .app
+            .conversation()
+            .focused_id()
+            .and_then(|id| self.conversation.sent_image_previews.get_mut(&id))
+        {
+            previews.remove(&format!("accepted-{}", pending.id).into());
+        }
         self.conversation.input.insert_str(&pending.text);
+        for image in pending.images {
+            let preview = self
+                .image_picker
+                .as_ref()
+                .and_then(|picker| crate::conversation::image_preview(picker, &image));
+            self.conversation.add_pasted_image(image, preview);
+        }
         self.conversation.history_scroll = 0;
     }
 }
@@ -892,6 +911,7 @@ mod tests {
         let first = HarnessThread {
             id: "first-1".to_owned(),
             harness_id: HarnessId::from("test"),
+            updated_at: None,
             name: Some("First one".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir.clone()),
@@ -901,6 +921,7 @@ mod tests {
         let second = HarnessThread {
             id: "second".to_owned(),
             harness_id: HarnessId::from("test"),
+            updated_at: None,
             name: Some("Second directory".to_owned()),
             preview: String::new(),
             working_dir: Some(second_dir.clone()),
@@ -910,6 +931,7 @@ mod tests {
         let first_again = HarnessThread {
             id: "first-2".to_owned(),
             harness_id: HarnessId::from("test"),
+            updated_at: None,
             name: Some("First two".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir),
@@ -922,9 +944,7 @@ mod tests {
         };
         let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         ui.refresh_threads(&harness).await;
-        assert_eq!(ui.app.threads().items[0].id, "first-1");
-        assert_eq!(ui.app.threads().items[1].id, "first-2");
-        assert_eq!(ui.app.threads().items[2].id, "second");
+        assert_eq!(ui.selected_thread().unwrap().id, "first-1");
 
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "first-2");
@@ -1141,7 +1161,9 @@ mod tests {
         ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Cancelled)));
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert_eq!(ui.screen, Screen::Threads);
-        assert_eq!(ui.app.threads().items, vec![test_thread()]);
+        assert_eq!(ui.app.threads().items.len(), 1);
+        assert!(ui.selected_thread().unwrap().same_thread(&test_thread()));
+        assert!(ui.selected_thread().unwrap().updated_at.is_some());
 
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert_eq!(ui.screen, Screen::Threads);

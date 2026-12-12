@@ -46,6 +46,7 @@ pub fn test_thread() -> HarnessThread {
     HarnessThread {
         id: "thread-1".to_owned(),
         harness_id: HarnessId::from("test"),
+        updated_at: None,
         name: Some("Test thread".to_owned()),
         preview: "First prompt".to_owned(),
         working_dir: Some(std::env::temp_dir()),

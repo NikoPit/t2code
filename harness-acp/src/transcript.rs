@@ -6,7 +6,8 @@ use agent_client_protocol::v1::schema::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, PromptImage, RunEvent, ThreadMessage, ThreadMessageContent, TranscriptMessageId,
+    AgentActivity, AgentStatus, PromptImage, RunEvent, ThreadMessage, ThreadMessageContent,
+    TranscriptMessageId,
 };
 
 use crate::activity::{ToolCallTerminalMeta, tool_call_activities};
@@ -14,6 +15,7 @@ use crate::activity::{ToolCallTerminalMeta, tool_call_activities};
 struct ToolCallState {
     tool_call: ToolCall,
     terminal_meta: ToolCallTerminalMeta,
+    activity_ids: Vec<TranscriptMessageId>,
 }
 
 impl ToolCallState {
@@ -23,12 +25,58 @@ impl ToolCallState {
         Self {
             tool_call,
             terminal_meta,
+            activity_ids: Vec::new(),
         }
     }
 
     fn apply_update(&mut self, update: ToolCallUpdate) {
         self.tool_call.update(update.fields);
         self.terminal_meta.merge_meta(update.meta.as_ref());
+    }
+
+    fn refresh_activities(
+        &mut self,
+    ) -> (
+        Vec<(TranscriptMessageId, AgentActivity)>,
+        Vec<TranscriptMessageId>,
+    ) {
+        let activities = tool_call_activities(&self.tool_call, &self.terminal_meta);
+        let previous = std::mem::take(&mut self.activity_ids);
+        self.activity_ids
+            .extend(activities.iter().map(|(id, _)| id.clone()));
+        let removed = previous
+            .into_iter()
+            .filter(|id| !self.activity_ids.contains(id))
+            .collect();
+        (activities, removed)
+    }
+
+    fn live_events(&mut self) -> impl Iterator<Item = RunEvent> {
+        let (activities, removed) = self.refresh_activities();
+        activities
+            .into_iter()
+            .map(|(item_id, activity)| RunEvent::Activity { item_id, activity })
+            .chain(
+                removed
+                    .into_iter()
+                    .map(|item_id| RunEvent::ActivityRemoved { item_id }),
+            )
+    }
+
+    fn replay_messages(&mut self, messages: &mut Vec<ThreadMessage>) {
+        let (activities, removed) = self.refresh_activities();
+        if !removed.is_empty() {
+            messages.retain(|message| !removed.contains(&message.id));
+        }
+        for (id, activity) in activities {
+            upsert_message(
+                messages,
+                ThreadMessage {
+                    id,
+                    content: ThreadMessageContent::Activity(activity),
+                },
+            );
+        }
     }
 }
 
@@ -91,26 +139,12 @@ impl UpdateReducer {
             SessionUpdate::ToolCall(tool_call) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                let id = tool_call.tool_call_id.clone();
-                self.tool_calls
-                    .insert(id.clone(), ToolCallState::from_tool_call(tool_call));
-                if let Some(stored) = self.tool_calls.get(&id) {
-                    events.extend(
-                        tool_call_activities(&stored.tool_call, &stored.terminal_meta)
-                            .into_iter()
-                            .map(|(item_id, activity)| RunEvent::Activity { item_id, activity }),
-                    );
-                }
+                events.extend(self.insert_tool_call(tool_call).live_events());
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                let stored = self.upsert_tool_call_update(update);
-                events.extend(
-                    tool_call_activities(&stored.tool_call, &stored.terminal_meta)
-                        .into_iter()
-                        .map(|(item_id, activity)| RunEvent::Activity { item_id, activity }),
-                );
+                events.extend(self.upsert_tool_call_update(update).live_events());
             }
             SessionUpdate::Notice(notice) => {
                 let text = format_notice(&notice);
@@ -155,38 +189,13 @@ impl UpdateReducer {
             SessionUpdate::ToolCall(tool_call) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                let id = tool_call.tool_call_id.clone();
-                self.tool_calls
-                    .insert(id.clone(), ToolCallState::from_tool_call(tool_call));
-                if let Some(stored) = self.tool_calls.get(&id) {
-                    for (item_id, activity) in
-                        tool_call_activities(&stored.tool_call, &stored.terminal_meta)
-                    {
-                        upsert_message(
-                            messages,
-                            ThreadMessage {
-                                id: item_id,
-                                content: ThreadMessageContent::Activity(activity),
-                            },
-                        );
-                    }
-                }
+                self.insert_tool_call(tool_call).replay_messages(messages);
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                let stored = self.upsert_tool_call_update(update);
-                for (item_id, activity) in
-                    tool_call_activities(&stored.tool_call, &stored.terminal_meta)
-                {
-                    upsert_message(
-                        messages,
-                        ThreadMessage {
-                            id: item_id,
-                            content: ThreadMessageContent::Activity(activity),
-                        },
-                    );
-                }
+                self.upsert_tool_call_update(update)
+                    .replay_messages(messages);
             }
             _ => {}
         }
@@ -234,7 +243,22 @@ impl UpdateReducer {
         item_id
     }
 
-    fn upsert_tool_call_update(&mut self, update: ToolCallUpdate) -> &ToolCallState {
+    fn insert_tool_call(&mut self, tool_call: ToolCall) -> &mut ToolCallState {
+        use std::collections::hash_map::Entry;
+
+        let state = ToolCallState::from_tool_call(tool_call);
+        match self.tool_calls.entry(state.tool_call.tool_call_id.clone()) {
+            Entry::Vacant(entry) => entry.insert(state),
+            Entry::Occupied(entry) => {
+                let previous = entry.into_mut();
+                previous.tool_call = state.tool_call;
+                previous.terminal_meta = state.terminal_meta;
+                previous
+            }
+        }
+    }
+
+    fn upsert_tool_call_update(&mut self, update: ToolCallUpdate) -> &mut ToolCallState {
         let id = update.tool_call_id.clone();
         let entry = self.tool_calls.entry(id.clone()).or_insert_with(|| {
             let title = update
@@ -346,10 +370,55 @@ fn format_notice(notice: &Notice) -> String {
 mod tests {
     use super::*;
     use agent_client_protocol::v1::schema::{
-        ImageContent, TextContent, ToolCallStatus, ToolCallUpdateFields, ToolKind,
+        Diff, ImageContent, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdateFields,
+        ToolKind,
     };
     use serde_json::json;
     use t2code_harness::{ActivityStatus, AgentActivityKind};
+
+    #[test]
+    fn replaces_initial_tool_activity_when_completion_adds_diffs() {
+        let started = SessionUpdate::ToolCall(
+            ToolCall::new("edit-1", "Edit files")
+                .kind(ToolKind::Edit)
+                .status(ToolCallStatus::InProgress),
+        );
+        let completed = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "edit-1",
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .content(vec![ToolCallContent::Diff(Diff::new(
+                    "src/lib.rs",
+                    "new\n",
+                ))]),
+        ));
+
+        let mut live = UpdateReducer::for_live_run(1);
+        assert!(matches!(
+            live.apply_live(started.clone()).as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "edit-1" && activity.status == Some(ActivityStatus::Running)
+        ));
+        live.finish_run();
+        assert!(matches!(
+            live.apply_live(completed.clone()).as_slice(),
+            [RunEvent::Activity { item_id, activity }, RunEvent::ActivityRemoved { item_id: removed }]
+                if item_id.as_str() == "edit-1:file:src/lib.rs"
+                    && activity.status == Some(ActivityStatus::Completed)
+                    && removed.as_str() == "edit-1"
+        ));
+
+        let mut replay = UpdateReducer::default();
+        let mut messages = Vec::new();
+        replay.apply_replay(started, &mut messages);
+        replay.apply_replay(completed, &mut messages);
+        assert!(matches!(
+            messages.as_slice(),
+            [ThreadMessage { id, content: ThreadMessageContent::Activity(activity) }]
+                if id.as_str() == "edit-1:file:src/lib.rs"
+                    && activity.status == Some(ActivityStatus::Completed)
+        ));
+    }
 
     #[test]
     fn groups_streamed_chunks_and_starts_new_message_after_tool_calls() {

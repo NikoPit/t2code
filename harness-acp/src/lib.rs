@@ -2,6 +2,7 @@
 
 mod activity;
 mod connection;
+mod elicitation;
 mod error;
 mod macros;
 mod models;
@@ -513,6 +514,11 @@ impl Harness for AcpHarness {
                     HarnessThread {
                         id,
                         harness_id: HarnessId::from(harness_id),
+                        updated_at: info
+                            .updated_at
+                            .as_deref()
+                            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                            .map(Into::into),
                         name: info.title.filter(|title| !title.trim().is_empty()),
                         preview: String::new(),
                         working_dir: (!info.cwd.as_os_str().is_empty()).then_some(info.cwd),
@@ -627,6 +633,7 @@ impl Harness for AcpHarness {
             Ok(HarnessThread {
                 id,
                 harness_id: HarnessId::from(harness_id),
+                updated_at: Some(std::time::SystemTime::now()),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(original_working_dir),
@@ -809,7 +816,11 @@ mod tests {
         schema::ProtocolVersion,
         v1::schema::{
             AgentCapabilities, ArchiveSessionResponse, CancelNotification, CloseSessionRequest,
-            CloseSessionResponse, ContentBlock, ContentChunk, DeleteSessionResponse, Diff,
+            CloseSessionResponse, ContentBlock, ContentChunk, CreateElicitationRequest,
+            CreateElicitationResponse, DeleteSessionResponse, Diff,
+            ElicitationAction as AcpElicitationAction, ElicitationCapabilities,
+            ElicitationContentValue, ElicitationFormMode, ElicitationPropertySchema,
+            ElicitationSchema, ElicitationSessionScope, ElicitationUrlMode, EnumOption,
             InitializeRequest, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
             PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
             PromptResponse, QuotaCapabilities, QuotaMeter as AcpQuotaMeter,
@@ -821,8 +832,9 @@ mod tests {
             SessionConfigOptionCategory, SessionConfigSelectOption, SessionDeleteCapabilities,
             SessionInfo, SessionListCapabilities, SessionOptionsCapabilities,
             SessionOptionsResponse, SessionResumeCapabilities, SetSessionConfigOptionRequest,
-            SetSessionConfigOptionResponse, StopReason, TextContent, ToolCall, ToolCallContent,
-            ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+            SetSessionConfigOptionResponse, StopReason, StringPropertySchema, TextContent,
+            ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+            ToolKind,
         },
     };
     use serde_json::json;
@@ -869,6 +881,7 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct MockAgentState {
+        reject_first_model_update: bool,
         supports_list: bool,
         supports_options: bool,
         supports_delete: bool,
@@ -880,11 +893,17 @@ mod tests {
         supports_quota: bool,
         push_quota_update_on_prompt: bool,
         fail_prompt_quota_exceeded: bool,
+        steering_outcome: Option<&'static str>,
+        steers: Arc<Mutex<Vec<serde_json::Value>>>,
         repeat_list_cursor: bool,
         resume_not_found: bool,
         resume_internal_no_rollout: bool,
         delete_not_found: bool,
         request_permission: bool,
+        request_form_elicitation: bool,
+        request_url_elicitation: bool,
+        client_elicitation_caps: Arc<Mutex<Option<ElicitationCapabilities>>>,
+        elicitation_responses: Arc<Mutex<Vec<CreateElicitationResponse>>>,
         cancel_on_permission_deny: bool,
         block_prompt_until_cancel: bool,
         omit_message_ids: bool,
@@ -947,6 +966,7 @@ mod tests {
             let load_model = Arc::clone(&current_model);
             let load_effort = Arc::clone(&current_effort);
             let prompt_state = state.clone();
+            let steer_state = state.clone();
             let prompt_cancel = Arc::clone(&cancel_notify);
             let cancel_state = state.clone();
             let cancel_trigger = Arc::clone(&cancel_notify);
@@ -954,7 +974,9 @@ mod tests {
             let _ = Agent
                 .v1()
                 .on_receive_request(
-                    async move |_req: InitializeRequest, responder, _cx| {
+                    async move |req: InitializeRequest, responder, _cx| {
+                        *init_state.client_elicitation_caps.lock().unwrap() =
+                            req.client_capabilities.elicitation.clone();
                         let mut session_caps = SessionCapabilities::new();
                         if init_state.supports_list {
                             session_caps = session_caps.list(SessionListCapabilities::new());
@@ -983,9 +1005,11 @@ mod tests {
                         if init_state.supports_quota {
                             caps = caps.quota(QuotaCapabilities::new());
                         }
-                        responder.respond(
-                            InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps),
-                        )
+                        let mut response = InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps);
+                        if init_state.steering_outcome.is_some() {
+                            response.meta = Some([("steering".into(), json!({"supported": true}))].into_iter().collect());
+                        }
+                        responder.respond(response)
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -993,7 +1017,8 @@ mod tests {
                     async move |req: ListSessionsRequest, responder, _cx| {
                         if req.cursor.is_none() {
                             let response = ListSessionsResponse::new(vec![
-                                SessionInfo::new("sess-1", "/work/alpha").title("First chat"),
+                                SessionInfo::new("sess-1", "/work/alpha").title("First chat")
+                                    .updated_at("1970-01-01T08:00:00.500+08:00"),
                             ])
                             .next_cursor("page-2");
                             responder.respond(response)
@@ -1005,7 +1030,7 @@ mod tests {
                             responder.respond(ListSessionsResponse::new(vec![SessionInfo::new(
                                 "sess-2",
                                 "/work/beta",
-                            )]))
+                            ).updated_at("invalid")]))
                         }
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1045,6 +1070,14 @@ mod tests {
                             .unwrap()
                             .push((id.clone(), value.clone()));
                         if id == "model" {
+                            if set_state.reject_first_model_update
+                                && set_state.set_config_calls.lock().unwrap().len() == 1
+                            {
+                                return responder.respond_with_error(Error::new(
+                                    ErrorCode::INVALID_PARAMS,
+                                    "try again",
+                                ));
+                            }
                             *set_model.lock().unwrap() = value;
                         } else if id == "reasoning_effort" {
                             *set_effort.lock().unwrap() = value;
@@ -1257,6 +1290,54 @@ mod tests {
                                 }
                             }
 
+                            if state.request_form_elicitation {
+                                let mut schema = ElicitationSchema::new().title("Deploy target");
+                                schema.properties.insert(
+                                    "env".to_owned(),
+                                    ElicitationPropertySchema::String(
+                                        StringPropertySchema::new().one_of(vec![
+                                            EnumOption::new("staging", "Staging"),
+                                            EnumOption::new("prod", "Production"),
+                                        ]),
+                                    ),
+                                );
+                                schema.required = Some(vec!["env".to_owned()]);
+                                let response = connection
+                                    .send_request(CreateElicitationRequest::new(
+                                        ElicitationFormMode::new(
+                                            ElicitationSessionScope::new(req.session_id.clone()),
+                                            schema,
+                                        ),
+                                        "Choose an environment",
+                                    ))
+                                    .block_task()
+                                    .await?;
+                                state
+                                    .elicitation_responses
+                                    .lock()
+                                    .unwrap()
+                                    .push(response);
+                            }
+
+                            if state.request_url_elicitation {
+                                let response = connection
+                                    .send_request(CreateElicitationRequest::new(
+                                        ElicitationUrlMode::new(
+                                            ElicitationSessionScope::new(req.session_id.clone()),
+                                            "url-elicit-1",
+                                            "https://example.com/oauth",
+                                        ),
+                                        "Authorize in browser",
+                                    ))
+                                    .block_task()
+                                    .await?;
+                                state
+                                    .elicitation_responses
+                                    .lock()
+                                    .unwrap()
+                                    .push(response);
+                            }
+
                             if state.block_prompt_until_cancel {
                                 if !state.cancelled.load(Ordering::SeqCst) {
                                     cancel_notify.notified().await;
@@ -1335,6 +1416,14 @@ mod tests {
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
+                .on_receive_request(
+                    async move |req: agent_client_protocol::UntypedMessage, responder, _cx| {
+                        assert_eq!(req.method(), "_session/steering");
+                        steer_state.steers.lock().unwrap().push(req.params);
+                        responder.respond(json!({"outcome": steer_state.steering_outcome}))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .connect_to(agent_channel)
                 .await;
         });
@@ -1371,6 +1460,11 @@ mod tests {
         assert_eq!(threads.len(), 2);
         assert_eq!(threads[0].id, "sess-1");
         assert_eq!(threads[0].name.as_deref(), Some("First chat"));
+        assert_eq!(
+            threads[0].updated_at,
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(500))
+        );
+        assert_eq!(threads[1].updated_at, None);
         assert_eq!(threads[0].working_dir, Some(PathBuf::from("/work/alpha")));
         assert_eq!(threads[0].model, "Model A");
         assert_eq!(threads[0].reasoning_effort, "low");
@@ -1546,6 +1640,40 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn failed_model_update_is_retried_on_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            reject_first_model_update: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
+        let input = PromptInput {
+            prompt: "Hello".to_owned(),
+            images: Vec::new(),
+            model_settings: ModelSettings {
+                model: Some("model-b".to_owned()),
+                reasoning_effort: None,
+            },
+        };
+        for should_succeed in [false, true] {
+            session.send_prompt(input.clone()).await.unwrap();
+            loop {
+                let event = session.next_event().await.expect("turn reports an outcome");
+                if let RunEvent::Finished(outcome) = event {
+                    assert_eq!(matches!(outcome, RunOutcome::Succeeded), should_succeed);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            *state.set_config_calls.lock().unwrap(),
+            vec![("model".to_owned(), "model-b".to_owned()); 2],
+        );
+        session.close().await;
+    }
+
     async fn open_and_send(
         harness: &AcpHarness,
         working_dir: &Path,
@@ -1564,6 +1692,90 @@ mod tests {
             .await
             .unwrap();
         session
+    }
+
+    #[tokio::test]
+    async fn steering_only_injects_into_the_running_prompt() {
+        for outcome in [
+            Some("injected"),
+            Some("promptRequired"),
+            Some("failed"),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = MockAgentState {
+                steering_outcome: outcome,
+                block_prompt_until_cancel: true,
+                ..MockAgentState::full()
+            };
+            let mut handle = open_and_send(
+                &state.harness(),
+                dir.path(),
+                "sess-1",
+                "Work",
+                vec![],
+                ModelSettings::default(),
+            )
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut confirmed = false;
+                while let Some(event) = handle.next_event().await {
+                    match event {
+                        RunEvent::AssistantTextDelta { .. } => {
+                            handle
+                                .queue_follow_up(
+                                    "fu".into(),
+                                    "Look".into(),
+                                    vec![t2code_harness::PromptImage {
+                                        mime_type: "image/png".into(),
+                                        data: b"png".to_vec().into(),
+                                    }],
+                                )
+                                .unwrap();
+                        }
+                        RunEvent::FollowUpAccepted { id, text } => {
+                            assert_eq!(outcome, Some("injected"));
+                            assert_eq!(id, "fu");
+                            assert_eq!(text, "Look");
+                            confirmed = true;
+                            handle.cancel_turn();
+                        }
+                        RunEvent::FollowUpRejected { id, error } => {
+                            assert_ne!(outcome, Some("injected"), "{error}");
+                            assert_eq!(id, "fu");
+                            confirmed = true;
+                            handle.cancel_turn();
+                        }
+                        RunEvent::Finished(result) => {
+                            assert_eq!(result, RunOutcome::Cancelled);
+                            assert!(confirmed);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("session closed before cancellation");
+            })
+            .await
+            .unwrap();
+            assert_eq!(state.prompt_count.load(Ordering::SeqCst), 1);
+            let steers = state.steers.lock().unwrap();
+            if outcome.is_some() {
+                assert_eq!(
+                    steers.as_slice(),
+                    &[json!({
+                        "sessionId": "sess-1",
+                        "prompt": [
+                            {"type": "text", "text": "Look"},
+                            {"type": "image", "mimeType": "image/png", "data": "cG5n"}
+                        ],
+                        "_meta": {"steering": {"idleBehavior": "promptRequired"}}
+                    })]
+                );
+            } else {
+                assert!(steers.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1731,6 +1943,129 @@ mod tests {
             state.permission_outcomes.lock().unwrap().as_slice(),
             &[RequestPermissionOutcome::Cancelled]
         );
+    }
+
+    #[tokio::test]
+    async fn advertises_elicitation_capabilities_and_handles_form_and_url_elicitations() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_form_elicitation: true,
+            request_url_elicitation: true,
+            ..MockAgentState::full()
+        };
+        let mut handle = open_and_send(
+            &state.harness(),
+            dir.path(),
+            "sess-1",
+            "Deploy",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
+
+        let mut seen_form = false;
+        let mut seen_url = false;
+        let mut finished = None;
+        while let Some(event) = handle.next_event().await {
+            match event {
+                RunEvent::ElicitationRequired(request) => match &request.mode {
+                    t2code_harness::ElicitationMode::Form(form) => {
+                        seen_form = true;
+                        assert_eq!(form.title.as_deref(), Some("Deploy target"));
+                        let mut answers = std::collections::BTreeMap::new();
+                        answers.insert(
+                            "env".to_owned(),
+                            t2code_harness::ElicitationValue::String("prod".to_owned()),
+                        );
+                        handle
+                            .respond_elicitation(
+                                request.id,
+                                t2code_harness::ElicitationAction::Accept(answers),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    t2code_harness::ElicitationMode::Url(url) => {
+                        seen_url = true;
+                        assert_eq!(url.url, "https://example.com/oauth");
+                        handle
+                            .respond_elicitation(
+                                request.id,
+                                t2code_harness::ElicitationAction::Accept(Default::default()),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                },
+                RunEvent::Finished(outcome) => {
+                    finished = Some(outcome);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(seen_form);
+        assert!(seen_url);
+        assert_eq!(finished, Some(RunOutcome::Succeeded));
+
+        let caps = state
+            .client_elicitation_caps
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("elicitation capabilities advertised");
+        assert!(caps.form.is_some());
+        assert!(caps.url.is_some());
+
+        let responses = state.elicitation_responses.lock().unwrap();
+        assert_eq!(responses.len(), 2);
+        let AcpElicitationAction::Accept(form_accept) = &responses[0].action else {
+            panic!("expected form accept");
+        };
+        assert_eq!(
+            form_accept.content.as_ref().and_then(|c| c.get("env")),
+            Some(&ElicitationContentValue::String("prod".to_owned()))
+        );
+        assert!(matches!(
+            responses[1].action,
+            AcpElicitationAction::Accept(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancels_pending_elicitation_when_turn_is_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_form_elicitation: true,
+            block_prompt_until_cancel: true,
+            ..MockAgentState::full()
+        };
+        let mut handle = open_and_send(
+            &state.harness(),
+            dir.path(),
+            "sess-1",
+            "Deploy",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
+
+        let mut finished = None;
+        while let Some(event) = handle.next_event().await {
+            if matches!(event, RunEvent::ElicitationRequired(_)) {
+                handle.cancel_turn();
+            }
+            if let RunEvent::Finished(outcome) = event {
+                finished = Some(outcome);
+                break;
+            }
+        }
+
+        assert_eq!(finished, Some(RunOutcome::Cancelled));
+        let responses = state.elicitation_responses.lock().unwrap();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].action, AcpElicitationAction::Cancel);
     }
 
     #[tokio::test]

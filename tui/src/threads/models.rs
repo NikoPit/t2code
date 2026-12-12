@@ -921,6 +921,7 @@ mod tests {
             created_thread: Some(HarnessThread {
                 id: "codex-thread".to_owned(),
                 harness_id: HarnessId::from("codex"),
+                updated_at: None,
                 name: Some("Codex Thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
@@ -964,6 +965,7 @@ mod tests {
             created_thread: Some(HarnessThread {
                 id: "agy-thread".to_owned(),
                 harness_id: HarnessId::from("antigravity"),
+                updated_at: None,
                 name: Some("Antigravity Thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
@@ -1072,6 +1074,7 @@ mod tests {
         let agy_thread = HarnessThread {
             id: "agy-existing".to_owned(),
             harness_id: HarnessId::from("antigravity"),
+            updated_at: None,
             name: Some("Existing AGY".to_owned()),
             preview: String::new(),
             working_dir: Some(std::env::temp_dir()),

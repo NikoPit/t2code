@@ -1,3 +1,4 @@
+mod elicitation;
 mod error;
 mod quota;
 
@@ -5,13 +6,18 @@ mod quota;
 #[doc(hidden)]
 pub mod test_support;
 
+pub use elicitation::{
+    ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm, ElicitationMode,
+    ElicitationOption, ElicitationRequest, ElicitationResponse, ElicitationStringFormat,
+    ElicitationUrl, ElicitationValue,
+};
 pub use error::HarnessError;
 pub use quota::{QuotaMeter, QuotaMeterStatus, QuotaPool, QuotaPoolState, QuotaSnapshot};
 
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::Result;
@@ -96,6 +102,7 @@ impl PartialEq<&str> for HarnessId {
 pub struct HarnessThread {
     pub id: String,
     pub harness_id: HarnessId,
+    pub updated_at: Option<SystemTime>,
     pub name: Option<String>,
     pub preview: String,
     pub working_dir: Option<PathBuf>,
@@ -229,6 +236,7 @@ pub enum AgentStatus {
     Working,
     RunningInBackground,
     WaitingForApproval,
+    WaitingForInput,
     Cancelling,
     Custom { text: String, show_spinner: bool },
 }
@@ -240,6 +248,7 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::RunningInBackground => "Running in background",
             Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForInput => "Waiting for input",
             Self::Cancelling => "Cancelling",
             Self::Custom { text, .. } => text,
         }
@@ -248,7 +257,7 @@ impl AgentStatus {
     pub fn show_spinner(&self) -> bool {
         match self {
             Self::Starting | Self::Working | Self::RunningInBackground | Self::Cancelling => true,
-            Self::WaitingForApproval => false,
+            Self::WaitingForApproval | Self::WaitingForInput => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
     }
@@ -272,6 +281,10 @@ pub enum RunEvent {
         item_id: TranscriptMessageId,
         activity: AgentActivity,
     },
+    /// Removes an activity that a backend update no longer represents.
+    ActivityRemoved {
+        item_id: TranscriptMessageId,
+    },
     /// The backend accepted a follow-up for the active run.
     FollowUpAccepted {
         id: String,
@@ -288,6 +301,10 @@ pub enum RunEvent {
         id: String,
     },
     QuotaUpdated(QuotaSnapshot),
+    ElicitationRequired(ElicitationRequest),
+    ElicitationResolved {
+        id: String,
+    },
     Finished(RunOutcome),
 }
 
@@ -308,6 +325,7 @@ pub enum SessionCommand {
     },
     FollowUp(FollowUpRequest),
     Approval(ApprovalResponse),
+    Elicitation(ElicitationResponse),
     CancelTurn,
     Close {
         done: oneshot::Sender<()>,
@@ -394,6 +412,16 @@ impl SessionHandle {
     pub async fn respond(&self, id: String, decision: ApprovalDecision) -> Result<()> {
         self.commands
             .send(SessionCommand::Approval(ApprovalResponse { id, decision }))
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))
+    }
+
+    /// Responds to a structured request from the backend.
+    pub async fn respond_elicitation(&self, id: String, action: ElicitationAction) -> Result<()> {
+        self.commands
+            .send(SessionCommand::Elicitation(ElicitationResponse {
+                id,
+                action,
+            }))
             .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 
