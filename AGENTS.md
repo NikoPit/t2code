@@ -11,7 +11,5 @@ A PR should contain:
 
 | File | Purpose |
 | --- | --- |
-| [README.md](README.md) | Project overview, basic information, and getting started |
-| [docs/configuration.md](docs/configuration.md) | Configuration options only |
-
-Do not document specific feature behavior in either file.
+| [README.md](README.md) | Project overview, basic information, and getting started. Do not document specific feature behavior. |
+| [docs/configuration.md](docs/configuration.md) | Configuration options only. Do not document specific feature behavior. |
