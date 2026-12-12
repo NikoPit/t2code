@@ -894,6 +894,57 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn concurrent_ready_session_events_are_not_dropped() {
+        let thread_a = test_thread();
+        let thread_b = HarnessThread {
+            id: "thread-2".to_owned(),
+            harness_id: HarnessId::from("test"),
+            updated_at: None,
+            name: Some("Second thread".to_owned()),
+            preview: String::new(),
+            working_dir: thread_a.working_dir.clone(),
+            model: "unknown".to_owned(),
+            reasoning_effort: "default".to_owned(),
+        };
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        app.conversation.open(thread_a, Vec::new());
+        let (events_a, receiver_a) = mpsc::channel(2);
+        let (commands_a, _) = mpsc::unbounded_channel();
+        app.conversation.focused_session_mut().unwrap().session = SessionState::InTurn(
+            SessionHandle::new(receiver_a, commands_a, CancellationToken::new()),
+        );
+        app.conversation.open(thread_b, Vec::new());
+        let (events_b, receiver_b) = mpsc::channel(2);
+        let (commands_b, _) = mpsc::unbounded_channel();
+        app.conversation.focused_session_mut().unwrap().session = SessionState::InTurn(
+            SessionHandle::new(receiver_b, commands_b, CancellationToken::new()),
+        );
+
+        events_a
+            .send(RunEvent::Status(AgentStatus::Working))
+            .await
+            .unwrap();
+        events_b
+            .send(RunEvent::Finished(RunOutcome::Succeeded))
+            .await
+            .unwrap();
+
+        let first = app.next_run_event().await.unwrap();
+        let second = app.next_run_event().await.unwrap();
+        let events = [first.event, second.event];
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Some(RunEvent::Status(AgentStatus::Working))))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Some(RunEvent::Finished(RunOutcome::Succeeded))))
+        );
+    }
+
     #[test]
     fn failed_run_appends_error_to_transcript() {
         let mut app = conversation_app();

@@ -357,6 +357,13 @@ impl SessionHandle {
         self.events.recv().await
     }
 
+    pub fn poll_next_event(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<RunEvent>> {
+        self.events.poll_recv(context)
+    }
+
     /// Sends a prompt turn to this session and waits for the backend to accept it.
     pub async fn send_prompt(&self, input: PromptInput) -> Result<()> {
         let (ack_tx, ack_rx) = oneshot::channel();

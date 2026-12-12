@@ -1,4 +1,5 @@
-use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
+use futures_util::future::{pending, poll_fn};
+use std::task::Poll;
 use t2code_harness::{AgentStatus, ApprovalDecision, HarnessSet, PromptImage, RunEvent};
 
 use super::{PromptSubmission, RunUpdate, SessionId};
@@ -7,18 +8,25 @@ use crate::App;
 impl App {
     pub async fn next_run_event(&mut self) -> Option<RunUpdate> {
         loop {
-            let mut sessions = FuturesUnordered::new();
-            for (session_id, session) in &mut self.conversation.sessions {
-                if let Some(handle) = session.session.handle_mut() {
-                    let session_id = *session_id;
-                    sessions.push(async move { (session_id, handle.next_event().await) });
-                }
-            }
-            if sessions.is_empty() {
+            let has_sessions = self
+                .conversation
+                .sessions
+                .values()
+                .any(|session| session.session.handle().is_some());
+            if !has_sessions {
                 return pending().await;
             }
-            let (session_id, event) = sessions.next().await?;
-            drop(sessions);
+            let (session_id, event) = poll_fn(|context| {
+                for (session_id, session) in &mut self.conversation.sessions {
+                    if let Some(handle) = session.session.handle_mut()
+                        && let Poll::Ready(event) = handle.poll_next_event(context)
+                    {
+                        return Poll::Ready(Some((*session_id, event)));
+                    }
+                }
+                Poll::Pending
+            })
+            .await?;
             if event.is_none()
                 && let Some(session) = self.conversation.session_mut(session_id)
                 && !session.has_active_turn()
