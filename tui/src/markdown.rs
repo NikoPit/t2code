@@ -207,6 +207,15 @@ pub(crate) fn link_at(
             '`' | '*' | '_' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.'
         )
     });
+    // Check for a bare URL within the word at the cursor. This handles URLs that
+    // weren't parsed as markdown links — for example because a non-ASCII character
+    // (like a full-width colon) immediately precedes the scheme.
+    for scheme in ["https://", "http://", "file://"] {
+        if let Some(scheme_start) = candidate.find(scheme) {
+            return Some(candidate[scheme_start..].to_owned());
+        }
+    }
+
     let path_text = candidate.split(':').next().unwrap_or(candidate);
     let path = Path::new(path_text);
     if path.components().count() > 0 {
@@ -395,6 +404,32 @@ mod tests {
                 Some(expected_url.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn link_at_detects_bare_https_url_in_plain_text() {
+        // A URL preceded by a full-width colon is not parsed as a GFM autolink, so it
+        // appears in the rendered line as plain text. link_at should still return it.
+        let source = "PR opened: https://github.com/example/repo/pull/1";
+        let line = Line::from(source);
+        // cursor on the 'h' of 'https'
+        let col = "PR opened: ".chars().count() as u16;
+        assert_eq!(
+            super::link_at(source, &line, col, Path::new(".")),
+            Some("https://github.com/example/repo/pull/1".to_owned())
+        );
+    }
+
+    #[test]
+    fn link_at_detects_bare_url_after_fullwidth_punctuation() {
+        let source = "PR\u{ff1a}https://example.com/path";
+        let line = Line::from(source);
+        // cursor on 'h' of https
+        let col = "PR\u{ff1a}".chars().count() as u16;
+        assert_eq!(
+            super::link_at(source, &line, col, Path::new(".")),
+            Some("https://example.com/path".to_owned())
+        );
     }
 
     #[test]

@@ -478,9 +478,17 @@ impl ConversationView {
         let mut entry_start = 0;
         for rendered in &self.transcript_cache.entries {
             let entry_end = entry_start + rendered.lines.len();
-            if (entry_start..entry_end).contains(&line_index)
-                && let TranscriptContent::Assistant { text } = &rendered.entry.content
-            {
+            if (entry_start..entry_end).contains(&line_index) {
+                let text = match &rendered.entry.content {
+                    TranscriptContent::Assistant { text } => text.as_str(),
+                    TranscriptContent::User { text, .. } => text.as_str(),
+                    TranscriptContent::System { text } => text.as_str(),
+                    TranscriptContent::Error { text } => text.as_str(),
+                    TranscriptContent::Activity(_) => {
+                        entry_start = entry_end;
+                        continue;
+                    }
+                };
                 return super::markdown::link_at(
                     text,
                     &rendered.lines[line_index - entry_start],
