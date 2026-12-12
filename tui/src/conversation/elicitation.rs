@@ -32,7 +32,7 @@ enum ElicitationModeState {
 }
 
 struct FormState {
-    answered: Vec<bool>,
+    confirmed: Vec<bool>,
     skipped: Vec<bool>,
     focused_question: usize,
     questions: Vec<usize>,
@@ -111,7 +111,9 @@ impl ElicitationState {
             value.insert_str(byte_index, &sanitized);
             *cursor += sanitized.chars().count();
             state.error = None;
-            state.answered[state.questions[state.focused_question]] = !value.trim().is_empty();
+            let question = state.questions[state.focused_question];
+            state.skipped[question] = false;
+            state.confirmed[question] = false;
         }
     }
 
@@ -151,7 +153,7 @@ impl ElicitationState {
 impl FormState {
     fn new(form: &ElicitationForm) -> Self {
         Self {
-            answered: vec![false; form.fields.len()],
+            confirmed: vec![false; form.fields.len()],
             skipped: vec![false; form.fields.len()],
             focused_question: 0,
             questions: form
@@ -217,7 +219,7 @@ impl FormState {
         };
         if let Some(index) = navigation {
             let current = self.questions[self.focused_question];
-            if index != self.focused_question && !self.answered[current] {
+            if index != self.focused_question && !self.confirmed[current] {
                 self.skipped[current] = true;
             }
             self.focused_question = index;
@@ -227,7 +229,7 @@ impl FormState {
         }
 
         let field = self.questions[self.focused_question];
-        if key.code == KeyCode::Enter && self.skipped[field] && !self.answered[field] {
+        if key.code == KeyCode::Enter && self.skipped[field] {
             if let (
                 ElicitationFieldKind::SingleSelect { options, .. },
                 FieldState::SingleSelect { cursor, selected },
@@ -239,10 +241,10 @@ impl FormState {
             {
                 *selected = Some(*cursor);
                 self.editing_custom_answer = true;
+                self.skipped[field] = false;
                 return None;
             }
-            self.error = Some("Choose or enter an answer".to_owned());
-            return None;
+            return self.try_submit(form);
         }
         if self.editing_custom_answer {
             if key.code == KeyCode::Enter {
@@ -252,7 +254,7 @@ impl FormState {
             if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
                 let index = self.input_field(form);
                 edit_text(&mut self.fields[index], key);
-                self.answered[field] = matches!(&self.fields[index], FieldState::Text { value, .. } if !value.trim().is_empty());
+                self.skipped[field] = false;
                 self.error = None;
                 return None;
             }
@@ -284,13 +286,13 @@ impl FormState {
                     let option = options.get(index)?;
                     *cursor = index;
                     *selected = Some(index);
-                    self.answered[field] = true;
+                    self.skipped[field] = false;
+                    self.confirmed[field] = false;
                     self.error = None;
                     if option.value == "None of the above"
                         && Self::custom_field(form, field).is_some()
                     {
                         self.editing_custom_answer = true;
-                        self.answered[field] = false;
                         return None;
                     }
                     if key.code == KeyCode::Enter {
@@ -300,8 +302,8 @@ impl FormState {
                 KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if !options.is_empty() => {
                     *cursor = move_option(*cursor, options.len(), key.code);
                     *selected = Some(*cursor);
-                    self.answered[field] = options[*cursor].value != "None of the above"
-                        || Self::custom_field(form, field).is_none();
+                    self.skipped[field] = false;
+                    self.confirmed[field] = false;
                     self.error = None;
                 }
                 _ => {}
@@ -319,7 +321,8 @@ impl FormState {
                     };
                     let slot = selected.get_mut(index)?;
                     *slot = !*slot;
-                    self.answered[field] = selected.iter().any(|value| *value);
+                    self.skipped[field] = false;
+                    self.confirmed[field] = false;
                     *cursor = index;
                     self.error = None;
                 }
@@ -333,15 +336,16 @@ impl FormState {
                     KeyCode::Char('n' | 'N' | '2') => *value = false,
                     _ => return None,
                 }
-                self.answered[field] = true;
+                self.skipped[field] = false;
+                self.confirmed[field] = false;
             }
             (_, state @ FieldState::Text { .. }) => {
                 if key.code == KeyCode::Enter {
                     return self.try_submit(form);
                 }
                 edit_text(state, key);
-                self.answered[field] =
-                    matches!(state, FieldState::Text { value, .. } if !value.trim().is_empty());
+                self.skipped[field] = false;
+                self.confirmed[field] = false;
                 self.error = None;
             }
             _ => {}
@@ -351,6 +355,10 @@ impl FormState {
 
     fn try_submit(&mut self, form: &ElicitationForm) -> Option<ElicitationCommand> {
         if let Some(&index) = self.questions.get(self.focused_question) {
+            if self.skipped[index] {
+                self.error = Some("Choose or enter an answer".to_owned());
+                return None;
+            }
             let field = &form.fields[index];
             let result = validate_field(field, &self.fields[index]);
             let custom = Self::custom_field(form, index).filter(|_| {
@@ -360,7 +368,7 @@ impl FormState {
                 Some(note) => validate_field(&form.fields[note], &self.fields[note]),
                 None => result,
             };
-            self.answered[index] = match answer {
+            self.confirmed[index] = match answer {
                 Ok(Some(ElicitationValue::String(text))) => !text.trim().is_empty(),
                 Ok(Some(_)) => true,
                 Ok(None) => false,
@@ -369,7 +377,7 @@ impl FormState {
                     return None;
                 }
             };
-            if !self.answered[index] {
+            if !self.confirmed[index] {
                 self.editing_custom_answer = custom.is_some();
                 self.error = Some("Enter an answer".to_owned());
                 return None;
@@ -377,7 +385,7 @@ impl FormState {
             let count = self.questions.len();
             if let Some(next) = (1..count)
                 .map(|offset| (self.focused_question + offset) % count)
-                .find(|&question| !self.answered[self.questions[question]])
+                .find(|&question| !self.confirmed[self.questions[question]])
             {
                 self.focused_question = next;
                 self.editing_custom_answer = false;
@@ -1097,7 +1105,7 @@ mod tests {
         let mut state = ElicitationState::for_request(&request);
 
         assert!(state.handle_key(&request, key(KeyCode::Down)).is_none());
-        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
 
         // US is checked by default. Select EU as well.
         assert!(state.handle_key(&request, key(KeyCode::Down)).is_none());
@@ -1106,7 +1114,7 @@ mod tests {
                 .handle_key(&request, key(KeyCode::Char(' ')))
                 .is_none()
         );
-        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
 
         // Field 2 (Integer): default is "2"; backspace and type "5", Enter to advance
         assert!(
@@ -1119,7 +1127,7 @@ mod tests {
                 .handle_key(&request, key(KeyCode::Char('5')))
                 .is_none()
         );
-        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
 
         // Field 3 (Boolean): default is true; press 'n' for false, Enter to submit
         assert!(
@@ -1164,7 +1172,7 @@ mod tests {
         for code in [
             KeyCode::Char('9'),
             KeyCode::Char('2'),
-            KeyCode::Right,
+            KeyCode::Enter,
             KeyCode::Char('2'),
         ] {
             assert!(state.handle_key(&request, key(code)).is_none());
@@ -1281,7 +1289,7 @@ mod tests {
     }
 
     #[test]
-    fn skipped_choice_needs_an_explicit_answer_after_returning() {
+    fn browsing_a_choice_then_skipping_it_does_not_confirm_it() {
         let mut request = sample_form_request();
         let ElicitationMode::Form(form) = &mut request.mode else {
             unreachable!()
@@ -1292,6 +1300,7 @@ mod tests {
         }
         let mut state = ElicitationState::for_request(&request);
         for code in [
+            KeyCode::Down,
             KeyCode::Right,
             KeyCode::Down,
             KeyCode::Enter,
