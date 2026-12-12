@@ -26,8 +26,9 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationResponse, FollowUpRequest,
-    HarnessError, PromptImage, PromptInput, RunEvent, RunOutcome, SessionCommand, SessionHandle,
+    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationRequest, ElicitationResponse,
+    FollowUpRequest, HarnessError, PromptImage, PromptInput, RunEvent, RunOutcome, SessionCommand,
+    SessionHandle,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -39,7 +40,7 @@ use crate::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
         send_request, send_request_raw,
     },
-    elicitation::{from_acp_request, to_acp_response},
+    elicitation::{async_reply_text, from_acp_request, to_acp_response},
     error::{self, is_fatal_session_error, is_not_found},
     models::{apply_model_settings, apply_session_config_overrides},
     transcript::UpdateReducer,
@@ -68,6 +69,7 @@ static NEXT_ELICITATION_ID: AtomicU64 = AtomicU64::new(0);
 struct PendingElicitation {
     responder: Responder<CreateElicitationResponse>,
     url_id: Option<String>,
+    request: ElicitationRequest,
 }
 
 struct Elicitations {
@@ -99,8 +101,14 @@ impl Elicitations {
             AcpElicitationMode::Url(url) => Some(url.elicitation_id.to_string()),
             _ => None,
         };
-        self.pending
-            .insert(id, PendingElicitation { responder, url_id });
+        self.pending.insert(
+            id,
+            PendingElicitation {
+                responder,
+                url_id,
+                request: event.clone(),
+            },
+        );
         events
             .send(RunEvent::ElicitationRequired(event))
             .await
@@ -109,8 +117,13 @@ impl Elicitations {
 
     async fn respond(&mut self, response: ElicitationResponse, events: &mpsc::Sender<RunEvent>) {
         if let Some(pending) = self.pending.remove(&response.id) {
+            let text = async_reply_text(&pending.request, &response.action);
             let reply = to_acp_response(response.action, pending.url_id.is_some());
-            let _ = pending.responder.respond(reply);
+            if pending.responder.respond(reply).is_ok()
+                && let Some(text) = text
+            {
+                let _ = events.send(RunEvent::UserElicitationReply { text }).await;
+            }
             let _ = events
                 .send(RunEvent::ElicitationResolved { id: response.id })
                 .await;

@@ -275,6 +275,10 @@ pub enum RunEvent {
         item_id: TranscriptMessageId,
         text: String,
     },
+    /// A user reply submitted through a form during the current turn.
+    UserElicitationReply {
+        text: String,
+    },
     Activity {
         item_id: TranscriptMessageId,
         activity: AgentActivity,

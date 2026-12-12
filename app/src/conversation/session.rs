@@ -256,6 +256,16 @@ impl ThreadSession {
                     content: TranscriptContent::Assistant { text },
                 });
             }
+            RunEvent::UserElicitationReply { text } => {
+                self.push_local_entry(
+                    "elicitation-reply",
+                    TranscriptContent::User {
+                        text,
+                        images: Vec::new(),
+                    },
+                );
+                self.active_run_transcript_start = self.transcript.len();
+            }
             RunEvent::Activity { item_id, activity } => {
                 if self.session.is_connected() && activity.status == Some(ActivityStatus::Running) {
                     self.running_activity_ids.insert(item_id.clone());

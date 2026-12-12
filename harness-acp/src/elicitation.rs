@@ -46,6 +46,56 @@ pub(crate) fn from_acp_request(
     })
 }
 
+/// Mirrors the quoted question and answer that codex-acp includes in history replay.
+pub(crate) fn async_reply_text(
+    request: &ElicitationRequest,
+    action: &ElicitationAction,
+) -> Option<String> {
+    if request.blocks_turn {
+        return None;
+    }
+    let (ElicitationMode::Form(form), ElicitationAction::Accept(answers)) = (&request.mode, action)
+    else {
+        return None;
+    };
+    let mut replies = Vec::new();
+    for field in &form.fields {
+        if form.custom_answers.values().any(|name| name == &field.name) {
+            continue;
+        }
+        let custom_field = form.custom_answers.get(&field.name);
+        let mut parts = match answers.get(&field.name) {
+            Some(ElicitationValue::String(value))
+                if custom_field.is_some() && value == "None of the above" =>
+            {
+                Vec::new()
+            }
+            Some(ElicitationValue::String(value)) => vec![value.trim().to_owned()],
+            Some(ElicitationValue::StringArray(values)) => values.clone(),
+            Some(ElicitationValue::Integer(value)) => vec![value.to_string()],
+            Some(ElicitationValue::Number(value)) => vec![value.to_string()],
+            Some(ElicitationValue::Boolean(value)) => vec![value.to_string()],
+            None => Vec::new(),
+        };
+        if let Some(ElicitationValue::String(note)) =
+            custom_field.and_then(|name| answers.get(name))
+        {
+            parts.push(note.trim().to_owned());
+        }
+        parts.retain(|part| !part.trim().is_empty());
+        if !parts.is_empty() {
+            let question = field
+                .label()
+                .chars()
+                .take(512)
+                .collect::<String>()
+                .replace(['\r', '\n'], " ");
+            replies.push(format!("> {question}\n\n{}", parts.join("\n\n")));
+        }
+    }
+    (!replies.is_empty()).then(|| replies.join("\n\n"))
+}
+
 fn from_acp_schema(schema: &ElicitationSchema) -> Option<ElicitationForm> {
     let required: HashSet<&str> = schema
         .required

@@ -1529,6 +1529,22 @@ mod tests {
         app.apply_run_event(RunEvent::ElicitationResolved {
             id: "async-question".to_owned(),
         });
+        let text = "> Which editor do you use?\n\nVS Code".to_owned();
+        app.apply_run_event(RunEvent::UserElicitationReply { text: text.clone() });
+        let entry = app
+            .conversation
+            .focused_session()
+            .unwrap()
+            .transcript
+            .last()
+            .unwrap();
+        assert_eq!(
+            entry.content,
+            TranscriptContent::User {
+                text,
+                images: Vec::new()
+            }
+        );
         app.apply_run_event(RunEvent::ElicitationRequired(request));
         assert_eq!(
             app.conversation

@@ -880,6 +880,7 @@ mod tests {
         delete_not_found: bool,
         request_permission: bool,
         request_form_elicitation: bool,
+        async_form_elicitation: bool,
         request_url_elicitation: bool,
         client_elicitation_caps: Arc<Mutex<Option<ElicitationCapabilities>>>,
         elicitation_responses: Arc<Mutex<Vec<CreateElicitationResponse>>>,
@@ -1231,14 +1232,17 @@ mod tests {
                                     ),
                                 );
                                 schema.required = Some(vec!["env".to_owned()]);
-                                let response = connection
-                                    .send_request(CreateElicitationRequest::new(
+                                let mut request = CreateElicitationRequest::new(
                                         ElicitationFormMode::new(
                                             ElicitationSessionScope::new(req.session_id.clone()),
                                             schema,
                                         ),
                                         "Choose an environment",
-                                    ))
+ );
+                                if state.async_form_elicitation {
+                                    request.meta = Some([("codex".to_owned(), serde_json::json!({ "delivery": "async" }))].into_iter().collect());
+                                }
+                                let response = connection.send_request(request)
                                     .block_task()
                                     .await?;
                                 state
@@ -1845,6 +1849,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = MockAgentState {
             request_form_elicitation: true,
+            async_form_elicitation: true,
             request_url_elicitation: true,
             ..MockAgentState::full()
         };
@@ -1860,6 +1865,7 @@ mod tests {
 
         let mut seen_form = false;
         let mut seen_url = false;
+        let mut replies = Vec::new();
         let mut finished = None;
         while let Some(event) = handle.next_event().await {
             match event {
@@ -1892,6 +1898,7 @@ mod tests {
                             .unwrap();
                     }
                 },
+                RunEvent::UserElicitationReply { text } => replies.push(text),
                 RunEvent::Finished(outcome) => {
                     finished = Some(outcome);
                     break;
@@ -1902,6 +1909,7 @@ mod tests {
 
         assert!(seen_form);
         assert!(seen_url);
+        assert_eq!(replies, ["> env\n\nprod"]);
         assert_eq!(finished, Some(RunOutcome::Succeeded));
 
         let caps = state
