@@ -643,7 +643,7 @@ impl ElicitationPrompt {
                     lines.push(Line::styled(
                         wrapped,
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(Color::Blue)
                             .add_modifier(Modifier::UNDERLINED),
                     ));
                 }
@@ -789,7 +789,7 @@ impl ElicitationPrompt {
             lines.truncate(body_height);
         }
 
-        let marker_style = Style::default().fg(Color::Yellow);
+        let marker_style = Style::default().fg(Color::Blue);
         let action_row = actions_y.saturating_sub(area.y);
         let first_text_row = lines.iter().position(|line| !line.to_string().is_empty());
         let marker_lines = (0..area.height)
@@ -839,7 +839,7 @@ fn render_field(
     let prefix = if focused { "› " } else { "  " };
     let prefix_style = if focused {
         Style::default()
-            .fg(Color::Yellow)
+            .fg(Color::Blue)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::DarkGray)
@@ -858,7 +858,7 @@ fn render_field(
                 Span::styled(field.label().to_owned(), label_style),
             ];
             if field.required {
-                spans.push(Span::styled("*", Style::default().fg(Color::Yellow)));
+                spans.push(Span::styled("*", Style::default().fg(Color::Blue)));
             }
             spans.push(Span::raw("  "));
             let (yes_marker, no_marker) = if *value {
@@ -868,14 +868,14 @@ fn render_field(
             };
             let yes_style = if *value {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(Color::Blue)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::DarkGray)
             };
             let no_style = if !*value {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(Color::Blue)
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::DarkGray)
@@ -897,7 +897,7 @@ fn render_field(
                 Span::styled(field.label().to_owned(), label_style),
             ];
             if field.required {
-                header_spans.push(Span::styled("*", Style::default().fg(Color::Yellow)));
+                header_spans.push(Span::styled("*", Style::default().fg(Color::Blue)));
             }
             if let Some(hint) = hint {
                 header_spans.push(Span::styled(
@@ -955,7 +955,7 @@ fn render_field(
                 let pointer = if is_cursor { "› " } else { "  " };
                 let style = if is_cursor {
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(Color::Blue)
                         .add_modifier(Modifier::BOLD)
                 } else if is_selected {
                     Style::default().add_modifier(Modifier::BOLD)
@@ -982,7 +982,7 @@ fn render_field(
                 let pointer = if is_cursor { "› " } else { "  " };
                 let style = if is_cursor {
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(Color::Blue)
                         .add_modifier(Modifier::BOLD)
                 } else if checked {
                     Style::default().add_modifier(Modifier::BOLD)
@@ -1013,7 +1013,7 @@ fn push_field_header(
         Span::styled(field.label().to_owned(), label_style),
     ];
     if field.required {
-        spans.push(Span::styled("*", Style::default().fg(Color::Yellow)));
+        spans.push(Span::styled("*", Style::default().fg(Color::Blue)));
     }
     if let Some(hint) = hint {
         spans.push(Span::styled(
