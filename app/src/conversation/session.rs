@@ -78,7 +78,7 @@ pub struct ThreadSession {
     pub pending_follow_ups: Vec<PendingFollowUp>,
     pub session: SessionState,
     active_run_transcript_start: usize,
-    running_activities: HashSet<TranscriptMessageId>,
+    running_activity_ids: HashSet<TranscriptMessageId>,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
     next_follow_up_id: u64,
@@ -95,7 +95,7 @@ impl ThreadSession {
             pending_follow_ups: Vec::new(),
             session: SessionState::Disconnected,
             active_run_transcript_start: 0,
-            running_activities: HashSet::new(),
+            running_activity_ids: HashSet::new(),
             status: None,
             approvals: VecDeque::new(),
             next_follow_up_id: 0,
@@ -127,7 +127,7 @@ impl ThreadSession {
             .collect();
         self.active_run_transcript_start = self.transcript.len();
         self.session = SessionState::Disconnected;
-        self.running_activities.clear();
+        self.running_activity_ids.clear();
         self.approvals.clear();
         self.pending_follow_ups.clear();
         self.status = None;
@@ -138,11 +138,11 @@ impl ThreadSession {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.has_active_turn() || !self.running_activities.is_empty()
+        self.has_active_turn() || !self.running_activity_ids.is_empty()
     }
 
     fn sync_background_status(&mut self) {
-        if !self.running_activities.is_empty() {
+        if !self.running_activity_ids.is_empty() {
             self.status = Some(AgentStatus::RunningInBackground);
         } else if matches!(self.status, Some(AgentStatus::RunningInBackground)) {
             self.status = None;
@@ -151,7 +151,7 @@ impl ThreadSession {
 
     pub(super) fn session_closed(&mut self) {
         self.session = SessionState::Disconnected;
-        self.running_activities.clear();
+        self.running_activity_ids.clear();
         self.approvals.clear();
         self.sync_background_status();
     }
@@ -160,7 +160,7 @@ impl ThreadSession {
         if let Some(session) = self.session.disconnect() {
             session.close().await;
         }
-        self.running_activities.clear();
+        self.running_activity_ids.clear();
         self.approvals.clear();
         self.sync_background_status();
     }
@@ -242,9 +242,9 @@ impl ThreadSession {
             }
             RunEvent::Activity { item_id, activity } => {
                 if self.session.is_connected() && activity.status == Some(ActivityStatus::Running) {
-                    self.running_activities.insert(item_id.clone());
+                    self.running_activity_ids.insert(item_id.clone());
                 } else {
-                    self.running_activities.remove(&item_id);
+                    self.running_activity_ids.remove(&item_id);
                 }
                 self.push_entry(TranscriptEntry {
                     id: item_id,
@@ -306,7 +306,7 @@ impl ThreadSession {
                 self.session.finish_turn();
                 self.status = None;
                 if !matches!(outcome, RunOutcome::Succeeded) {
-                    self.running_activities.clear();
+                    self.running_activity_ids.clear();
                 }
                 match outcome {
                     RunOutcome::Succeeded => {
