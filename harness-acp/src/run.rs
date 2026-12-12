@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -8,7 +8,7 @@ use std::{
 };
 
 use agent_client_protocol::{
-    Agent, Client, DynConnectTo,
+    Agent, Client, DynConnectTo, UntypedMessage,
     v1::{
         ConnectionTo, Responder,
         schema::{
@@ -23,8 +23,8 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, FollowUpMode, HarnessError, PromptImage, PromptInput, RunEvent,
-    RunOutcome, SessionCommand, SessionHandle,
+    AgentStatus, ApprovalRequest, FollowUpRequest, HarnessError, PromptImage, PromptInput,
+    RunEvent, RunOutcome, SessionCommand, SessionHandle,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -119,7 +119,7 @@ pub(crate) fn spawn_session(
         .await;
     });
 
-    SessionHandle::new(event_rx, cmd_tx, shutdown).with_follow_ups(FollowUpMode::Queued)
+    SessionHandle::new(event_rx, cmd_tx, shutdown)
 }
 
 async fn run_session(
@@ -247,6 +247,7 @@ enum StartupAbort {
 
 async fn wait_startup_abort(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    pending: &mut Vec<FollowUpRequest>,
     shutdown: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
 ) -> StartupAbort {
@@ -261,14 +262,7 @@ async fn wait_startup_abort(
                 Some(SessionCommand::Prompt { ack, .. }) => {
                     let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                 }
-                Some(SessionCommand::FollowUp(follow_up)) => {
-                    let _ = events.send(RunEvent::FollowUpRejected {
-                        id: follow_up.id,
-                        error: HarnessError::Other(
-                            "ACP does not support follow-up messages while a run is in progress".to_owned(),
-                        ),
-                    }).await;
-                }
+                Some(SessionCommand::FollowUp(follow_up)) => pending.push(follow_up),
                 Some(SessionCommand::Approval(_)) => {}
                 None => return StartupAbort::Close(None),
             },
@@ -295,6 +289,7 @@ async fn drive_session(
         mut permissions,
     } = streams;
 
+    let mut pending = Vec::new();
     let initialize = tokio::select! {
         result = initialize_connection(&connection, context.display_name) => match result {
             Ok(initialize) => initialize,
@@ -303,7 +298,7 @@ async fn drive_session(
                 return;
             }
         },
-        abort = wait_startup_abort(&mut commands, &shutdown, events) => {
+        abort = wait_startup_abort(&mut commands, &mut pending, &shutdown, events) => {
             match abort {
                 StartupAbort::CancelTurn => {
                     finish_turn(events, turn_active, RunOutcome::Cancelled).await;
@@ -343,7 +338,7 @@ async fn drive_session(
                 return;
             }
         },
-        abort = wait_startup_abort(&mut commands, &shutdown, events) => {
+        abort = wait_startup_abort(&mut commands, &mut pending, &shutdown, events) => {
             match abort {
                 StartupAbort::CancelTurn => {
                     finish_turn(events, turn_active, RunOutcome::Cancelled).await;
@@ -386,8 +381,7 @@ async fn drive_session(
     let mut next_approval_id = 0_u64;
     let mut pending_approvals = HashMap::<String, PendingApproval>::new();
 
-    let mut model_settings = first_input.model_settings.clone();
-    let state = run_turn(
+    let mut state = run_turn(
         &connection,
         &initialize,
         &context,
@@ -403,7 +397,8 @@ async fn drive_session(
         turn_active,
         &shutdown,
         first_input,
-        TurnSource::First,
+        pending,
+        false,
     )
     .await;
 
@@ -420,37 +415,55 @@ async fn drive_session(
     };
 
     loop {
-        let (input, source) = tokio::select! {
+        tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
             _ = events.closed() => break,
             command = commands.recv() => match command {
                 Some(SessionCommand::Prompt { input, ack }) => {
                     let _ = ack.send(Ok(()));
-                    model_settings.clone_from(&input.model_settings);
-                    (input, TurnSource::Prompt)
-                }
-                Some(SessionCommand::FollowUp(follow_up)) => {
-                    let input = PromptInput {
-                        prompt: follow_up.text,
-                        images: follow_up.images,
-                        model_settings: model_settings.clone(),
-                    };
-                    (input, TurnSource::FollowUp(follow_up.id))
+                    state = run_turn(
+                        &connection,
+                        &initialize,
+                        &context,
+                        &session_id,
+                        &mut config_options,
+                        &mut reducer,
+                        &mut next_approval_id,
+                        &mut pending_approvals,
+                        &mut updates,
+                        &mut permissions,
+                        &mut commands,
+                        events,
+                        turn_active,
+                        &shutdown,
+                        input,
+                        Vec::new(),
+                        true,
+                    )
+                    .await;
+                    if let TurnExit::Shutdown(done) = state {
+                        close_done = done;
+                        break;
+                    }
                 }
                 Some(SessionCommand::Approval(response)) => {
                     if let Some(pending) = pending_approvals.remove(&response.id) {
                         let reply = permission_response(&pending.options, response.decision);
                         let _ = pending.responder.respond(reply);
                     }
-                    continue;
+                }
+                Some(SessionCommand::FollowUp(follow_up)) => {
+                    let _ = events.send(RunEvent::FollowUpRejected {
+                        id: follow_up.id,
+                        error: HarnessError::Other("no run is currently in progress".to_owned()),
+                    }).await;
                 }
                 Some(SessionCommand::CancelTurn) => {
                     if connection.send_notification(CancelNotification::new(session_id.clone())).is_err() {
                         break;
                     }
                     cancel_pending_approvals(&mut pending_approvals, events).await;
-                    continue;
                 }
                 Some(SessionCommand::Close { done }) => {
                     close_done = Some(done);
@@ -467,7 +480,6 @@ async fn drive_session(
                         break;
                     }
                 }
-                continue;
             }
             permission = permissions.recv() => {
                 let Some((permission, responder)) = permission else {
@@ -485,31 +497,7 @@ async fn drive_session(
                 {
                     break;
                 }
-                continue;
             }
-        };
-        if let TurnExit::Shutdown(done) = run_turn(
-            &connection,
-            &initialize,
-            &context,
-            &session_id,
-            &mut config_options,
-            &mut reducer,
-            &mut next_approval_id,
-            &mut pending_approvals,
-            &mut updates,
-            &mut permissions,
-            &mut commands,
-            events,
-            turn_active,
-            &shutdown,
-            input,
-            source,
-        )
-        .await
-        {
-            close_done = done;
-            break;
         }
     }
 
@@ -518,12 +506,6 @@ async fn drive_session(
     if let Some(done) = close_done {
         let _ = done.send(());
     }
-}
-
-enum TurnSource {
-    First,
-    Prompt,
-    FollowUp(String),
 }
 
 enum TurnExit {
@@ -551,11 +533,12 @@ async fn run_turn(
     turn_active: &Arc<AtomicBool>,
     shutdown: &CancellationToken,
     input: PromptInput,
-    source: TurnSource,
+    mut pending: Vec<FollowUpRequest>,
+    emit_starting: bool,
 ) -> TurnExit {
     turn_active.store(true, Ordering::Release);
 
-    if !matches!(source, TurnSource::First) {
+    if emit_starting {
         if events
             .send(RunEvent::Status(AgentStatus::Starting))
             .await
@@ -571,22 +554,19 @@ async fn run_turn(
     }
 
     let prompt_blocks = match build_prompt_blocks(
-        &input.prompt,
+        input.prompt,
         input.images,
         initialize.agent_capabilities.prompt_capabilities.image,
         context.display_name,
     ) {
         Ok(blocks) => blocks,
         Err(error) => {
-            let error = error::normalize(error);
-            let outcome = if let TurnSource::FollowUp(id) = source {
-                let _ = events.send(RunEvent::FollowUpRejected { id, error }).await;
-                // Keep the preceding prompt's result when only the follow-up was invalid.
-                RunOutcome::Succeeded
-            } else {
-                RunOutcome::Failed(error)
-            };
-            finish_turn(events, turn_active, outcome).await;
+            finish_turn(
+                events,
+                turn_active,
+                RunOutcome::Failed(error::normalize(error)),
+            )
+            .await;
             return TurnExit::KeepAlive;
         }
     };
@@ -609,7 +589,7 @@ async fn run_turn(
                 };
             }
         },
-        abort = wait_startup_abort(commands, shutdown, events) => match abort {
+        abort = wait_startup_abort(commands, &mut pending, shutdown, events) => match abort {
             StartupAbort::CancelTurn => {
                 finish_turn(events, turn_active, RunOutcome::Cancelled).await;
                 return TurnExit::KeepAlive;
@@ -631,18 +611,6 @@ async fn run_turn(
         .expect("model_cache lock poisoned")
         .record_session(session_id.0.as_ref(), config_options, &input.model_settings);
 
-    if let TurnSource::FollowUp(id) = source
-        && events
-            .send(RunEvent::FollowUpAccepted {
-                id,
-                text: input.prompt,
-            })
-            .await
-            .is_err()
-    {
-        turn_active.store(false, Ordering::Release);
-        return TurnExit::Shutdown(None);
-    }
     let run_id = context.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
     reducer.begin_run(run_id);
     if events
@@ -661,6 +629,16 @@ async fn run_turn(
             .block_task(),
     );
 
+    let steer = |request| {
+        Box::pin(send_steering(
+            connection,
+            initialize,
+            session_id,
+            context.display_name,
+            request,
+        ))
+    };
+    let mut steers: VecDeque<_> = pending.into_iter().map(steer).collect();
     let mut exit = TurnExit::KeepAlive;
 
     let run_result = loop {
@@ -689,18 +667,7 @@ async fn run_turn(
                 Some(SessionCommand::Prompt { ack, .. }) => {
                     let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                 }
-                Some(SessionCommand::FollowUp(follow_up)) => {
-                    if events.send(RunEvent::FollowUpRejected {
-                        id: follow_up.id,
-                        error: HarnessError::Other(
-                            "ACP does not support follow-up messages while a run is in progress".to_owned(),
-                        ),
-                    }).await.is_err() {
-                        cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
-                        exit = TurnExit::Shutdown(None);
-                        break Err(anyhow!("Run closed"));
-                    }
-                }
+                Some(SessionCommand::FollowUp(follow_up)) => steers.push_back(steer(follow_up)),
                 Some(SessionCommand::Approval(response)) => {
                     if let Some(pending) = pending_approvals.remove(&response.id) {
                         let reply = permission_response(&pending.options, response.decision);
@@ -716,6 +683,10 @@ async fn run_turn(
                     break Ok(RunOutcome::Cancelled);
                 }
             },
+            event = async { steers.front_mut().unwrap().await }, if !steers.is_empty() => {
+                steers.pop_front();
+                let _ = events.send(event).await;
+            }
             update = updates.recv() => {
                 let Some(update) = update else {
                     exit = TurnExit::Shutdown(None);
@@ -749,7 +720,7 @@ async fn run_turn(
                     break Err(anyhow!("Run closed"));
                 }
             }
-            response = &mut prompt_future => {
+            response = &mut prompt_future, if steers.is_empty() => {
                 // Flush any updates queued before the prompt response arrived.
                 while let Ok(update) = updates.try_recv() {
                     for event in reducer.apply_live(update) {
@@ -794,6 +765,62 @@ async fn run_turn(
     };
     finish_turn(events, turn_active, outcome).await;
     exit
+}
+
+async fn send_steering(
+    connection: &ConnectionTo<Agent>,
+    initialize: &InitializeResponse,
+    session_id: &SessionId,
+    display_name: &str,
+    request: FollowUpRequest,
+) -> RunEvent {
+    let FollowUpRequest { id, text, images } = request;
+    let result: Result<()> = async {
+        let supported = initialize
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("steering"))
+            .and_then(|steering| steering.get("supported"))
+            .and_then(serde_json::Value::as_bool);
+        if supported != Some(true) {
+            bail!("{display_name} does not support steering");
+        }
+        let blocks = build_prompt_blocks(
+            text.clone(),
+            images,
+            initialize.agent_capabilities.prompt_capabilities.image,
+            display_name,
+        )?;
+        let message = UntypedMessage::new(
+            "_session/steering",
+            serde_json::json!({
+                "sessionId": session_id,
+                "prompt": blocks,
+                "_meta": {"steering": {"idleBehavior": "promptRequired"}}
+            }),
+        )?;
+        let response = send_request(
+            connection,
+            message,
+            || format!("{display_name} steering timed out"),
+            || format!("could not steer {display_name}"),
+        )
+        .await?;
+        match response["outcome"].as_str() {
+            Some("injected") => Ok(()),
+            Some("promptRequired") => bail!("no turn is accepting input"),
+            Some("failed") => bail!("{display_name} failed to apply steering"),
+            _ => bail!("unexpected {display_name} steering response: {response}"),
+        }
+    }
+    .await;
+    match result {
+        Ok(()) => RunEvent::FollowUpAccepted { id, text },
+        Err(error) => RunEvent::FollowUpRejected {
+            id,
+            error: error::normalize(error),
+        },
+    }
 }
 
 async fn forward_permission(
@@ -934,7 +961,7 @@ async fn open_session(
 }
 
 fn build_prompt_blocks(
-    prompt: &str,
+    prompt: String,
     images: Vec<PromptImage>,
     supports_images: bool,
     display_name: &str,

@@ -397,7 +397,7 @@ impl ThreadSession {
                 anyhow::bail!("Resolve the pending approval first");
             }
 
-            let Some(session) = self.session.handle_mut() else {
+            let Some(session) = self.session.handle() else {
                 return Ok(PromptSubmission::Ignored);
             };
             self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);

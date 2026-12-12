@@ -342,7 +342,7 @@ mod tests {
             "replayed history missing FileChange for note.txt: {history:?}"
         );
 
-        // 8. Turn 3: Image prompt and queued follow-up
+        // 8. Turn 3: Image prompt and mid-turn steering
         // Valid 1x1 red PNG
         const RED_1X1_PNG: &[u8] = &[
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
@@ -380,19 +380,14 @@ mod tests {
                     handle3
                         .queue_follow_up(
                             "fu-1".to_owned(),
-                            "Repeat the color name.".to_owned(),
+                            "Use uppercase for the color name.".to_owned(),
                             Vec::new(),
                         )
                         .unwrap();
                 }
-                RunEvent::FollowUpAccepted { id, .. } => {
-                    assert_eq!(id, "fu-1");
-                    assert!(!turn3_text.trim().is_empty());
-                    turn3_text.clear();
-                    follow_up_accepted = true;
-                }
+                RunEvent::FollowUpAccepted { id, .. } if id == "fu-1" => follow_up_accepted = true,
                 RunEvent::FollowUpRejected { error, .. } => {
-                    panic!("Follow-up rejected: {error}");
+                    panic!("Steering failed: {error}");
                 }
                 RunEvent::AssistantTextDelta { delta, .. } => turn3_text.push_str(&delta),
                 RunEvent::AssistantMessage { text, .. } => turn3_text = text,
@@ -407,7 +402,7 @@ mod tests {
         assert_eq!(turn3_outcome, Some(RunOutcome::Succeeded));
         assert!(follow_up_accepted, "expected FollowUpAccepted event");
         assert!(!turn3_text.trim().is_empty());
-        eprintln!("Turn 3 (image + queued follow-up) OK: {turn3_text:?}");
+        eprintln!("Turn 3 (image + steering) OK: {turn3_text:?}");
 
         // 9. Turn 4: Live cancellation mid-turn
         let mut handle4 = harness

@@ -860,6 +860,8 @@ mod tests {
         supports_resume: bool,
         supports_close: bool,
         supports_images: bool,
+        steering_outcome: Option<&'static str>,
+        steers: Arc<Mutex<Vec<serde_json::Value>>>,
         repeat_list_cursor: bool,
         resume_not_found: bool,
         resume_internal_no_rollout: bool,
@@ -874,7 +876,7 @@ mod tests {
         closed_sessions: Arc<Mutex<Vec<String>>>,
         permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
         cancelled: Arc<AtomicBool>,
-        prompts: Arc<Mutex<Vec<PromptRequest>>>,
+        prompt_count: Arc<AtomicUsize>,
         connection_count: Arc<AtomicUsize>,
         post_turn_update_trigger: Option<Arc<tokio::sync::Notify>>,
     }
@@ -927,6 +929,7 @@ mod tests {
             let load_model = Arc::clone(&current_model);
             let load_effort = Arc::clone(&current_effort);
             let prompt_state = state.clone();
+            let steer_state = state.clone();
             let prompt_cancel = Arc::clone(&cancel_notify);
             let cancel_state = state.clone();
             let cancel_trigger = Arc::clone(&cancel_notify);
@@ -960,9 +963,11 @@ mod tests {
                                 PromptCapabilities::new().image(init_state.supports_images),
                             )
                             .session_capabilities(session_caps);
-                        responder.respond(
-                            InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps),
-                        )
+                        let mut response = InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps);
+                        if init_state.steering_outcome.is_some() {
+                            response.meta = Some([("steering".into(), json!({"supported": true}))].into_iter().collect());
+                        }
+                        responder.respond(response)
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -1133,7 +1138,7 @@ mod tests {
                 )
                 .on_receive_request(
                     async move |req: PromptRequest, responder, cx| {
-                        prompt_state.prompts.lock().unwrap().push(req.clone());
+                        prompt_state.prompt_count.fetch_add(1, Ordering::SeqCst);
                         let state = prompt_state.clone();
                         let cancel_notify = Arc::clone(&prompt_cancel);
                         let connection = cx.clone();
@@ -1270,6 +1275,14 @@ mod tests {
                             ))?;
                             responder.respond(PromptResponse::new(StopReason::EndTurn))
                         })
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: agent_client_protocol::UntypedMessage, responder, _cx| {
+                        assert_eq!(req.method(), "_session/steering");
+                        steer_state.steers.lock().unwrap().push(req.params);
+                        responder.respond(json!({"outcome": steer_state.steering_outcome}))
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -1505,7 +1518,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streams_approvals_and_file_changes_between_ordered_follow_ups() {
+    async fn steering_only_injects_into_the_running_prompt() {
+        for outcome in [
+            Some("injected"),
+            Some("promptRequired"),
+            Some("failed"),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = MockAgentState {
+                steering_outcome: outcome,
+                block_prompt_until_cancel: true,
+                ..MockAgentState::full()
+            };
+            let mut handle = open_and_send(
+                &state.harness(),
+                dir.path(),
+                "sess-1",
+                "Work",
+                vec![],
+                ModelSettings::default(),
+            )
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut confirmed = false;
+                while let Some(event) = handle.next_event().await {
+                    match event {
+                        RunEvent::AssistantTextDelta { .. } => {
+                            handle
+                                .queue_follow_up(
+                                    "fu".into(),
+                                    "Look".into(),
+                                    vec![t2code_harness::PromptImage {
+                                        mime_type: "image/png".into(),
+                                        data: b"png".to_vec().into(),
+                                    }],
+                                )
+                                .unwrap();
+                        }
+                        RunEvent::FollowUpAccepted { id, text } => {
+                            assert_eq!(outcome, Some("injected"));
+                            assert_eq!(id, "fu");
+                            assert_eq!(text, "Look");
+                            confirmed = true;
+                            handle.cancel_turn();
+                        }
+                        RunEvent::FollowUpRejected { id, error } => {
+                            assert_ne!(outcome, Some("injected"), "{error}");
+                            assert_eq!(id, "fu");
+                            confirmed = true;
+                            handle.cancel_turn();
+                        }
+                        RunEvent::Finished(result) => {
+                            assert_eq!(result, RunOutcome::Cancelled);
+                            assert!(confirmed);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("session closed before cancellation");
+            })
+            .await
+            .unwrap();
+            assert_eq!(state.prompt_count.load(Ordering::SeqCst), 1);
+            let steers = state.steers.lock().unwrap();
+            if outcome.is_some() {
+                assert_eq!(
+                    steers.as_slice(),
+                    &[json!({
+                        "sessionId": "sess-1",
+                        "prompt": [
+                            {"type": "text", "text": "Look"},
+                            {"type": "image", "mimeType": "image/png", "data": "cG5n"}
+                        ],
+                        "_meta": {"steering": {"idleBehavior": "promptRequired"}}
+                    })]
+                );
+            } else {
+                assert!(steers.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_prompt_through_streaming_approvals_file_changes_and_follow_up_rejection() {
         let dir = tempfile::tempdir().unwrap();
         let state = MockAgentState {
             request_permission: true,
@@ -1530,34 +1627,7 @@ mod tests {
             .unwrap();
 
         let mut events = Vec::new();
-        let mut replies = 0;
         while let Some(event) = handle.next_event().await {
-            if let RunEvent::AssistantTextDelta { .. } = &event {
-                replies += 1;
-                if replies == 1 {
-                    handle
-                        .queue_follow_up(
-                            "fu-2".into(),
-                            "Inspect".into(),
-                            vec![t2code_harness::PromptImage {
-                                mime_type: "image/png".into(),
-                                data: b"png".to_vec().into(),
-                            }],
-                        )
-                        .unwrap();
-                }
-            }
-            if let RunEvent::FollowUpAccepted { id, text } = &event {
-                assert_eq!(id, &format!("fu-{replies}"));
-                assert_eq!(
-                    text,
-                    if replies == 1 {
-                        "One more thing"
-                    } else {
-                        "Inspect"
-                    }
-                );
-            }
             if let RunEvent::ApprovalRequired(request) = &event {
                 assert_eq!(request.description, "$ cargo test");
                 handle
@@ -1612,38 +1682,15 @@ mod tests {
                             if change.kind == FileChangeKind::Modified && change.diff == "-old\n+new"
                     )
         )));
-        assert_eq!(replies, 3);
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, RunEvent::FollowUpAccepted { .. }))
-                .count(),
-            2
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, RunEvent::FollowUpRejected { .. }))
-        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::FollowUpRejected { id, error: HarnessError::Other(_) } if id == "fu-1"
+        )));
         assert!(matches!(
             events.last(),
             Some(RunEvent::Finished(RunOutcome::Succeeded))
         ));
-        assert_eq!(state.permission_outcomes.lock().unwrap().len(), 3);
-        let prompts = state.prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 3);
-        assert!(
-            prompts
-                .iter()
-                .all(|req| req.session_id.to_string() == "sess-1")
-        );
-        assert!(
-            matches!(prompts[1].prompt.as_slice(), [ContentBlock::Text(text)] if text.text == "One more thing")
-        );
-        assert!(
-            matches!(prompts[2].prompt.as_slice(), [ContentBlock::Text(text), ContentBlock::Image(image)]
-            if text.text == "Inspect" && image.data == "cG5n" && image.mime_type == "image/png")
-        );
+        assert_eq!(state.permission_outcomes.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1797,7 +1844,7 @@ mod tests {
             Some(RunOutcome::Failed(HarnessError::Other(message)))
                 if message.contains("does not support image inputs")
         ));
-        assert!(state.prompts.lock().unwrap().is_empty());
+        assert_eq!(state.prompt_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1831,7 +1878,7 @@ mod tests {
         }
 
         assert_eq!(finished, Some(RunOutcome::Succeeded));
-        assert_eq!(state.prompts.lock().unwrap().len(), 1);
+        assert_eq!(state.prompt_count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2109,7 +2156,7 @@ mod tests {
         }
         assert_eq!(second_finished, Some(RunOutcome::Succeeded));
         assert_eq!(state.connection_count.load(Ordering::SeqCst), 1);
-        assert_eq!(state.prompts.lock().unwrap().len(), 2);
+        assert_eq!(state.prompt_count.load(Ordering::SeqCst), 2);
 
         session.close().await;
         assert_eq!(

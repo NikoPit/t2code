@@ -7,7 +7,6 @@ pub mod test_support;
 pub use error::HarnessError;
 
 use std::{
-    collections::VecDeque,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -314,15 +313,6 @@ pub enum SessionCommand {
 
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Default)]
-pub enum FollowUpMode {
-    Disabled,
-    #[default]
-    Immediate,
-    /// Dispatch one follow-up after each successful turn.
-    Queued,
-}
-
 /// Persistent handle to an open thread session.
 ///
 /// A single `SessionHandle` spans multiple prompt turns and receives post-turn
@@ -333,8 +323,7 @@ pub struct SessionHandle {
     events: mpsc::Receiver<RunEvent>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     shutdown: CancellationToken,
-    follow_up_mode: FollowUpMode,
-    queued: VecDeque<FollowUpRequest>,
+    supports_follow_ups: bool,
 }
 
 impl SessionHandle {
@@ -348,38 +337,19 @@ impl SessionHandle {
             events,
             commands,
             shutdown,
-            follow_up_mode: FollowUpMode::default(),
-            queued: VecDeque::new(),
+            supports_follow_ups: true,
         }
     }
 
-    /// Configures when the backend receives follow-up commands.
+    /// Configures whether [`Self::queue_follow_up`] accepts follow-up messages.
     #[must_use]
-    pub fn with_follow_ups(mut self, mode: FollowUpMode) -> Self {
-        self.follow_up_mode = mode;
+    pub fn with_follow_ups(mut self, enabled: bool) -> Self {
+        self.supports_follow_ups = enabled;
         self
     }
 
     pub async fn next_event(&mut self) -> Option<RunEvent> {
-        loop {
-            let event = self.events.recv().await;
-            if matches!(event, Some(RunEvent::Finished(RunOutcome::Succeeded)))
-                && let Some(next) = self.queued.pop_front()
-            {
-                // Keep the UI in the active turn until the queue drains.
-                if self.commands.send(SessionCommand::FollowUp(next)).is_err() {
-                    self.queued.clear();
-                    return Some(RunEvent::Finished(RunOutcome::Failed(
-                        HarnessError::Disconnected,
-                    )));
-                }
-                continue;
-            }
-            if matches!(event, Some(RunEvent::Finished(_)) | None) {
-                self.queued.clear();
-            }
-            return event;
-        }
+        self.events.recv().await
     }
 
     /// Sends a prompt turn to this session and waits for the backend to accept it.
@@ -394,33 +364,27 @@ impl SessionHandle {
     }
 
     /// Requests cancellation without closing the session. Returns whether the command was sent.
-    pub fn cancel_turn(&mut self) -> bool {
-        self.queued.clear();
+    pub fn cancel_turn(&self) -> bool {
         self.commands.send(SessionCommand::CancelTurn).is_ok()
     }
 
     /// Queues a tracked follow-up without waiting for the backend response.
     pub fn queue_follow_up(
-        &mut self,
+        &self,
         id: String,
         text: String,
         images: Vec<PromptImage>,
     ) -> Result<()> {
-        let request = FollowUpRequest { id, text, images };
-        match self.follow_up_mode {
-            FollowUpMode::Disabled => anyhow::bail!("follow-up messages are not supported"),
-            FollowUpMode::Immediate => self
-                .commands
-                .send(SessionCommand::FollowUp(request))
-                .map_err(|_| anyhow::anyhow!("the session has already ended")),
-            FollowUpMode::Queued => {
-                if self.commands.is_closed() {
-                    anyhow::bail!("the session has already ended");
-                }
-                self.queued.push_back(request);
-                Ok(())
-            }
+        if !self.supports_follow_ups {
+            anyhow::bail!("follow-up messages are not supported");
         }
+        self.commands
+            .send(SessionCommand::FollowUp(FollowUpRequest {
+                id,
+                text,
+                images,
+            }))
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 
     /// Responds to an approval request from either the active turn or a background task.
@@ -578,75 +542,6 @@ impl HarnessSet for HarnessRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn follow_up_queued_after_backend_completion_runs_before_finished_is_observed() {
-        let (events, rx) = mpsc::channel(2);
-        let (tx, mut commands) = mpsc::unbounded_channel();
-        let mut session = SessionHandle::new(rx, tx, CancellationToken::new())
-            .with_follow_ups(FollowUpMode::Queued);
-        events
-            .send(RunEvent::Finished(RunOutcome::Succeeded))
-            .await
-            .unwrap();
-        session
-            .queue_follow_up("id".into(), "next".into(), vec![])
-            .unwrap();
-        assert!(commands.try_recv().is_err());
-        events
-            .send(RunEvent::Status(AgentStatus::Starting))
-            .await
-            .unwrap();
-        assert!(matches!(
-            session.next_event().await,
-            Some(RunEvent::Status(AgentStatus::Starting))
-        ));
-        assert!(
-            matches!(commands.try_recv(), Ok(SessionCommand::FollowUp(request)) if request.text == "next")
-        );
-    }
-
-    #[tokio::test]
-    async fn stopped_turns_do_not_send_queued_follow_ups_on_later_success() {
-        for outcome in [
-            RunOutcome::Cancelled,
-            RunOutcome::Failed(HarnessError::Disconnected),
-            RunOutcome::Succeeded,
-        ] {
-            let (events, rx) = mpsc::channel(2);
-            let (tx, mut commands) = mpsc::unbounded_channel();
-            let mut session = SessionHandle::new(rx, tx, CancellationToken::new())
-                .with_follow_ups(FollowUpMode::Queued);
-            session
-                .queue_follow_up("id".into(), "next".into(), vec![])
-                .unwrap();
-            events
-                .send(RunEvent::Finished(outcome.clone()))
-                .await
-                .unwrap();
-            if outcome == RunOutcome::Succeeded {
-                // Cancellation raced with a successful response already in the channel.
-                assert!(session.cancel_turn());
-                assert!(matches!(
-                    commands.try_recv(),
-                    Ok(SessionCommand::CancelTurn)
-                ));
-            }
-            events
-                .send(RunEvent::Finished(RunOutcome::Succeeded))
-                .await
-                .unwrap();
-            drop(events);
-            assert!(
-                matches!(session.next_event().await, Some(RunEvent::Finished(actual)) if actual == outcome)
-            );
-            assert!(matches!(
-                session.next_event().await,
-                Some(RunEvent::Finished(RunOutcome::Succeeded))
-            ));
-            assert!(commands.try_recv().is_err());
-        }
-    }
 
     struct StubHarness {
         id: &'static str,
