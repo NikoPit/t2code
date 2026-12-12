@@ -408,10 +408,14 @@ impl ThreadSession {
         Ok(())
     }
 
+    pub(super) fn has_blocking_elicitation(&self) -> bool {
+        self.elicitations.iter().any(|request| request.blocks_turn)
+    }
+
     fn sync_waiting_status(&mut self) {
         if !self.approvals.is_empty() {
             self.status = Some(AgentStatus::WaitingForApproval);
-        } else if !self.elicitations.is_empty() {
+        } else if self.has_blocking_elicitation() {
             self.status = Some(AgentStatus::WaitingForInput);
         } else if self.has_active_turn() {
             self.status = Some(AgentStatus::Working);

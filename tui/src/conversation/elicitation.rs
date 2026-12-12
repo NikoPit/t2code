@@ -1028,6 +1028,7 @@ mod tests {
     fn sample_form_request() -> ElicitationRequest {
         ElicitationRequest {
             id: "q-1".to_owned(),
+            blocks_turn: true,
             message: "Choose how to configure the deployment".to_owned(),
             mode: ElicitationMode::Form(ElicitationForm {
                 custom_answers: Default::default(),
@@ -1345,6 +1346,7 @@ mod tests {
     fn validates_constraints_before_submitting() {
         let request = ElicitationRequest {
             id: "q-2".to_owned(),
+            blocks_turn: true,
             message: "Contact".to_owned(),
             mode: ElicitationMode::Form(ElicitationForm {
                 custom_answers: Default::default(),
@@ -1399,6 +1401,7 @@ mod tests {
     fn handles_url_elicitation_actions_and_renders_cleanly() {
         let request = ElicitationRequest {
             id: "q-url".to_owned(),
+            blocks_turn: true,
             message: "Sign in to GitHub to continue".to_owned(),
             mode: ElicitationMode::Url(ElicitationUrl {
                 elicitation_id: "elicit-1".to_owned(),

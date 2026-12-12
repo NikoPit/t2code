@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 pub struct ElicitationRequest {
     pub id: String,
     pub message: String,
+    /// Whether the agent pauses its work until this request is answered.
+    pub blocks_turn: bool,
     pub mode: ElicitationMode,
 }
 

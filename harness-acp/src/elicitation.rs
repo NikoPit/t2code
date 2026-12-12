@@ -34,6 +34,14 @@ pub(crate) fn from_acp_request(
     Some(ElicitationRequest {
         id,
         message: request.message.clone(),
+        // codex-acp tags requests that stay open while the agent keeps working.
+        blocks_turn: request
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("codex"))
+            .and_then(|codex| codex.get("delivery"))
+            .and_then(serde_json::Value::as_str)
+            != Some("async"),
         mode,
     })
 }
@@ -315,6 +323,21 @@ mod tests {
         );
 
         let converted = from_acp_request("1".to_owned(), &request).expect("form converts");
+        assert!(converted.blocks_turn);
+        let mut async_request = request.clone();
+        async_request.meta = Some(
+            [(
+                "codex".to_owned(),
+                serde_json::json!({ "delivery": "async" }),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(
+            !from_acp_request("async".to_owned(), &async_request)
+                .unwrap()
+                .blocks_turn
+        );
         assert_eq!(converted.id, "1");
         assert_eq!(converted.message, "Provide deployment parameters");
         let ElicitationMode::Form(form) = converted.mode else {
