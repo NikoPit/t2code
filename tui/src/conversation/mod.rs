@@ -1,12 +1,12 @@
 use std::{collections::HashMap, path::Path, rc::Rc};
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Margin, Rect},
+    layout::{Constraint, Direction, Layout, Margin, Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
-use ratatui_image::{Image, protocol::Protocol};
+use ratatui_image::{Image, Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{CursorMove, TextArea};
 use t2code_app::conversation::{SessionId, ThreadSession, TranscriptContent};
 use t2code_harness::{AgentStatus, HarnessThread, ModelSettings, PromptImage, TranscriptMessageId};
@@ -24,6 +24,7 @@ use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
 pub(super) struct ConversationLocation<'a> {
     pub working_dir: &'a Path,
+    pub display_dir: &'a Path,
     pub in_worktree: bool,
 }
 
@@ -56,6 +57,50 @@ struct RenderedEntry {
     content_starts: Vec<usize>,
     source_ranges: Vec<Option<std::ops::Range<usize>>>,
     source_text: String,
+    images: Vec<MarkdownPreview>,
+}
+
+#[derive(Clone)]
+struct MarkdownPreview {
+    row: usize,
+    url: String,
+    protocol: Rc<Protocol>,
+}
+
+fn markdown_preview(picker: &Picker, dir: &Path, url: &str, size: Size) -> Option<Rc<Protocol>> {
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    if size.width == 0
+        || size.height == 0
+        || path.contains(':')
+        || path.starts_with("//")
+        || path.starts_with(r"\\")
+        || (url.starts_with("file://") && !Path::new(path).is_absolute())
+    {
+        return None;
+    }
+    let path = dir.join(path);
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    if !matches!(
+        reader.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+    ) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    picker
+        .new_protocol(image, size, Resize::Fit(None))
+        .ok()
+        .map(Rc::new)
 }
 
 struct RenderedTranscript {
@@ -68,7 +113,7 @@ struct RenderedTranscript {
 
 #[derive(Default)]
 struct TranscriptRenderCache {
-    key: Option<(u16, bool, bool)>,
+    key: Option<(u16, u16, bool, bool)>,
     transcript_len: usize,
     extra_lines: usize,
     dirty: bool,
@@ -120,12 +165,16 @@ impl ConversationView {
         conversation: &ThreadSession,
         session_id: SessionId,
         location: ConversationLocation<'_>,
+        picker: Option<&Picker>,
         spinner_frame: usize,
         harness_name: &str,
         model_settings: &ModelSettings,
         model_display_name: Option<&str>,
     ) {
-        self.working_dir = location.working_dir.to_path_buf();
+        if self.working_dir != location.working_dir {
+            self.working_dir = location.working_dir.to_path_buf();
+            self.transcript_cache.key = None;
+        }
         let approval = conversation
             .approvals
             .front()
@@ -162,7 +211,14 @@ impl ConversationView {
             ])
             .split(frame.area());
 
-        self.draw_transcript(frame, areas[0], conversation, session_id, spinner_frame);
+        self.draw_transcript(
+            frame,
+            areas[0],
+            conversation,
+            session_id,
+            spinner_frame,
+            picker,
+        );
         if pending_height > 0 {
             frame.render_widget(
                 Paragraph::new(pending_lines).wrap(Wrap { trim: false }),
@@ -286,7 +342,7 @@ impl ConversationView {
         draw_footer(
             frame,
             areas[3],
-            location.working_dir,
+            location.display_dir,
             conversation.current_thread.as_ref(),
             harness_name,
             location.in_worktree,
@@ -308,14 +364,20 @@ impl ConversationView {
         conversation: &ThreadSession,
         session_id: SessionId,
         spinner_frame: usize,
+        picker: Option<&Picker>,
     ) {
         let empty_previews = HashMap::new();
         let image_previews = self
             .sent_image_previews
             .get(&session_id)
             .unwrap_or(&empty_previews);
+        let preview_size = Size::new(
+            area.width.saturating_sub(4).min(72),
+            area.height.saturating_sub(4).min(14),
+        );
         let key = (
             area.width,
+            preview_size.height,
             self.full_activity_details,
             self.expanded_activity_groups,
         );
@@ -342,6 +404,7 @@ impl ConversationView {
                 self.full_activity_details,
                 self.expanded_activity_groups,
                 image_previews,
+                |url| markdown_preview(picker?, &self.working_dir, url, preview_size),
                 if self.transcript_cache.key == Some(key) {
                     &self.transcript_cache.entries
                 } else {
@@ -398,7 +461,6 @@ impl ConversationView {
         {
             visible_lines.push(status_line);
         }
-        let image_rows = transcript_image_rows(&self.transcript_cache.entries, image_previews);
 
         if let Some((hover_x, hover_y)) = self.hover_position
             && area.contains((hover_x, hover_y).into())
@@ -415,15 +477,30 @@ impl ConversationView {
             frame.render_widget(Paragraph::new(Text::from(visible_lines)), area);
         }
         self.selection.highlight(frame);
-        let image_previews = self
-            .sent_image_previews
-            .get(&session_id)
-            .unwrap_or(&empty_previews);
-        for (row, entry_id) in image_rows {
-            if row < scroll || row >= scroll + usize::from(area.height) {
+        let mut entry_row = 0;
+        for entry in &self.transcript_cache.entries {
+            let row = entry_row;
+            entry_row += entry.lines.len();
+            let visible = scroll..scroll + usize::from(area.height);
+            for image in &entry.images {
+                let top = row + image.row;
+                if visible.contains(&top) {
+                    let y = area.y + (top - scroll) as u16;
+                    draw_image_previews(
+                        frame,
+                        [image.protocol.as_ref()],
+                        area.x.saturating_add(2),
+                        y,
+                        area.right(),
+                        area.bottom().saturating_sub(y),
+                        |_, _| {},
+                    );
+                }
+            }
+            if !visible.contains(&row) {
                 continue;
             }
-            let Some(previews) = image_previews.get(&entry_id) else {
+            let Some(previews) = image_previews.get(&entry.entry.id) else {
                 continue;
             };
             let y = area.y + (row - scroll) as u16;
@@ -594,6 +671,7 @@ fn render_transcript(
     full_activity_details: bool,
     expanded_activity_groups: bool,
     image_previews: &HashMap<TranscriptMessageId, Vec<Protocol>>,
+    mut load_image: impl FnMut(&str) -> Option<Rc<Protocol>>,
     cached: &[RenderedEntry],
 ) -> RenderedTranscript {
     let mut lines = Vec::new();
@@ -636,6 +714,7 @@ fn render_transcript(
                     content_starts: content_starts[group_start..].to_vec(),
                     source_ranges: vec![None],
                     source_text: String::new(),
+                    images: Vec::new(),
                 });
                 for activity_entry in &conversation.transcript[index..end] {
                     let TranscriptContent::Activity(activity) = &activity_entry.content else {
@@ -654,6 +733,7 @@ fn render_transcript(
                         content_starts: content_starts[activity_start..].to_vec(),
                         source_ranges: source_ranges[activity_start..].to_vec(),
                         source_text: String::new(),
+                        images: Vec::new(),
                     });
                 }
             } else {
@@ -666,6 +746,7 @@ fn render_transcript(
                     content_starts: content_starts[group_start..].to_vec(),
                     source_ranges: source_ranges[group_start..].to_vec(),
                     source_text: String::new(),
+                    images: Vec::new(),
                 });
             }
             index = end;
@@ -721,20 +802,40 @@ fn render_transcript(
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             TranscriptContent::Assistant { text } => {
-                let (rendered, local_ranges, logical_text) =
-                    super::markdown::render(text, width, Style::default().fg(Color::White));
+                let super::markdown::RenderedMarkdown {
+                    lines: rendered,
+                    source_ranges: local_ranges,
+                    logical_text,
+                    images: destinations,
+                } = super::markdown::render(text, width, Style::default().fg(Color::White));
                 if !source_text.is_empty() {
                     source_text.push_str("\n\n");
                 }
                 let source_base = source_text.len();
                 source_text.push_str(&logical_text);
-                lines.extend(rendered);
+                let previous = cached.iter().find(|old| old.entry.id == entry.id);
+                let mut images = Vec::new();
+                let mut destinations = destinations.into_iter().peekable();
+                for (index, (line, range)) in rendered.into_iter().zip(local_ranges).enumerate() {
+                    lines.push(line);
+                    source_ranges.push(Some(source_base + range.start..source_base + range.end));
+                    while let Some((_, url)) = destinations.next_if(|(row, _)| *row == index + 1) {
+                        let protocol = previous
+                            .and_then(|old| old.images.iter().find(|image| image.url == url))
+                            .map(|image| Rc::clone(&image.protocol))
+                            .or_else(|| load_image(&url));
+                        let Some(protocol) = protocol else { continue };
+                        let height = usize::from(protocol.size().height) + 2;
+                        images.push(MarkdownPreview {
+                            row: lines.len() - start,
+                            url,
+                            protocol,
+                        });
+                        lines.resize(lines.len() + height, Line::default());
+                        source_ranges.resize(lines.len(), None);
+                    }
+                }
                 content_starts.resize(lines.len(), 2);
-                source_ranges.extend(
-                    local_ranges
-                        .iter()
-                        .map(|range| Some(source_base + range.start..source_base + range.end)),
-                );
                 lines.push(Line::default());
                 content_starts.push(0);
                 source_ranges.push(None);
@@ -751,6 +852,7 @@ fn render_transcript(
                         })
                         .collect(),
                     source_text: logical_text,
+                    images,
                 });
                 index += 1;
                 continue;
@@ -826,6 +928,7 @@ fn render_transcript(
             content_starts: content_starts[start..].to_vec(),
             source_ranges: source_ranges[start..].to_vec(),
             source_text: String::new(),
+            images: Vec::new(),
         });
         index += 1;
     }
@@ -851,21 +954,6 @@ fn live_status_line(status: &AgentStatus, spinner_frame: usize) -> Line<'static>
     } else {
         Line::from(Span::styled(status.text().to_owned(), text_style))
     }
-}
-
-fn transcript_image_rows(
-    entries: &[RenderedEntry],
-    image_previews: &HashMap<TranscriptMessageId, Vec<Protocol>>,
-) -> Vec<(usize, TranscriptMessageId)> {
-    let mut row = 0;
-    let mut image_rows = Vec::new();
-    for rendered in entries {
-        if image_previews.contains_key(&rendered.entry.id) {
-            image_rows.push((row, rendered.entry.id.clone()));
-        }
-        row += rendered.lines.len();
-    }
-    image_rows
 }
 
 fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
@@ -1029,6 +1117,83 @@ mod tests {
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn markdown_images_render_below_captions_and_survive_streaming_updates() {
+        use ratatui_image::picker::ProtocolType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = image::RgbImage::from_pixel(32, 32, image::Rgb([255, 0, 0]));
+        pixels.save(dir.path().join("plot.png")).unwrap();
+        let photo = dir.path().join("photo.jpg");
+        pixels.save(&photo).unwrap();
+
+        let mut ui = conversation_ui();
+        let session = focused_session_mut(&mut ui.app).unwrap();
+        session.current_thread.as_mut().unwrap().working_dir = Some(dir.path().to_owned());
+        session.transcript.push(TranscriptEntry {
+            id: "answer".into(),
+            content: TranscriptContent::Assistant {
+                text: format!(
+                    "![Plot](plot.png)\n\n![Photo](file://{})\n\nAfter",
+                    photo.display()
+                ),
+            },
+        });
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Iterm2);
+        ui.image_picker = Some(picker);
+        let mut terminal = Terminal::new(TestBackend::new(60, 32)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..32)
+            .filter(|&y| buffer[(3, y)].symbol().contains("]1337;File=inline=1;"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2);
+        let row_text = |y| (0..60).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        assert!(row_text(rows[0] - 2).contains("[img] Plot"));
+        assert!(row_text(rows[1] - 2).contains("[img] Photo"));
+        assert!((rows[1] + 1..32).any(|y| row_text(y).contains("After")));
+
+        let entry = &ui.conversation.transcript_cache.entries[0];
+        assert_eq!(entry.source_text, "[img] Plot\n\n[img] Photo\n\nAfter");
+        let preview = Rc::clone(&entry.images[0].protocol);
+        let session = focused_session_mut(&mut ui.app).unwrap();
+        let TranscriptContent::Assistant { text } = &mut session.transcript[0].content else {
+            unreachable!()
+        };
+        text.push_str(" streaming");
+        ui.conversation.invalidate_transcript_cache();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let entry = &ui.conversation.transcript_cache.entries[0];
+        assert!(entry.source_text.ends_with("After streaming"));
+        assert!(Rc::ptr_eq(&preview, &entry.images[0].protocol));
+    }
+
+    #[test]
+    fn unavailable_markdown_images_keep_the_text_layout() {
+        let mut ui = conversation_ui();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.png"), b"invalid").unwrap();
+        let session = focused_session_mut(&mut ui.app).unwrap();
+        session.current_thread.as_mut().unwrap().working_dir = Some(dir.path().to_owned());
+        session.transcript.push(TranscriptEntry {
+            id: "answer".into(),
+            content: TranscriptContent::Assistant {
+                text: "![Bad](bad.png) ![Missing](absent.png) ![Remote](https://example.com/test.png)\n\nAfter".to_owned(),
+            },
+        });
+        ui.image_picker = Some(Picker::halfblocks());
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let entry = &ui.conversation.transcript_cache.entries[0];
+        assert!(entry.images.is_empty());
+        assert_eq!(
+            entry.lines[0].to_string(),
+            "• [img] Bad [img] Missing [img] Remote"
+        );
+        assert_eq!(entry.lines[2].to_string(), "  After");
+    }
 
     #[test]
     fn saved_user_images_render_above_their_message_after_reopening() {
@@ -1244,15 +1409,16 @@ mod tests {
                 content: TranscriptContent::Activity(command_activity("cargo test")),
             });
         let session = ui.app.conversation().focused_session().unwrap();
-        let collapsed = render_transcript(session, 80, false, false, &HashMap::new(), &[])
-            .lines
-            .iter()
-            .map(ToString::to_string)
-            .collect::<String>();
+        let collapsed =
+            render_transcript(session, 80, false, false, &HashMap::new(), |_| None, &[])
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<String>();
         assert!(collapsed.contains("▸ 1 action (Ctrl+Shift+T to expand)"));
         assert!(!collapsed.contains("cargo test"));
 
-        let expanded = render_transcript(session, 80, false, true, &HashMap::new(), &[])
+        let expanded = render_transcript(session, 80, false, true, &HashMap::new(), |_| None, &[])
             .lines
             .iter()
             .map(ToString::to_string)
@@ -1279,6 +1445,7 @@ mod tests {
             false,
             true,
             &HashMap::new(),
+            |_| None,
             &[],
         );
         assert_eq!(rendered.content_starts[0], 2);
@@ -1313,8 +1480,9 @@ mod tests {
     fn commands_and_markdown_code_use_the_default_theme() {
         let command = "printf 'hello'";
         let activity = render_activity(&command_activity(command), 80, false);
-        let (markdown, _, _) =
-            crate::markdown::render(&format!("```sh\n{command}\n```"), 80, Style::default());
+        let crate::markdown::RenderedMarkdown {
+            lines: markdown, ..
+        } = crate::markdown::render(&format!("```sh\n{command}\n```"), 80, Style::default());
         for lines in [activity, markdown] {
             let string = lines
                 .iter()

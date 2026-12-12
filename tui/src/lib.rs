@@ -349,7 +349,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
                 })
                 .unwrap_or("Unknown");
             let location = ConversationLocation {
-                working_dir: worktree_source.as_deref().unwrap_or(working_dir),
+                working_dir,
+                display_dir: worktree_source.as_deref().unwrap_or(working_dir),
                 in_worktree: worktree_source.is_some(),
             };
             let model_display_name = ui
@@ -363,6 +364,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
                 conversation,
                 ui.app.conversation().focused_id().expect("thread is open"),
                 location,
+                ui.image_picker.as_ref(),
                 ui.spinner_frame,
                 harness_name,
                 ui.app.focused_model_settings(),

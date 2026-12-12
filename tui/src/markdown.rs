@@ -58,37 +58,82 @@ fn parse_options() -> ParseOptions {
     parse_opts
 }
 
-fn render_markdown<'a>(text: &'a str, width: u16) -> Text<'a> {
+fn render_markdown<'a>(text: &'a str, width: u16, destinations: &mut Vec<String>) -> Text<'a> {
     let options = Options::new(CodexStyle).table_width(width.saturating_sub(2));
     let mut link_depth = 0usize;
-    let events = Parser::new_ext(text, parse_options()).map(|event| match event {
-        Event::Start(tag @ Tag::Link { .. }) => {
-            link_depth += 1;
-            Event::Start(tag)
-        }
-        Event::End(TagEnd::Link) => {
-            link_depth = link_depth.saturating_sub(1);
-            // Pop link inline style without emitting ` (destination)`.
-            Event::End(TagEnd::Emphasis)
-        }
-        Event::Code(code) if link_depth > 0 => Event::Text(code),
-        other => other,
+    let mut in_table = false;
+    let mut image_depth = 0;
+    let events = Parser::new_ext(text, parse_options()).flat_map(|event| {
+        let mut anchor = None;
+        let event = match event {
+            Event::Start(Tag::Table(_)) => {
+                in_table = true;
+                event
+            }
+            Event::End(TagEnd::Table) => {
+                in_table = false;
+                event
+            }
+            Event::Start(Tag::Image { ref dest_url, .. }) => {
+                if image_depth == 0 && !in_table {
+                    destinations.push(dest_url.to_string());
+                }
+                image_depth += 1;
+                event
+            }
+            Event::End(TagEnd::Image) => {
+                // Carry the destination through the text renderer beside its caption.
+                // Tables must retain their measured cell widths and row boundaries.
+                image_depth -= 1;
+                if image_depth == 0 && !in_table {
+                    anchor = Some(Event::Text("\0".into()));
+                }
+                event
+            }
+            Event::Start(tag @ Tag::Link { .. }) => {
+                link_depth += 1;
+                Event::Start(tag)
+            }
+            Event::End(TagEnd::Link) => {
+                link_depth = link_depth.saturating_sub(1);
+                // Pop link inline style without emitting ` (destination)`.
+                Event::End(TagEnd::Emphasis)
+            }
+            Event::Code(code) if link_depth > 0 => Event::Text(code),
+            other => other,
+        };
+        std::iter::once(event).chain(anchor)
     });
     options.render_events(events)
 }
 
-pub(crate) fn render(
-    text: &str,
-    width: u16,
-    marker_style: Style,
-) -> (Vec<Line<'static>>, Vec<Range<usize>>, String) {
-    let text = strip_ansi_escapes::strip_str(text);
-    let markdown = render_markdown(&text, width);
-    let mut lines = Vec::new();
-    let mut source_ranges = Vec::new();
-    let mut logical_text = String::new();
+#[derive(Default)]
+pub(crate) struct RenderedMarkdown {
+    pub lines: Vec<Line<'static>>,
+    pub source_ranges: Vec<Range<usize>>,
+    pub logical_text: String,
+    /// Each preview follows the wrapped lines of its caption.
+    pub images: Vec<(usize, String)>,
+}
 
-    for (line_index, source_line) in markdown.lines.into_iter().enumerate() {
+pub(crate) fn render(text: &str, width: u16, marker_style: Style) -> RenderedMarkdown {
+    let mut text = strip_ansi_escapes::strip_str(text);
+    text.retain(|ch| ch != '\0');
+    let mut destinations = Vec::new();
+    let markdown = render_markdown(&text, width, &mut destinations);
+    let mut destinations = destinations.into_iter();
+    let mut rendered = RenderedMarkdown::default();
+    let RenderedMarkdown {
+        lines,
+        source_ranges,
+        logical_text,
+        images,
+    } = &mut rendered;
+
+    for (line_index, mut source_line) in markdown.lines.into_iter().enumerate() {
+        let span_count = source_line.spans.len();
+        source_line.spans.retain(|span| span.content != "\0");
+        let image_count = span_count - source_line.spans.len();
         if line_index > 0 {
             logical_text.push('\n');
         }
@@ -114,9 +159,15 @@ pub(crate) fn render(
             source_cursor = end;
         }
         lines.extend(wrapped);
+        images.extend(
+            destinations
+                .by_ref()
+                .take(image_count)
+                .map(|url| (lines.len(), url)),
+        );
     }
 
-    (lines, source_ranges, logical_text)
+    rendered
 }
 
 pub(crate) fn link_at(
@@ -233,6 +284,7 @@ pub(crate) fn link_at(
 
 #[cfg(test)]
 mod tests {
+    use super::RenderedMarkdown;
     use ratatui::{
         style::{Color, Modifier, Style},
         text::Line,
@@ -240,8 +292,33 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn previews_follow_wrapped_captions_and_ignore_code_and_tables() {
+        let source = "![a long caption][ref] ![b](b.jpg)\n\nAfter\n\n`![code](c.png)`\n\n| Picture |\n| --- |\n| ![d](d.png) |\n\n[ref]: a.png";
+        let rendered = super::render(source, 18, Style::default());
+        let after = rendered
+            .lines
+            .iter()
+            .position(|line| line.to_string().contains("After"))
+            .unwrap();
+        assert!(after > 2);
+        assert_eq!(
+            rendered.images,
+            [
+                (after - 1, "a.png".to_owned()),
+                (after - 1, "b.jpg".to_owned())
+            ]
+        );
+        assert!(
+            rendered
+                .logical_text
+                .starts_with("[img] a long caption [img] b\n\nAfter")
+        );
+        assert!(!rendered.logical_text.contains('\0'));
+    }
+
+    #[test]
     fn renders_markdown_styles_lists_and_hanging_indentation() {
-        let (lines, _, _) = super::render(
+        let RenderedMarkdown { lines, .. } = super::render(
             "**Bold** and *italic* with `code`\n\n- first item\n- second item",
             14,
             ratatui::style::Style::default(),
@@ -291,7 +368,7 @@ mod tests {
             ("##### Heading", Modifier::ITALIC),
             ("###### Heading", Modifier::ITALIC),
         ] {
-            let (lines, _, _) = super::render(source, 80, Style::default());
+            let RenderedMarkdown { lines, .. } = super::render(source, 80, Style::default());
             assert_eq!(lines.len(), 1);
             assert_eq!(lines[0].to_string(), "• Heading");
             assert_eq!(lines[0].style.add_modifier, modifiers);
@@ -301,7 +378,11 @@ mod tests {
 
     #[test]
     fn inline_code_and_links_use_accent_colors_without_backgrounds() {
-        let (lines, _, logical_text) = super::render(
+        let RenderedMarkdown {
+            lines,
+            logical_text,
+            ..
+        } = super::render(
             "`code` and [docs](https://example.com)",
             80,
             Style::default(),
@@ -328,7 +409,11 @@ mod tests {
 
     #[test]
     fn links_render_only_their_label_and_preserve_surrounding_styles() {
-        let (lines, _, logical_text) = super::render(
+        let RenderedMarkdown {
+            lines,
+            logical_text,
+            ..
+        } = super::render(
             "See [foo](bar), [**bold**](https://example.com), [`src/lib.rs`](file:///src/lib.rs), and <https://example.org>.",
             120,
             Style::default(),
@@ -366,7 +451,7 @@ mod tests {
 
     #[test]
     fn links_in_tables_measure_only_the_label_width() {
-        let (lines, _, _) = super::render(
+        let RenderedMarkdown { lines, .. } = super::render(
             "| File | Note |\n| --- | --- |\n| [foo](https://example.com/a/very/long/path) | ok |",
             40,
             Style::default(),
@@ -382,7 +467,7 @@ mod tests {
     #[test]
     fn link_at_returns_the_url_for_rendered_link_labels() {
         let source = "[docs](https://example.com) and [`src/main.rs`](file:///src/main.rs)";
-        let (lines, _, _) = super::render(source, 80, Style::default());
+        let RenderedMarkdown { lines, .. } = super::render(source, 80, Style::default());
         let line = &lines[0];
         assert_eq!(line.to_string(), "• docs and src/main.rs");
 
@@ -454,7 +539,7 @@ mod tests {
 
     #[test]
     fn fenced_code_is_highlighted_without_fences_or_solid_backgrounds() {
-        let (lines, _, _) = super::render(
+        let RenderedMarkdown { lines, .. } = super::render(
             "```rust\nfn main() {\n    println!(\"hello\");\n}\n```",
             80,
             Style::default(),
@@ -477,7 +562,8 @@ mod tests {
 
     #[test]
     fn wrapping_keeps_inline_styles_and_only_one_assistant_marker() {
-        let (lines, _, _) = super::render("**abcdefghijklmno**", 10, Style::default());
+        let RenderedMarkdown { lines, .. } =
+            super::render("**abcdefghijklmno**", 10, Style::default());
         assert_eq!(
             lines.iter().map(Line::to_string).collect::<Vec<_>>(),
             ["• abcdefgh", "  ijklmno"]
@@ -492,7 +578,7 @@ mod tests {
 
     #[test]
     fn tables_reserve_space_for_the_assistant_indent() {
-        let (lines, _, _) = super::render(
+        let RenderedMarkdown { lines, .. } = super::render(
             "| Name | Notes |\n| --- | --- |\n| Widget | A long description that needs wrapping |",
             32,
             Style::default(),
