@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -200,6 +200,16 @@ impl FormState {
         let field_schema = &form.fields[field_index];
         let field_state = &mut self.fields[field_index];
 
+        let numbered_option = match key {
+            KeyEvent {
+                code: KeyCode::Char(digit @ '1'..='9'),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Press,
+                ..
+            } => Some((digit as u8 - b'1') as usize),
+            _ => None,
+        };
+
         match field_state {
             FieldState::SingleSelect { cursor, selected } => {
                 let option_count = match &field_schema.kind {
@@ -223,7 +233,10 @@ impl FormState {
                             self.error = None;
                         }
                     }
-                    KeyCode::Enter => {
+                    KeyCode::Enter | KeyCode::Char('1'..='9') => {
+                        if key.code != KeyCode::Enter {
+                            *cursor = numbered_option.filter(|&index| index < option_count)?;
+                        }
                         if option_count > 0 {
                             *selected = Some(*cursor);
                             self.error = None;
@@ -252,7 +265,10 @@ impl FormState {
                             *cursor = (*cursor + 1) % option_count;
                         }
                     }
-                    KeyCode::Char(' ') => {
+                    KeyCode::Char(' ' | '1'..='9') => {
+                        if key.code != KeyCode::Char(' ') {
+                            *cursor = numbered_option.filter(|&index| index < option_count)?;
+                        }
                         if let Some(slot) = selected.get_mut(*cursor) {
                             *slot = !*slot;
                             self.error = None;
@@ -1282,6 +1298,38 @@ mod tests {
         assert_eq!(
             values.get("dry_run"),
             Some(&ElicitationValue::Boolean(false))
+        );
+    }
+
+    #[test]
+    fn number_keys_choose_single_options_and_toggle_multiple_options() {
+        let request = sample_form_request();
+        let mut state = ElicitationState::for_request(&request);
+
+        for code in ['9', '2', '2'] {
+            assert!(
+                state
+                    .handle_key(&request, key(KeyCode::Char(code)))
+                    .is_none()
+            );
+        }
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
+            state.handle_key(&request, key(KeyCode::Enter))
+        else {
+            panic!("expected a submitted form");
+        };
+        assert_eq!(
+            values.get("env"),
+            Some(&ElicitationValue::String("prod".into()))
+        );
+        assert_eq!(
+            values.get("regions"),
+            Some(&ElicitationValue::StringArray(vec![
+                "us".into(),
+                "eu".into()
+            ]))
         );
     }
 
