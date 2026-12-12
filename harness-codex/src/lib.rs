@@ -1,5 +1,7 @@
 //! Codex harness implemented as a thin wrapper over `t2code-harness-acp`.
 
+mod elicitation;
+
 t2code_harness_acp::define_acp_harness! {
     /// Codex exposed through its Agent Client Protocol (ACP) adapter (`codex-acp`).
     pub struct CodexHarness {
@@ -7,6 +9,10 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Codex",
         default_command: "codex-acp",
         default_args: [],
+        elicitation_hooks: t2code_harness_acp::ElicitationHooks {
+            request_options: elicitation::request_options,
+            reply_text: elicitation::reply_text,
+        },
     }
 }
 

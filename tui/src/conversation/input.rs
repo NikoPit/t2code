@@ -10,7 +10,7 @@ use t2code_app::conversation::TranscriptContent;
 use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage};
 
 use super::super::{Screen, Tui};
-use super::{ConversationView, PendingImage};
+use super::{ConversationView, ElicitationCommand, PendingImage};
 
 pub(super) fn load_clipboard_image(
     picker: Option<Picker>,
@@ -73,6 +73,13 @@ fn prepare_image(
     ))
 }
 
+pub(crate) fn image_preview(picker: &Picker, image: &PromptImage) -> Option<Protocol> {
+    let decoded = image::load_from_memory(&image.data).ok()?;
+    picker
+        .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
+        .ok()
+}
+
 impl Tui {
     pub(crate) fn open_conversation(&mut self) {
         self.app.mark_focused_completion_seen();
@@ -111,12 +118,7 @@ impl Tui {
                 }
                 let protocols = images
                     .iter()
-                    .filter_map(|image| {
-                        let decoded = image::load_from_memory(&image.data).ok()?;
-                        picker
-                            .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
-                            .ok()
-                    })
+                    .filter_map(|image| image_preview(picker, image))
                     .collect::<Vec<_>>();
                 if !protocols.is_empty() {
                     previews.insert(entry_id, protocols);
@@ -165,15 +167,21 @@ impl Tui {
                 }
                 _ => self.conversation.selection.mouse(mouse),
             },
-            Event::Paste(text)
-                if self
+            Event::Paste(text) => {
+                let session = self
                     .app
                     .conversation()
                     .focused_session()
-                    .expect("thread is open")
-                    .approvals
-                    .is_empty() =>
-            {
+                    .expect("thread is open");
+                if !session.approvals.is_empty() {
+                    return;
+                }
+                if let Some(request) = session.elicitations.front().cloned() {
+                    if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
+                        state.handle_paste(&request, &text);
+                    }
+                    return;
+                }
                 if text.is_empty() {
                     self.paste_image(true);
                 } else {
@@ -194,7 +202,18 @@ impl Tui {
             self.conversation.selection.clear();
             return;
         }
+        let session = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open");
+        let has_approval = !session.approvals.is_empty();
+        let has_elicitation = !session.elicitations.is_empty();
         if key.code == KeyCode::Esc {
+            if !has_approval && has_elicitation {
+                self.handle_elicitation_key(key).await;
+                return;
+            }
             if !self.app.cancel_run() && !self.toasts.clear() {
                 self.show_threads();
             }
@@ -220,7 +239,8 @@ impl Tui {
             return;
         }
 
-        if key.code == KeyCode::Left
+        if !has_elicitation
+            && key.code == KeyCode::Left
             && key.modifiers.is_empty()
             && self
                 .conversation
@@ -233,15 +253,13 @@ impl Tui {
             return;
         }
 
-        if !self
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open")
-            .approvals
-            .is_empty()
-        {
+        if has_approval {
             self.handle_approval_key(key).await;
+            return;
+        }
+
+        if has_elicitation {
+            self.handle_elicitation_key(key).await;
             return;
         }
 
@@ -375,6 +393,41 @@ impl Tui {
             if let Err(error) = self.app.respond_to_approval(id, decision).await {
                 self.toasts.error(error.to_string());
             }
+        }
+    }
+
+    async fn handle_elicitation_key(&mut self, key: KeyEvent) {
+        if self.handle_history_scroll_key(key.code) {
+            return;
+        }
+        let Some(request) = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open")
+            .elicitations
+            .front()
+            .cloned()
+        else {
+            return;
+        };
+        let command = self
+            .conversation
+            .sync_elicitation(Some(&request))
+            .and_then(|state| state.handle_key(&request, key));
+        match command {
+            Some(ElicitationCommand::Respond(action)) => {
+                if let Err(error) = self.app.respond_to_elicitation(request.id, action).await {
+                    self.toasts.error(error.to_string());
+                }
+            }
+            Some(ElicitationCommand::OpenUrl(url)) => {
+                let result = open::that(&url).map_err(|error| error.to_string());
+                if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
+                    state.mark_url_opened(result);
+                }
+            }
+            None => {}
         }
     }
 

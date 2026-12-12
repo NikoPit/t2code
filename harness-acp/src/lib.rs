@@ -2,6 +2,7 @@
 
 mod activity;
 mod connection;
+mod elicitation;
 mod error;
 mod macros;
 mod models;
@@ -16,7 +17,7 @@ pub mod __private {
 }
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicU64},
@@ -28,17 +29,18 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            ArchiveSessionRequest, DeleteSessionRequest, InitializeResponse, ListSessionsRequest,
-            LoadSessionRequest, NewSessionRequest, SessionArchiveFilter, SessionId,
-            SessionNotification, SessionOptionsRequest, SessionUpdate,
+            ArchiveSessionRequest, CreateElicitationRequest, DeleteSessionRequest,
+            InitializeResponse, ListSessionsRequest, LoadSessionRequest, NewSessionRequest,
+            SessionArchiveFilter, SessionId, SessionNotification, SessionOptionsRequest,
+            SessionUpdate,
         },
     },
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle,
-    ThreadMessage,
+    ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness, HarnessError,
+    HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle, ThreadMessage,
 };
 use tokio::time::timeout;
 
@@ -129,6 +131,23 @@ pub enum DeleteSessionOutcome {
     Unsupported,
 }
 
+/// Adapter-specific extensions to standard ACP elicitation.
+#[derive(Clone, Copy)]
+pub struct ElicitationHooks {
+    /// Reads adapter metadata, using the decoded request to validate field references.
+    pub request_options: fn(&CreateElicitationRequest, &ElicitationRequest) -> ElicitationOptions,
+    /// Returns the local transcript text for a submitted response, when applicable.
+    pub reply_text: fn(&ElicitationRequest, &ElicitationAction) -> Option<String>,
+}
+
+/// Adapter-specific settings for an incoming elicitation.
+pub struct ElicitationOptions {
+    /// Whether the agent pauses its work until the user answers.
+    pub blocks_turn: bool,
+    /// Maps each choice field to its custom answer configuration.
+    pub custom_answers: BTreeMap<String, ElicitationCustomAnswer>,
+}
+
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
 #[derive(Clone)]
 pub struct AcpHarness {
@@ -136,6 +155,7 @@ pub struct AcpHarness {
     display_name: &'static str,
     config: AcpAgentConfig,
     session_configs: Vec<(String, String)>,
+    elicitation_hooks: Option<ElicitationHooks>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     next_run_id: Arc<AtomicU64>,
@@ -169,12 +189,20 @@ impl AcpHarness {
             display_name: "ACP",
             config,
             session_configs: Vec::new(),
+            elicitation_hooks: None,
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             next_run_id: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             test_transport: None,
         }
+    }
+
+    /// Registers elicitation extensions for this harness's adapter.
+    #[must_use]
+    pub fn with_elicitation_hooks(mut self, hooks: ElicitationHooks) -> Self {
+        self.elicitation_hooks = Some(hooks);
+        self
     }
 
     /// Sets the stable harness identifier used for persisted app state.
@@ -780,6 +808,7 @@ impl Harness for AcpHarness {
         let context = run::SessionContext {
             display_name: self.display_name,
             session_configs: self.session_configs.clone(),
+            elicitation_hooks: self.elicitation_hooks,
             pending_first_turn: Arc::clone(&self.pending_first_turn),
             model_cache: Arc::clone(&self.model_cache),
             next_run_id: Arc::clone(&self.next_run_id),
@@ -801,7 +830,11 @@ mod tests {
         schema::ProtocolVersion,
         v1::schema::{
             AgentCapabilities, ArchiveSessionResponse, CancelNotification, CloseSessionRequest,
-            CloseSessionResponse, ContentBlock, ContentChunk, DeleteSessionResponse, Diff,
+            CloseSessionResponse, ContentBlock, ContentChunk, CreateElicitationRequest,
+            CreateElicitationResponse, DeleteSessionResponse, Diff,
+            ElicitationAction as AcpElicitationAction, ElicitationCapabilities,
+            ElicitationContentValue, ElicitationFormMode, ElicitationPropertySchema,
+            ElicitationSchema, ElicitationSessionScope, ElicitationUrlMode, EnumOption,
             InitializeRequest, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
             PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
             PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
@@ -810,8 +843,9 @@ mod tests {
             SessionConfigOptionCategory, SessionConfigSelectOption, SessionDeleteCapabilities,
             SessionInfo, SessionListCapabilities, SessionOptionsCapabilities,
             SessionOptionsResponse, SessionResumeCapabilities, SetSessionConfigOptionRequest,
-            SetSessionConfigOptionResponse, StopReason, TextContent, ToolCall, ToolCallContent,
-            ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+            SetSessionConfigOptionResponse, StopReason, StringPropertySchema, TextContent,
+            ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+            ToolKind,
         },
     };
     use serde_json::json;
@@ -858,6 +892,7 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct MockAgentState {
+        reject_first_model_update: bool,
         supports_list: bool,
         supports_options: bool,
         supports_delete: bool,
@@ -873,6 +908,10 @@ mod tests {
         resume_internal_no_rollout: bool,
         delete_not_found: bool,
         request_permission: bool,
+        request_form_elicitation: bool,
+        request_url_elicitation: bool,
+        client_elicitation_caps: Arc<Mutex<Option<ElicitationCapabilities>>>,
+        elicitation_responses: Arc<Mutex<Vec<CreateElicitationResponse>>>,
         cancel_on_permission_deny: bool,
         block_prompt_until_cancel: bool,
         omit_message_ids: bool,
@@ -943,7 +982,9 @@ mod tests {
             let _ = Agent
                 .v1()
                 .on_receive_request(
-                    async move |_req: InitializeRequest, responder, _cx| {
+                    async move |req: InitializeRequest, responder, _cx| {
+                        *init_state.client_elicitation_caps.lock().unwrap() =
+                            req.client_capabilities.elicitation.clone();
                         let mut session_caps = SessionCapabilities::new();
                         if init_state.supports_list {
                             session_caps = session_caps.list(SessionListCapabilities::new());
@@ -1034,6 +1075,14 @@ mod tests {
                             .unwrap()
                             .push((id.clone(), value.clone()));
                         if id == "model" {
+                            if set_state.reject_first_model_update
+                                && set_state.set_config_calls.lock().unwrap().len() == 1
+                            {
+                                return responder.respond_with_error(Error::new(
+                                    ErrorCode::INVALID_PARAMS,
+                                    "try again",
+                                ));
+                            }
                             *set_model.lock().unwrap() = value;
                         } else if id == "reasoning_effort" {
                             *set_effort.lock().unwrap() = value;
@@ -1205,6 +1254,54 @@ mod tests {
                                     return responder
                                         .respond(PromptResponse::new(StopReason::Cancelled));
                                 }
+                            }
+
+                            if state.request_form_elicitation {
+                                let mut schema = ElicitationSchema::new().title("Deploy target");
+                                schema.properties.insert(
+                                    "env".to_owned(),
+                                    ElicitationPropertySchema::String(
+                                        StringPropertySchema::new().one_of(vec![
+                                            EnumOption::new("staging", "Staging"),
+                                            EnumOption::new("prod", "Production"),
+                                        ]),
+                                    ),
+                                );
+                                schema.required = Some(vec!["env".to_owned()]);
+                                let request = CreateElicitationRequest::new(
+                                    ElicitationFormMode::new(
+                                        ElicitationSessionScope::new(req.session_id.clone()),
+                                        schema,
+                                    ),
+                                    "Choose an environment",
+                                );
+                                let response = connection.send_request(request)
+                                    .block_task()
+                                    .await?;
+                                state
+                                    .elicitation_responses
+                                    .lock()
+                                    .unwrap()
+                                    .push(response);
+                            }
+
+                            if state.request_url_elicitation {
+                                let response = connection
+                                    .send_request(CreateElicitationRequest::new(
+                                        ElicitationUrlMode::new(
+                                            ElicitationSessionScope::new(req.session_id.clone()),
+                                            "url-elicit-1",
+                                            "https://example.com/oauth",
+                                        ),
+                                        "Authorize in browser",
+                                    ))
+                                    .block_task()
+                                    .await?;
+                                state
+                                    .elicitation_responses
+                                    .lock()
+                                    .unwrap()
+                                    .push(response);
                             }
 
                             if state.block_prompt_until_cancel {
@@ -1509,6 +1606,40 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn failed_model_update_is_retried_on_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            reject_first_model_update: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
+        let input = PromptInput {
+            prompt: "Hello".to_owned(),
+            images: Vec::new(),
+            model_settings: ModelSettings {
+                model: Some("model-b".to_owned()),
+                reasoning_effort: None,
+            },
+        };
+        for should_succeed in [false, true] {
+            session.send_prompt(input.clone()).await.unwrap();
+            loop {
+                let event = session.next_event().await.expect("turn reports an outcome");
+                if let RunEvent::Finished(outcome) = event {
+                    assert_eq!(matches!(outcome, RunOutcome::Succeeded), should_succeed);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            *state.set_config_calls.lock().unwrap(),
+            vec![("model".to_owned(), "model-b".to_owned()); 2],
+        );
+        session.close().await;
+    }
+
     async fn open_and_send(
         harness: &AcpHarness,
         working_dir: &Path,
@@ -1778,6 +1909,132 @@ mod tests {
             state.permission_outcomes.lock().unwrap().as_slice(),
             &[RequestPermissionOutcome::Cancelled]
         );
+    }
+
+    #[tokio::test]
+    async fn advertises_elicitation_capabilities_and_handles_form_and_url_elicitations() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_form_elicitation: true,
+            request_url_elicitation: true,
+            ..MockAgentState::full()
+        };
+        let mut handle = open_and_send(
+            &state.harness(),
+            dir.path(),
+            "sess-1",
+            "Deploy",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
+
+        let mut seen_form = false;
+        let mut seen_url = false;
+        let mut finished = None;
+        while let Some(event) = handle.next_event().await {
+            match event {
+                RunEvent::ElicitationRequired(request) => match &request.mode {
+                    t2code_harness::ElicitationMode::Form(form) => {
+                        seen_form = true;
+                        assert_eq!(form.title.as_deref(), Some("Deploy target"));
+                        let mut answers = std::collections::BTreeMap::new();
+                        answers.insert(
+                            "env".to_owned(),
+                            t2code_harness::ElicitationValue::String("prod".to_owned()),
+                        );
+                        handle
+                            .respond_elicitation(
+                                request.id,
+                                t2code_harness::ElicitationAction::Accept(answers),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    t2code_harness::ElicitationMode::Url(url) => {
+                        seen_url = true;
+                        assert_eq!(url.url, "https://example.com/oauth");
+                        handle
+                            .respond_elicitation(
+                                request.id,
+                                t2code_harness::ElicitationAction::Accept(Default::default()),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                },
+                RunEvent::UserMessage { .. } => {
+                    panic!("standard ACP forms do not echo answers")
+                }
+                RunEvent::Finished(outcome) => {
+                    finished = Some(outcome);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(seen_form);
+        assert!(seen_url);
+        assert_eq!(finished, Some(RunOutcome::Succeeded));
+
+        let caps = state
+            .client_elicitation_caps
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("elicitation capabilities advertised");
+        assert!(caps.form.is_some());
+        assert!(caps.url.is_some());
+
+        let responses = state.elicitation_responses.lock().unwrap();
+        assert_eq!(responses.len(), 2);
+        let AcpElicitationAction::Accept(form_accept) = &responses[0].action else {
+            panic!("expected form accept");
+        };
+        assert_eq!(
+            form_accept.content.as_ref().and_then(|c| c.get("env")),
+            Some(&ElicitationContentValue::String("prod".to_owned()))
+        );
+        assert!(matches!(
+            responses[1].action,
+            AcpElicitationAction::Accept(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancels_pending_elicitation_when_turn_is_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_form_elicitation: true,
+            block_prompt_until_cancel: true,
+            ..MockAgentState::full()
+        };
+        let mut handle = open_and_send(
+            &state.harness(),
+            dir.path(),
+            "sess-1",
+            "Deploy",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
+
+        let mut finished = None;
+        while let Some(event) = handle.next_event().await {
+            if matches!(event, RunEvent::ElicitationRequired(_)) {
+                handle.cancel_turn();
+            }
+            if let RunEvent::Finished(outcome) = event {
+                finished = Some(outcome);
+                break;
+            }
+        }
+
+        assert_eq!(finished, Some(RunOutcome::Cancelled));
+        let responses = state.elicitation_responses.lock().unwrap();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].action, AcpElicitationAction::Cancel);
     }
 
     #[tokio::test]

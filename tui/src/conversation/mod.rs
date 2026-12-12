@@ -15,10 +15,15 @@ use unicode_width::UnicodeWidthStr;
 mod activity;
 mod approval;
 mod commands;
+mod elicitation;
 mod input;
+pub(crate) use input::image_preview;
 
 use self::activity::render_activity;
 use self::approval::ApprovalPrompt;
+use self::elicitation::{
+    ELICITATION_MARKER_COLOR, ElicitationCommand, ElicitationPrompt, ElicitationState,
+};
 use self::input::prompt_editor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
@@ -47,6 +52,7 @@ pub(super) struct ConversationView {
     hover_position: Option<(u16, u16)>,
     working_dir: std::path::PathBuf,
     pub(super) command_suggestion_selected: usize,
+    elicitation: Option<ElicitationState>,
 }
 
 #[derive(Clone)]
@@ -95,6 +101,7 @@ impl Default for ConversationView {
             hover_position: None,
             working_dir: std::path::PathBuf::from("."),
             command_suggestion_selected: 0,
+            elicitation: None,
         }
     }
 }
@@ -105,6 +112,27 @@ impl ConversationView {
         self.input.insert_str(draft);
     }
 
+    fn sync_elicitation(
+        &mut self,
+        request: Option<&t2code_harness::ElicitationRequest>,
+    ) -> Option<&mut ElicitationState> {
+        match request {
+            Some(request) => {
+                if !self
+                    .elicitation
+                    .as_ref()
+                    .is_some_and(|state| state.matches(request))
+                {
+                    self.elicitation = Some(ElicitationState::for_request(request));
+                }
+                self.elicitation.as_mut()
+            }
+            None => {
+                self.elicitation = None;
+                None
+            }
+        }
+    }
     fn image_preview_height(&self) -> u16 {
         self.pending_images
             .iter()
@@ -135,6 +163,15 @@ impl ConversationView {
             .approvals
             .front()
             .map(|request| ApprovalPrompt::new(&request.description, frame.area().width));
+        let request = conversation.elicitations.front();
+        let frame_width = frame.area().width;
+        let state = self.sync_elicitation(request);
+        let elicitation = match (approval.as_ref(), request, state) {
+            (None, Some(request), Some(state)) => {
+                Some(ElicitationPrompt::new(request, state, frame_width))
+            }
+            _ => None,
+        };
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let command_input = self.input.lines().join("\n");
@@ -147,6 +184,8 @@ impl ConversationView {
             .saturating_sub(pending_height + footer_height + 1);
         let composer_height = if let Some(approval) = &approval {
             approval.height().min(max_composer_height)
+        } else if let Some(elicitation) = &elicitation {
+            elicitation.height().min(max_composer_height)
         } else {
             let input_width = frame.area().width.saturating_sub(2);
             let input_height = wrapped_input_line_count(self.input.lines(), input_width)
@@ -187,6 +226,18 @@ impl ConversationView {
                         .saturating_sub(areas[2].bottom().saturating_sub(1)),
                 ),
                 Color::Yellow,
+            );
+        } else if let Some(elicitation) = &elicitation {
+            elicitation.draw(frame, areas[2]);
+            let marker_y = areas[2].bottom().saturating_sub(1);
+            footer_marker = (
+                Rect::new(
+                    areas[2].x,
+                    marker_y,
+                    2.min(areas[2].width),
+                    areas[3].bottom().saturating_sub(marker_y),
+                ),
+                ELICITATION_MARKER_COLOR,
             );
         } else {
             let visible_suggestions = suggestion_height.min(areas[2].height.saturating_sub(2));
@@ -935,7 +986,7 @@ fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let marker = if text_width == 1 { "›" } else { "› " };
+        let marker = if text_width == 1 { "▎" } else { "▎ " };
         let marker_width = UnicodeWidthStr::width(marker) as u16;
         let text = truncate_with_ellipsis(&preview, text_width.saturating_sub(marker_width));
         let style = if follow_up.error.is_some() {
@@ -1034,6 +1085,18 @@ mod tests {
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn deleting_after_confirmation_uses_replacement_thread_id() {
+        let mut ui = conversation_ui();
+        let harness = TestHarness::default();
+        ui.show_threads();
+        dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
+        apply_run_event(&mut ui, RunEvent::ThreadIdChanged("replacement".into()));
+        dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
+        assert_eq!(harness.deleted_threads.lock().unwrap()[0].1, "replacement");
+        assert!(ui.app.threads().items().is_empty());
+    }
 
     #[test]
     fn saved_user_images_render_above_their_message_after_reopening() {
@@ -2003,6 +2066,44 @@ mod tests {
     }
 
     #[test]
+    fn elicitation_marker_stays_blue_through_the_footer() {
+        use t2code_harness::{ElicitationForm, ElicitationMode, ElicitationRequest};
+
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::ElicitationRequired(ElicitationRequest {
+                id: "elicitation-1".to_owned(),
+                blocks_turn: true,
+                message: "Continue?".to_owned(),
+                mode: ElicitationMode::Form(ElicitationForm {
+                    custom_answers: Default::default(),
+                    title: None,
+                    description: None,
+                    fields: Vec::new(),
+                }),
+            }),
+        );
+        let height = 12;
+        let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        let prompt_y = (0..height)
+            .find(|&y| {
+                (0..40)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("Continue?")
+            })
+            .expect("elicitation prompt is visible");
+        for y in prompt_y..height {
+            assert_eq!(buffer[(0, y)].symbol(), "▎");
+            assert_eq!(buffer[(0, y)].fg, Color::Blue);
+        }
+    }
+
+    #[test]
     fn approval_details_wrap_and_grow_while_choices_remain_visible() {
         let mut ui = conversation_ui();
         apply_run_event(
@@ -2370,7 +2471,7 @@ mod tests {
         );
         assert_eq!(lines.len(), 1);
         let row = lines[0].to_string();
-        assert!(row.starts_with("› please check this"));
+        assert!(row.starts_with("▎ please check this"));
         assert!(row.ends_with("(Follow-up)"));
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
         apply_run_event(
@@ -2433,7 +2534,7 @@ mod tests {
         );
         assert_eq!(lines.len(), 2);
         let row = lines[0].to_string();
-        assert!(row.starts_with("› please check this"));
+        assert!(row.starts_with("▎ please check this"));
         assert!(row.ends_with("(Send failed)"));
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
         assert_eq!(lines[1].to_string(), "  turn already completed");
@@ -2442,13 +2543,17 @@ mod tests {
     #[test]
     fn rejected_follow_up_returns_to_an_empty_composer() {
         let mut ui = conversation_ui();
+        let image = PromptImage {
+            mime_type: "image/png".to_owned(),
+            data: vec![1, 2, 3].into(),
+        };
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .pending_follow_ups
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please check this".to_owned(),
-                images: Vec::new(),
+                images: vec![image.clone()],
                 error: None,
             });
 
@@ -2461,6 +2566,8 @@ mod tests {
         );
 
         assert_eq!(ui.conversation.input.lines(), &["please check this"]);
+        assert_eq!(ui.conversation.pending_images.len(), 1);
+        assert_eq!(ui.conversation.pending_images[0].image, image);
         assert!(
             ui.app
                 .conversation()
