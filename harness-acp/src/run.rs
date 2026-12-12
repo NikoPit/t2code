@@ -36,7 +36,7 @@ use crate::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
         send_request, send_request_raw,
     },
-    error::{self, is_fatal_session_error, is_not_found},
+    error::{self, AcpErrorRule, is_fatal_session_error, is_not_found},
     models::{apply_model_settings, apply_session_config_overrides},
     transcript::UpdateReducer,
 };
@@ -44,6 +44,7 @@ use crate::{
 pub(crate) struct SessionContext {
     pub(crate) display_name: &'static str,
     pub(crate) session_configs: Vec<(String, String)>,
+    pub(crate) error_rules: Arc<[AcpErrorRule]>,
     pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
     pub(crate) model_cache: Arc<Mutex<ModelMetadataCache>>,
     pub(crate) next_run_id: Arc<AtomicU64>,
@@ -176,6 +177,7 @@ async fn run_session(
 
     let turn_active = Arc::new(AtomicBool::new(true));
     let turn_active_slot = Arc::clone(&turn_active);
+    let error_rules_on_disconnect = Arc::clone(&context.error_rules);
     let events_clone = events.clone();
 
     let connection_result = Client
@@ -231,7 +233,10 @@ async fn run_session(
 
     if turn_active.load(Ordering::Acquire) {
         let outcome = if let Err(error) = connection_result {
-            RunOutcome::Failed(error::normalize(anyhow::Error::from(error)))
+            RunOutcome::Failed(error::normalize(
+                anyhow::Error::from(error),
+                &error_rules_on_disconnect,
+            ))
         } else {
             RunOutcome::Failed(HarnessError::Disconnected)
         };
@@ -299,7 +304,7 @@ async fn drive_session(
         result = initialize_connection(&connection, context.display_name) => match result {
             Ok(initialize) => initialize,
             Err(error) => {
-                finish_turn(events, turn_active, RunOutcome::Failed(error::normalize(error))).await;
+                finish_turn(events, turn_active, RunOutcome::Failed(error::normalize(error, &context.error_rules))).await;
                 return;
             }
         },
@@ -336,10 +341,11 @@ async fn drive_session(
             &requested_thread_id,
             is_turnless,
             context.display_name,
+            &context.error_rules,
         ) => match result {
             Ok(opened) => opened,
             Err(error) => {
-                finish_turn(events, turn_active, RunOutcome::Failed(error::normalize(error))).await;
+                finish_turn(events, turn_active, RunOutcome::Failed(error::normalize(error, &context.error_rules))).await;
                 return;
             }
         },
@@ -561,7 +567,7 @@ async fn run_turn(
             finish_turn(
                 events,
                 turn_active,
-                RunOutcome::Failed(error::normalize(error)),
+                RunOutcome::Failed(error::normalize(error, &context.error_rules)),
             )
             .await;
             return TurnExit::KeepAlive;
@@ -576,7 +582,7 @@ async fn run_turn(
         } => match result {
             Ok(options) => options,
             Err(error) => {
-                let normalized = error::normalize(error);
+                let normalized = error::normalize(error, &context.error_rules);
                 let disconnected = matches!(normalized, HarnessError::Disconnected);
                 finish_turn(events, turn_active, RunOutcome::Failed(normalized)).await;
                 return if disconnected {
@@ -750,7 +756,7 @@ async fn run_turn(
     let outcome = match run_result {
         Ok(outcome) => outcome,
         Err(error) => {
-            let normalized = error::normalize(error);
+            let normalized = error::normalize(error, &context.error_rules);
             if matches!(normalized, HarnessError::Disconnected) {
                 exit = TurnExit::Shutdown(None);
             }
@@ -828,6 +834,7 @@ async fn open_session(
     requested_thread_id: &str,
     is_turnless: bool,
     display_name: &str,
+    error_rules: &[AcpErrorRule],
 ) -> Result<(SessionId, Vec<SessionConfigOption>)> {
     if !requested_thread_id.is_empty() {
         if initialize
@@ -851,7 +858,9 @@ async fn open_session(
                     ));
                 }
                 Err(error)
-                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) => {
+                    if is_not_found(&error, error_rules)
+                        || (is_turnless && !is_fatal_session_error(&error)) =>
+                {
                 }
                 Err(error) => {
                     return Err(error)
@@ -874,7 +883,9 @@ async fn open_session(
                     ));
                 }
                 Err(error)
-                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) => {
+                    if is_not_found(&error, error_rules)
+                        || (is_turnless && !is_fatal_session_error(&error)) =>
+                {
                 }
                 Err(error) => {
                     return Err(error)

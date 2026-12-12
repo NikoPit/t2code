@@ -1,5 +1,23 @@
 //! Codex harness implemented as a thin wrapper over `t2code-harness-acp`.
 
+use t2code_harness_acp::{AcpErrorClassification, AcpErrorRule};
+
+/// Error classification rules for Codex-specific ACP error messages.
+static CODEX_ERROR_RULES: &[AcpErrorRule] = &[
+    AcpErrorRule {
+        contains: "no rollout found",
+        classify: AcpErrorClassification::NotFound,
+    },
+    AcpErrorRule {
+        contains: "already has an active turn",
+        classify: AcpErrorClassification::ThreadBusy,
+    },
+    AcpErrorRule {
+        contains: "already has an active writer",
+        classify: AcpErrorClassification::ThreadInUse,
+    },
+];
+
 t2code_harness_acp::define_acp_harness! {
     /// Codex exposed through its Agent Client Protocol (ACP) adapter (`codex-acp`).
     pub struct CodexHarness {
@@ -7,6 +25,7 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Codex",
         default_command: "codex-acp",
         default_args: [],
+        error_rules: CODEX_ERROR_RULES,
     }
 }
 

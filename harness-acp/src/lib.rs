@@ -23,6 +23,7 @@ use std::{
 };
 
 pub use agent_client_protocol::AcpAgentConfig;
+pub use error::{AcpErrorClassification, AcpErrorRule};
 use agent_client_protocol::{
     Agent, Client,
     v1::{
@@ -136,6 +137,7 @@ pub struct AcpHarness {
     display_name: &'static str,
     config: AcpAgentConfig,
     session_configs: Vec<(String, String)>,
+    error_rules: Arc<[AcpErrorRule]>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     next_run_id: Arc<AtomicU64>,
@@ -150,6 +152,7 @@ impl fmt::Debug for AcpHarness {
             .field("display_name", &self.display_name)
             .field("config", &self.config)
             .field("session_configs", &self.session_configs)
+            .field("error_rules", &self.error_rules)
             .finish()
     }
 }
@@ -169,6 +172,7 @@ impl AcpHarness {
             display_name: "ACP",
             config,
             session_configs: Vec::new(),
+            error_rules: Arc::from(Vec::new()),
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             next_run_id: Arc::new(AtomicU64::new(0)),
@@ -263,6 +267,15 @@ impl AcpHarness {
         &self.config
     }
 
+    /// Sets agent-specific error classification rules consulted when ACP errors carry no standard
+    /// error code. Use this to map agent-specific error message substrings to [`HarnessError`]
+    /// variants or to flag session-not-found conditions for session fallback.
+    #[must_use]
+    pub fn error_rules(mut self, rules: &'static [AcpErrorRule]) -> Self {
+        self.error_rules = Arc::from(rules);
+        self
+    }
+
     /// Attempts to delete or archive a session via the ACP agent.
     ///
     /// Returns [`DeleteSessionOutcome::Unsupported`] when the agent advertises neither
@@ -278,6 +291,7 @@ impl AcpHarness {
     ) -> Result<DeleteSessionOutcome> {
         let session_id = SessionId::new(thread_id.to_owned());
         let display_name = self.display_name;
+        let error_rules = Arc::clone(&self.error_rules);
         let is_turnless = self
             .pending_first_turn
             .lock()
@@ -318,7 +332,8 @@ impl AcpHarness {
             match result {
                 Ok(()) => Ok(DeleteSessionOutcome::Deleted),
                 Err(error)
-                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) =>
+                    if is_not_found(&error, &error_rules)
+                        || (is_turnless && !is_fatal_session_error(&error)) =>
                 {
                     Ok(DeleteSessionOutcome::Deleted)
                 }
@@ -328,7 +343,7 @@ impl AcpHarness {
             }
         })
         .await
-        .map_err(|error| error::normalize(error).into())
+        .map_err(|error| error::normalize(error, &self.error_rules).into())
     }
 
     #[cfg(test)]
@@ -405,7 +420,7 @@ impl Harness for AcpHarness {
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
-        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let cwd = resolve_cwd(working_dir).map_err(|error| error::normalize(error, &self.error_rules))?;
         let harness_id = self.id;
         let display_name = self.display_name;
         let model_cache = Arc::clone(&self.model_cache);
@@ -524,11 +539,11 @@ impl Harness for AcpHarness {
             Ok(threads)
         })
         .await
-        .map_err(|error| error::normalize(error).into())
+        .map_err(|error| error::normalize(error, &self.error_rules).into())
     }
 
     async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog> {
-        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let cwd = resolve_cwd(working_dir).map_err(|e| error::normalize(e, &self.error_rules))?;
         let display_name = self.display_name;
         let model_cache = Arc::clone(&self.model_cache);
 
@@ -569,7 +584,7 @@ impl Harness for AcpHarness {
             Ok(catalog_from_config_options(&config_options))
         })
         .await
-        .map_err(|error| error::normalize(error).into())
+        .map_err(|error| error::normalize(error, &self.error_rules).into())
     }
 
     async fn create_thread(
@@ -578,7 +593,7 @@ impl Harness for AcpHarness {
         settings: &ModelSettings,
     ) -> Result<HarnessThread> {
         let original_working_dir = working_dir.to_path_buf();
-        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let cwd = resolve_cwd(working_dir).map_err(|e| error::normalize(e, &self.error_rules))?;
         let settings = settings.clone();
         let session_configs = self.session_configs.clone();
         let harness_id = self.id;
@@ -634,7 +649,7 @@ impl Harness for AcpHarness {
             })
         })
         .await
-        .map_err(|error| error::normalize(error).into())
+        .map_err(|error| error::normalize(error, &self.error_rules).into())
     }
 
     async fn delete_thread(&self, _working_dir: &Path, thread_id: &str) -> Result<()> {
@@ -642,9 +657,10 @@ impl Harness for AcpHarness {
             DeleteSessionOutcome::Deleted => Ok(()),
             DeleteSessionOutcome::Unsupported => {
                 let display_name = self.display_name;
-                Err(error::normalize(anyhow::anyhow!(
-                    "{display_name} does not support deleting sessions"
-                ))
+                Err(error::normalize(
+                    anyhow::anyhow!("{display_name} does not support deleting sessions"),
+                    &self.error_rules,
+                )
                 .into())
             }
         }
@@ -654,7 +670,7 @@ impl Harness for AcpHarness {
         if !self.is_installed() {
             return Err(HarnessError::NotInstalled.into());
         }
-        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let cwd = resolve_cwd(working_dir).map_err(|e| error::normalize(e, &self.error_rules))?;
         let target_session_id = SessionId::new(thread_id.to_owned());
         let display_name = self.display_name;
         let is_turnless = self
@@ -663,6 +679,7 @@ impl Harness for AcpHarness {
             .expect("pending_first_turn lock poisoned")
             .contains(thread_id);
         let model_cache = Arc::clone(&self.model_cache);
+        let error_rules = Arc::clone(&self.error_rules);
         let transport = self.transport();
 
         let replayed = Arc::new(Mutex::new(Vec::<SessionUpdate>::new()));
@@ -713,7 +730,8 @@ impl Harness for AcpHarness {
                         Ok(response) => response,
                         Err(error)
                             if is_turnless
-                                && (is_not_found(&error) || !is_fatal_session_error(&error)) =>
+                                && (is_not_found(&error, &error_rules)
+                                    || !is_fatal_session_error(&error)) =>
                         {
                             return Ok(Vec::new());
                         }
@@ -762,18 +780,19 @@ impl Harness for AcpHarness {
                 }))
         };
 
-        result.map_err(|error| error::normalize(error).into())
+        result.map_err(|error| error::normalize(error, &self.error_rules).into())
     }
 
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle> {
         if !self.is_installed() {
             return Err(HarnessError::NotInstalled.into());
         }
-        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let cwd = resolve_cwd(working_dir).map_err(|e| error::normalize(e, &self.error_rules))?;
         let transport = self.transport();
         let context = run::SessionContext {
             display_name: self.display_name,
             session_configs: self.session_configs.clone(),
+            error_rules: Arc::clone(&self.error_rules),
             pending_first_turn: Arc::clone(&self.pending_first_turn),
             model_cache: Arc::clone(&self.model_cache),
             next_run_id: Arc::clone(&self.next_run_id),

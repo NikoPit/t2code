@@ -6,6 +6,10 @@
 ///
 /// The optional `delete_fallback` names an `async fn(&AcpHarness, &str) -> anyhow::Result<()>`
 /// that receives the thread id when the agent supports neither session deletion nor archiving.
+///
+/// The optional `error_rules` is a `&'static [AcpErrorRule]` slice of agent-specific error
+/// classification rules. Use it to map agent-specific error message substrings to
+/// [`HarnessError`] variants or to flag session-not-found conditions for session fallback.
 #[macro_export]
 macro_rules! define_acp_harness {
     (
@@ -15,7 +19,8 @@ macro_rules! define_acp_harness {
             display_name: $display_name:expr,
             default_command: $default_command:expr,
             default_args: [$($default_arg:expr),* $(,)?]
-            $(, delete_fallback: $delete_fallback:path)? $(,)?
+            $(, delete_fallback: $delete_fallback:path)?
+            $(, error_rules: $error_rules:expr)? $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -45,19 +50,21 @@ macro_rules! define_acp_harness {
                 I: IntoIterator<Item = S>,
                 S: Into<String>,
             {
-                Self {
-                    inner: $crate::AcpHarness::new(command)
-                        .args(args)
-                        .identity($id, $display_name),
-                }
+                #[allow(unused_mut)]
+                let mut inner = $crate::AcpHarness::new(command)
+                    .args(args)
+                    .identity($id, $display_name);
+                $(inner = inner.error_rules($error_rules);)?
+                Self { inner }
             }
 
             /// Wraps a preconfigured [`AcpHarness`]($crate::AcpHarness) with this harness identity.
             #[must_use]
             pub fn from_acp(harness: $crate::AcpHarness) -> Self {
-                Self {
-                    inner: harness.identity($id, $display_name),
-                }
+                #[allow(unused_mut)]
+                let mut inner = harness.identity($id, $display_name);
+                $(inner = inner.error_rules($error_rules);)?
+                Self { inner }
             }
 
             /// Returns the underlying [`AcpHarness`]($crate::AcpHarness).
