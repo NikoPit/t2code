@@ -9,7 +9,7 @@ pub use error::HarnessError;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::Result;
@@ -94,6 +94,7 @@ impl PartialEq<&str> for HarnessId {
 pub struct HarnessThread {
     pub id: String,
     pub harness_id: HarnessId,
+    pub updated_at: Option<SystemTime>,
     pub name: Option<String>,
     pub preview: String,
     pub working_dir: Option<PathBuf>,

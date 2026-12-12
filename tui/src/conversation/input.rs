@@ -156,8 +156,7 @@ impl Tui {
                     match self.conversation.link_at(mouse.column, mouse.row) {
                         Some(url) => {
                             if let Err(error) = open::that(&url) {
-                                self.toasts
-                                    .error(format!("Could not open link: {error}"));
+                                self.toasts.error(format!("Could not open link: {error}"));
                             }
                         }
                         None => self.conversation.selection.mouse(mouse),

@@ -512,6 +512,11 @@ impl Harness for AcpHarness {
                     HarnessThread {
                         id,
                         harness_id: HarnessId::from(harness_id),
+                        updated_at: info
+                            .updated_at
+                            .as_deref()
+                            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                            .map(Into::into),
                         name: info.title.filter(|title| !title.trim().is_empty()),
                         preview: String::new(),
                         working_dir: (!info.cwd.as_os_str().is_empty()).then_some(info.cwd),
@@ -626,6 +631,7 @@ impl Harness for AcpHarness {
             Ok(HarnessThread {
                 id,
                 harness_id: HarnessId::from(harness_id),
+                updated_at: Some(std::time::SystemTime::now()),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(original_working_dir),
@@ -970,7 +976,8 @@ mod tests {
                     async move |req: ListSessionsRequest, responder, _cx| {
                         if req.cursor.is_none() {
                             let response = ListSessionsResponse::new(vec![
-                                SessionInfo::new("sess-1", "/work/alpha").title("First chat"),
+                                SessionInfo::new("sess-1", "/work/alpha").title("First chat")
+                                    .updated_at("1970-01-01T08:00:00.500+08:00"),
                             ])
                             .next_cursor("page-2");
                             responder.respond(response)
@@ -982,7 +989,7 @@ mod tests {
                             responder.respond(ListSessionsResponse::new(vec![SessionInfo::new(
                                 "sess-2",
                                 "/work/beta",
-                            )]))
+                            ).updated_at("invalid")]))
                         }
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1309,6 +1316,11 @@ mod tests {
         assert_eq!(threads.len(), 2);
         assert_eq!(threads[0].id, "sess-1");
         assert_eq!(threads[0].name.as_deref(), Some("First chat"));
+        assert_eq!(
+            threads[0].updated_at,
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(500))
+        );
+        assert_eq!(threads[1].updated_at, None);
         assert_eq!(threads[0].working_dir, Some(PathBuf::from("/work/alpha")));
         assert_eq!(threads[0].model, "Model A");
         assert_eq!(threads[0].reasoning_effort, "low");
