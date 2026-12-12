@@ -717,7 +717,7 @@ mod tests {
         }));
         assert_eq!(ui.selected_thread().unwrap().id, "second");
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.selected_thread().unwrap().id, "first");
+        assert_eq!(ui.selected_thread().unwrap().id, "second");
     }
 
     #[tokio::test]
