@@ -840,7 +840,7 @@ fn render_answer(
                 if *cursor == index {
                     focused = lines.len();
                 }
-                render_option(lines, index, label, *cursor == index, width);
+                render_option(lines, label, *cursor == index, width);
             }
         }
         (
@@ -856,12 +856,12 @@ fn render_answer(
                 if *cursor == index {
                     focused = lines.len();
                 }
-                render_option(lines, index, &label, *cursor == index, width);
+                render_option(lines, &label, *cursor == index, width);
             }
         }
         (_, FieldState::Boolean { value }) => {
-            render_option(lines, 0, "Yes", *value, width);
-            render_option(lines, 1, "No", !*value, width);
+            render_option(lines, "Yes", *value, width);
+            render_option(lines, "No", !*value, width);
             if !*value {
                 focused = lines.len() - 1;
             }
@@ -872,13 +872,7 @@ fn render_answer(
     focused
 }
 
-fn render_option(
-    lines: &mut Vec<Line<'static>>,
-    index: usize,
-    title: &str,
-    focused: bool,
-    width: u16,
-) {
+fn render_option(lines: &mut Vec<Line<'static>>, title: &str, focused: bool, width: u16) {
     let marker_style = if focused {
         Style::default()
             .fg(Color::Blue)
@@ -891,19 +885,15 @@ fn render_option(
     } else {
         Style::default()
     };
-    let prefix = format!("{}{}. ", if focused { "› " } else { "  " }, index + 1);
+    let prefix = if focused { "› " } else { "  " };
     let label = strip_ansi_escapes::strip_str(title).replace(['\r', '\n'], " ");
-    let indent = " ".repeat(prefix.len() - usize::from(focused));
-    let mut wrapped = wrap_with_indent(&label, width, &indent, &indent).into_iter();
+    let mut wrapped = wrap_with_indent(&label, width.saturating_sub(2), "", "").into_iter();
     if let Some(first) = wrapped.next() {
         lines.push(Line::from(vec![
             Span::styled(prefix, marker_style),
-            Span::styled(
-                first.strip_prefix(&indent).unwrap_or(&first).to_owned(),
-                title_style,
-            ),
+            Span::styled(first, title_style),
         ]));
-        lines.extend(wrapped.map(|line| Line::styled(line, title_style)));
+        lines.extend(wrapped.map(|line| Line::styled(format!("  {line}"), title_style)));
     }
 }
 
@@ -1149,8 +1139,8 @@ mod tests {
         };
         let first = prompt(&state);
         assert!(first.contains("1 of 2"));
-        assert!(first.contains("› 1. Staging"));
-        assert!(first.contains("  3. Other"));
+        assert!(first.lines().any(|line| line == "› Staging"));
+        assert!(first.lines().any(|line| line == "  Other"));
         assert!(!first.contains("2 of 2"));
         assert!(!first.contains("enter"));
         assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
@@ -1177,6 +1167,14 @@ mod tests {
             values.get("env_note"),
             Some(&ElicitationValue::String("Preview".into()))
         );
+    }
+
+    #[test]
+    fn wrapped_options_align_with_the_label() {
+        let mut lines = Vec::new();
+        render_option(&mut lines, "Alpha Beta", true, 8);
+        assert_eq!(lines[0].to_string(), "› Alpha");
+        assert_eq!(lines[1].to_string(), "  Beta");
     }
 
     fn sample_text_field() -> ElicitationField {
