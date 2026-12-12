@@ -421,6 +421,29 @@ mod tests {
     }
 
     #[test]
+    fn hides_codex_guardian_review_tool_calls_from_live_and_replayed_transcripts() {
+        let started = SessionUpdate::ToolCall(
+            ToolCall::new("guardian_assessment:review-1", "Guardian Review")
+                .kind(ToolKind::Think)
+                .status(ToolCallStatus::InProgress),
+        );
+        let completed = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "guardian_assessment:review-1",
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        ));
+
+        let mut live = UpdateReducer::for_live_run(1);
+        assert!(live.apply_live(started.clone()).is_empty());
+        assert!(live.apply_live(completed.clone()).is_empty());
+
+        let mut replay = UpdateReducer::default();
+        let mut messages = Vec::new();
+        replay.apply_replay(started, &mut messages);
+        replay.apply_replay(completed, &mut messages);
+        assert!(messages.is_empty());
+    }
+
+    #[test]
     fn groups_streamed_chunks_and_starts_new_message_after_tool_calls() {
         let mut reducer = UpdateReducer::default();
         let mut replay = Vec::new();
