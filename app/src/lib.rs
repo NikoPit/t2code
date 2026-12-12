@@ -143,6 +143,11 @@ impl App {
         self.conversation.take_failed_follow_up()
     }
 
+    /// Drains all pending follow-ups from the focused session for automatic resend.
+    pub fn drain_pending_follow_ups(&mut self) -> Vec<conversation::PendingFollowUp> {
+        self.conversation.drain_pending_follow_ups()
+    }
+
     /// Loads saved app state for all configured harnesses before threads are fetched.
     /// Kept separate from `initialize` so a UI can load threads in the background.
     pub fn load_state(&mut self, harnesses: &(impl HarnessSet + ?Sized)) -> anyhow::Result<()> {

@@ -224,13 +224,6 @@ impl Tui {
         let restore_selection = matches!(update.event, Some(RunEvent::ThreadIdChanged(_)))
             || self.threads.order.is_none();
         let focused_session = self.app.conversation().focused_id() == Some(update.session_id);
-        let follow_up_rejected = if focused_session
-            && let Some(RunEvent::FollowUpRejected { error, .. }) = &update.event
-        {
-            Some(format!("Could not send follow-up: {error}"))
-        } else {
-            None
-        };
         let transcript_changed = focused_session
             && matches!(
                 &update.event,
@@ -251,9 +244,6 @@ impl Tui {
         }
         self.app
             .apply_session_run_update(update.session_id, update.event);
-        if let Some(error) = follow_up_rejected {
-            self.toasts.error(error);
-        }
         if self.screen == Screen::Conversation
             && self.app.conversation().focused_id() == Some(update.session_id)
         {
@@ -264,26 +254,36 @@ impl Tui {
         if restore_selection && let Some(selected) = selected_thread {
             self.restore_thread_selection(Some(&selected));
         }
-        if self.app.conversation().focused_id() == Some(update.session_id) {
-            self.restore_unconfirmed_follow_up();
-        }
     }
 
-    fn restore_unconfirmed_follow_up(&mut self) {
-        if !self
-            .conversation
-            .input
-            .lines()
-            .iter()
-            .all(|line| line.is_empty())
-        {
+    /// Sends pending follow-ups as a new turn once the focused session is idle.
+    /// Follow-ups queued while a turn was running are either waiting for delivery
+    /// or were rejected by harnesses without mid-run follow-up support.
+    async fn resend_pending_follow_ups(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
+        let follow_ups = self.app.drain_pending_follow_ups();
+        if follow_ups.is_empty() {
             return;
         }
-        let Some(pending) = self.app.take_failed_follow_up() else {
+        let prompt = follow_ups
+            .iter()
+            .map(|pending| pending.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let images = follow_ups
+            .into_iter()
+            .flat_map(|pending| pending.images)
+            .collect::<Vec<_>>();
+        if prompt.trim().is_empty() && images.is_empty() {
             return;
-        };
-        self.conversation.input.insert_str(&pending.text);
-        self.conversation.history_scroll = 0;
+        }
+        match self.app.submit_prompt(prompt, images, harnesses).await {
+            Ok(submission) => {
+                if submission.into_entry_id().is_some() {
+                    self.conversation.invalidate_transcript_cache();
+                }
+            }
+            Err(error) => self.toasts.error(format!("{error:#}")),
+        }
     }
 }
 
@@ -518,7 +518,16 @@ where
                 pending_action = None;
                 ui.finish_thread_action(outcome);
             }
-            RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
+            RuntimeInput::RunUpdate(Some(update)) => {
+                let session_id = update.session_id;
+                let finished_turn = matches!(update.event, Some(RunEvent::Finished(_)));
+                ui.apply_session_run_update(update);
+                if finished_turn
+                    && ui.app.conversation().focused_id() == Some(session_id)
+                {
+                    ui.resend_pending_follow_ups(harnesses).await;
+                }
+            }
             RuntimeInput::RunUpdate(None) => {}
             RuntimeInput::QuitConfirmationExpired => ui.quit_deadline = None,
             RuntimeInput::ToastExpired => ui.toasts.prune_expired(Instant::now()),

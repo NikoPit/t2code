@@ -237,6 +237,13 @@ impl Conversation {
         Some(session.pending_follow_ups.remove(index))
     }
 
+    /// Drains all pending follow-ups from the focused session, regardless of error state.
+    pub(crate) fn drain_pending_follow_ups(&mut self) -> Vec<PendingFollowUp> {
+        self.focused_session_mut()
+            .map(|session| std::mem::take(&mut session.pending_follow_ups))
+            .unwrap_or_default()
+    }
+
     pub(super) fn sessions_mut(
         &mut self,
     ) -> impl Iterator<Item = (&SessionId, &mut ThreadSession)> {

@@ -2414,7 +2414,10 @@ mod tests {
     }
 
     #[test]
-    fn rejected_follow_up_returns_to_an_empty_composer() {
+    fn rejected_follow_up_stays_pending_until_turn_ends() {
+        // FollowUpRejected by itself no longer pops the follow-up into the input or
+        // shows a toast. The pending follow-up is kept so the main event loop can
+        // resend it automatically when Finished arrives.
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
@@ -2434,19 +2437,17 @@ mod tests {
             },
         );
 
-        assert_eq!(ui.conversation.input.lines(), &["please check this"]);
-        assert!(
+        // Input box is untouched — the follow-up stays in pending_follow_ups.
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert_eq!(
             ui.app
                 .conversation()
                 .focused_session()
                 .expect("thread is open")
                 .pending_follow_ups
-                .is_empty()
+                .len(),
+            1
         );
-        assert_eq!(ui.toasts.items().len(), 1);
-        assert_eq!(
-            ui.toasts.items()[0].message,
-            "Could not send follow-up: turn already completed"
-        );
+        assert!(ui.toasts.items().is_empty());
     }
 }
