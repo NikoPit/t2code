@@ -298,8 +298,8 @@ mod tests {
     use crate::App;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use t2code_harness::{
-        AgentStatus, ApprovalRequest, HarnessError, PromptImage, RunOutcome, SessionCommand,
-        SessionHandle, ThreadMessageContent,
+        ActivityStatus, AgentStatus, ApprovalRequest, HarnessError, PromptImage, RunOutcome,
+        SessionCommand, SessionHandle, ThreadMessageContent,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -1233,6 +1233,46 @@ mod tests {
         assert_eq!(transcript[3].primary_text(), "First reply");
         assert_eq!(transcript[4].primary_text(), "Turn 2");
         assert_eq!(transcript[5].primary_text(), "Second reply");
+    }
+
+    #[tokio::test]
+    async fn stopped_turn_clears_running_status_even_without_tool_completion() {
+        for outcome in [
+            RunOutcome::Failed(HarnessError::Other("Authentication required".to_owned())),
+            RunOutcome::Cancelled,
+        ] {
+            let mut app = conversation_app();
+            let thread = test_thread();
+            let harness = TestHarness::default();
+            app.submit_prompt("Run a tool".to_owned(), Vec::new(), &harness)
+                .await
+                .unwrap();
+            app.apply_run_event(RunEvent::Activity {
+                item_id: "tool-1".into(),
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Running),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: None,
+                        exit_code: None,
+                    },
+                },
+            });
+            assert_eq!(app.conversation.thread_state(&thread), ThreadState::Running);
+
+            app.apply_run_event(RunEvent::Finished(outcome));
+            assert_eq!(app.conversation.thread_state(&thread), ThreadState::Unread);
+            app.conversation.mark_focused_completion_seen();
+            assert_eq!(app.conversation.thread_state(&thread), ThreadState::Idle);
+
+            app.submit_prompt("Try again".to_owned(), Vec::new(), &harness)
+                .await
+                .unwrap();
+            assert_eq!(app.conversation.thread_state(&thread), ThreadState::Running);
+            app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+            assert_eq!(app.conversation.thread_state(&thread), ThreadState::Unread);
+        }
     }
 
     #[tokio::test]

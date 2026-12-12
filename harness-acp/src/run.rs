@@ -63,6 +63,8 @@ struct ConnectionStreams {
     )>,
 }
 
+static NEXT_ELICITATION_ID: AtomicU64 = AtomicU64::new(0);
+
 struct PendingElicitation {
     responder: Responder<CreateElicitationResponse>,
     url_id: Option<String>,
@@ -75,7 +77,6 @@ struct Elicitations {
     )>,
     completions: mpsc::UnboundedReceiver<CompleteElicitationNotification>,
     pending: HashMap<String, PendingElicitation>,
-    next_id: u64,
 }
 
 impl Elicitations {
@@ -85,8 +86,9 @@ impl Elicitations {
         responder: Responder<CreateElicitationResponse>,
         events: &mpsc::Sender<RunEvent>,
     ) -> bool {
-        self.next_id += 1;
-        let id = self.next_id.to_string();
+        let id = NEXT_ELICITATION_ID
+            .fetch_add(1, Ordering::Relaxed)
+            .to_string();
         let Some(event) = from_acp_request(id.clone(), &request) else {
             let _ = responder.respond(CreateElicitationResponse::new(
                 AcpElicitationAction::Decline,
@@ -349,7 +351,6 @@ async fn run_session(
                         requests: elicitation_rx,
                         completions: completion_rx,
                         pending: HashMap::new(),
-                        next_id: 0,
                     },
                 },
                 commands,
@@ -599,7 +600,13 @@ async fn drive_session(
                         error: HarnessError::Other("no run is currently in progress".to_owned()),
                     }).await;
                 }
-                Some(SessionCommand::CancelTurn) => {}
+                Some(SessionCommand::CancelTurn) => {
+                    if connection.send_notification(CancelNotification::new(session_id.clone())).is_err() {
+                        break;
+                    }
+                    elicitations.cancel(events).await;
+                    cancel_pending_approvals(&mut pending_approvals, events).await;
+                }
                 Some(SessionCommand::Close { done }) => {
                     close_done = Some(done);
                     break;

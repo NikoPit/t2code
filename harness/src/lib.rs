@@ -330,7 +330,7 @@ const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// A single `SessionHandle` spans multiple prompt turns and receives post-turn
 /// updates and approval requests while the session stays open. Calling
-/// [`Self::cancel_turn`] cancels only the active turn; calling [`Self::close`]
+/// [`Self::cancel_turn`] requests cancellation of ongoing work. Calling [`Self::close`]
 /// or dropping the handle tears down the session.
 pub struct SessionHandle {
     events: mpsc::Receiver<RunEvent>,
@@ -376,9 +376,9 @@ impl SessionHandle {
             .map_err(|_| anyhow::anyhow!("the session has already ended"))?
     }
 
-    /// Cancels the currently active turn without closing the session.
-    pub fn cancel_turn(&self) {
-        let _ = self.commands.send(SessionCommand::CancelTurn);
+    /// Requests cancellation without closing the session. Returns whether the command was sent.
+    pub fn cancel_turn(&self) -> bool {
+        self.commands.send(SessionCommand::CancelTurn).is_ok()
     }
 
     /// Queues a tracked follow-up without waiting for the backend response.

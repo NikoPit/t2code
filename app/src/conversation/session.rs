@@ -4,9 +4,9 @@ use std::{
 };
 
 use t2code_harness::{
-    ActivityStatus, AgentActivity, AgentStatus, ApprovalDecision, ApprovalRequest,
-    ElicitationAction, ElicitationRequest, Harness, HarnessThread, ModelSettings, PromptImage,
-    PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessage, ThreadMessageContent,
+    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ElicitationAction,
+    ElicitationRequest, Harness, HarnessThread, ModelSettings, PromptImage, PromptInput, RunEvent,
+    RunOutcome, SessionHandle, ThreadMessage, ThreadMessageContent,
 };
 
 use super::{
@@ -78,6 +78,7 @@ pub struct ThreadSession {
     pub pending_follow_ups: Vec<PendingFollowUp>,
     pub session: SessionState,
     active_run_transcript_start: usize,
+    running_activity_ids: HashSet<TranscriptMessageId>,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
     pub elicitations: VecDeque<ElicitationRequest>,
@@ -95,6 +96,7 @@ impl ThreadSession {
             pending_follow_ups: Vec::new(),
             session: SessionState::Disconnected,
             active_run_transcript_start: 0,
+            running_activity_ids: HashSet::new(),
             status: None,
             approvals: VecDeque::new(),
             elicitations: VecDeque::new(),
@@ -127,6 +129,7 @@ impl ThreadSession {
             .collect();
         self.active_run_transcript_start = self.transcript.len();
         self.session = SessionState::Disconnected;
+        self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
         self.pending_follow_ups.clear();
@@ -137,24 +140,12 @@ impl ThreadSession {
         matches!(self.session, SessionState::InTurn(_))
     }
 
-    pub(crate) fn has_running_activity(&self) -> bool {
-        self.transcript.iter().any(|entry| {
-            matches!(
-                entry.content,
-                TranscriptContent::Activity(AgentActivity {
-                    status: Some(ActivityStatus::Running),
-                    ..
-                })
-            )
-        })
-    }
-
     pub(crate) fn is_running(&self) -> bool {
-        self.has_active_turn() || (self.session.is_connected() && self.has_running_activity())
+        self.has_active_turn() || !self.running_activity_ids.is_empty()
     }
 
     fn sync_background_status(&mut self) {
-        if self.session.is_connected() && self.has_running_activity() {
+        if !self.running_activity_ids.is_empty() {
             self.status = Some(AgentStatus::RunningInBackground);
         } else if matches!(self.status, Some(AgentStatus::RunningInBackground)) {
             self.status = None;
@@ -163,6 +154,7 @@ impl ThreadSession {
 
     pub(super) fn session_closed(&mut self) {
         self.session = SessionState::Disconnected;
+        self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
         self.sync_background_status();
@@ -172,6 +164,7 @@ impl ThreadSession {
         if let Some(session) = self.session.disconnect() {
             session.close().await;
         }
+        self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
         self.sync_background_status();
@@ -253,6 +246,11 @@ impl ThreadSession {
                 });
             }
             RunEvent::Activity { item_id, activity } => {
+                if self.session.is_connected() && activity.status == Some(ActivityStatus::Running) {
+                    self.running_activity_ids.insert(item_id.clone());
+                } else {
+                    self.running_activity_ids.remove(&item_id);
+                }
                 self.push_entry(TranscriptEntry {
                     id: item_id,
                     content: TranscriptContent::Activity(activity),
@@ -317,6 +315,9 @@ impl ThreadSession {
                 }
                 self.session.finish_turn();
                 self.status = None;
+                if !matches!(outcome, RunOutcome::Succeeded) {
+                    self.running_activity_ids.clear();
+                }
                 match outcome {
                     RunOutcome::Succeeded => {
                         self.sync_background_status();
@@ -351,10 +352,8 @@ impl ThreadSession {
                 pending.error = Some("Run ended before delivery was confirmed".to_owned());
             }
         }
-        self.session = SessionState::Disconnected;
+        self.session_closed();
         self.active_run_transcript_start = self.transcript.len();
-        self.approvals.clear();
-        self.elicitations.clear();
         self.status = None;
         self.push_local_entry(
             "local-error",
@@ -490,7 +489,7 @@ impl ThreadSession {
                 self.session.enter_turn();
                 return Ok(PromptSubmission::Sent { entry_id });
             }
-            self.session = SessionState::Disconnected;
+            self.session_closed();
         }
 
         let start_result = match harness.open_session(&working_dir, &thread_id).await {
