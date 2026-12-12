@@ -1126,7 +1126,7 @@ mod tests {
                 .on_receive_notification(
                     async move |_notif: CancelNotification, _cx| {
                         cancel_state.cancelled.store(true, Ordering::SeqCst);
-                        cancel_trigger.notify_waiters();
+                        cancel_trigger.notify_one();
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
@@ -1208,20 +1208,30 @@ mod tests {
                                 let bg_session_id = req.session_id.clone();
                                 let bg_state = state.clone();
                                 tokio::spawn(async move {
-                                    trigger.notified().await;
+                                    let (status, output) = tokio::select! {
+                                        _ = trigger.notified() => (
+                                            ToolCallStatus::Completed,
+                                            json!({"output": "bg done", "exitCode": 0}),
+                                        ),
+                                        _ = cancel_notify.notified() => (
+                                            ToolCallStatus::Failed,
+                                            json!({"output": "bg cancelled"}),
+                                        ),
+                                    };
                                     let _ = bg_connection.send_notification(
                                         SessionNotification::new(
                                             bg_session_id.clone(),
                                             SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                                                 "tool-1",
                                                 ToolCallUpdateFields::new()
-                                                    .status(ToolCallStatus::Completed)
-                                                    .raw_output(
-                                                        json!({"output": "bg done", "exitCode": 0}),
-                                                    ),
+                                                    .status(status)
+                                                    .raw_output(output),
                                             )),
                                         ),
                                     );
+                                    if status == ToolCallStatus::Failed {
+                                        return;
+                                    }
                                     let mut bg_chunk = ContentChunk::new(ContentBlock::Text(
                                         TextContent::new("Background task finished."),
                                     ));
@@ -1926,6 +1936,46 @@ mod tests {
             .err()
             .expect("open_session should fail when binary is missing");
         assert!(HarnessError::is_not_installed(&open_err));
+    }
+
+    #[tokio::test]
+    async fn cancels_background_activity_after_turn_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            post_turn_update_trigger: Some(Arc::new(tokio::sync::Notify::new())),
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
+        session
+            .send_prompt(PromptInput {
+                prompt: "Start background build".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+
+        timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let RunEvent::Finished(outcome) = session.next_event().await.unwrap() {
+                    assert_eq!(outcome, RunOutcome::Succeeded);
+                    break;
+                }
+            }
+            assert!(session.cancel_turn());
+            assert!(matches!(
+                session.next_event().await,
+                Some(RunEvent::Activity { item_id, activity })
+                    if item_id.as_str() == "tool-1"
+                        && activity.status == Some(ActivityStatus::Failed)
+            ));
+        })
+        .await
+        .expect("timed out waiting for background cancellation");
+        assert!(state.cancelled.load(Ordering::SeqCst));
+        assert!(state.closed_sessions.lock().unwrap().is_empty());
+        session.close().await;
     }
 
     #[tokio::test]

@@ -462,7 +462,12 @@ async fn drive_session(
                         error: HarnessError::Other("no run is currently in progress".to_owned()),
                     }).await;
                 }
-                Some(SessionCommand::CancelTurn) => {}
+                Some(SessionCommand::CancelTurn) => {
+                    if connection.send_notification(CancelNotification::new(session_id.clone())).is_err() {
+                        break;
+                    }
+                    cancel_pending_approvals(&mut pending_approvals, events).await;
+                }
                 Some(SessionCommand::Close { done }) => {
                     close_done = Some(done);
                     break;

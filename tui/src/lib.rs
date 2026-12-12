@@ -1069,14 +1069,24 @@ mod tests {
         let mut ui = conversation_ui();
         let (_events, receiver) = mpsc::channel(1);
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
-        {
-            let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
-                receiver,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
-        }
+        let session = focused_session_mut(&mut ui.app).expect("thread is open");
+        session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+            receiver,
+            cmd_tx,
+            CancellationToken::new(),
+        ));
+        ui.apply_run_update(Some(RunEvent::Activity {
+            item_id: "tool-1".into(),
+            activity: AgentActivity {
+                status: Some(ActivityStatus::Running),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "cargo test".to_owned(),
+                    display_command: None,
+                    output: None,
+                    exit_code: None,
+                },
+            },
+        }));
 
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(matches!(
@@ -1098,6 +1108,50 @@ mod tests {
         assert_eq!(ui.screen, Screen::Threads);
         assert_eq!(ui.app.threads().items, vec![test_thread()]);
 
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+    }
+
+    #[tokio::test]
+    async fn escape_requests_background_cancellation_and_stays_in_conversation() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let (_events, receiver) = mpsc::channel(1);
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+            receiver,
+            cmd_tx,
+            CancellationToken::new(),
+        ));
+        let mut activity = AgentActivity {
+            status: Some(ActivityStatus::Running),
+            kind: AgentActivityKind::CommandExecution {
+                command: "cargo test".to_owned(),
+                display_command: None,
+                output: None,
+                exit_code: None,
+            },
+        };
+        ui.apply_run_update(Some(RunEvent::Activity {
+            item_id: "tool-1".into(),
+            activity: activity.clone(),
+        }));
+        ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Succeeded)));
+
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::CancelTurn)
+        ));
+        assert_eq!(ui.screen, Screen::Conversation);
+
+        activity.status = Some(ActivityStatus::Failed);
+        ui.apply_run_update(Some(RunEvent::Activity {
+            item_id: "tool-1".into(),
+            activity,
+        }));
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert_eq!(ui.screen, Screen::Threads);
     }
