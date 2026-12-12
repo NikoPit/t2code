@@ -86,10 +86,8 @@ impl Threads {
             return;
         };
         thread.updated_at = thread.updated_at.max(Some(std::time::SystemTime::now()));
-        if let Some(first) = self.items.first_mut()
-            && first.same_thread(thread)
-        {
-            first.clone_from(thread);
+        if let Some(existing) = self.items.iter_mut().find(|item| item.same_thread(thread)) {
+            existing.clone_from(thread);
         } else {
             self.upsert_session_thread(session);
         }
@@ -748,6 +746,35 @@ mod tests {
     }
 
     #[test]
+    fn activity_updates_keep_the_thread_in_its_existing_position() {
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        let older = thread("older", "workspace");
+        let focused = thread("focused", "workspace");
+        let newer = thread("newer", "workspace");
+        app.conversation.open(focused.clone(), Vec::new());
+        app.threads.items = vec![newer.clone(), focused.clone(), older.clone()];
+        let session_id = app.conversation.focused_id().unwrap();
+
+        app.apply_session_run_update(
+            session_id,
+            Some(t2code_harness::RunEvent::AssistantMessage {
+                item_id: "reply".into(),
+                text: "Done".to_owned(),
+            }),
+        );
+
+        assert_eq!(
+            app.threads
+                .items
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["newer", "focused", "older"]
+        );
+        assert!(app.threads.items[1].updated_at > focused.updated_at);
+    }
+
+    #[test]
     fn thread_refresh_preserves_known_model_and_reasoning_effort() {
         let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         let mut known = thread("thread-1", "workspace");
@@ -1254,7 +1281,8 @@ mod tests {
         app.submit_prompt("work".to_owned(), Vec::new(), &TestHarness::default())
             .await
             .unwrap();
-        assert_eq!(app.threads.items[0].id, "old");
+        assert_eq!(app.threads.items[0].id, "recent");
+        assert_eq!(app.threads.items[1].id, "old");
         app.apply_thread_refresh_results(listing());
         assert_eq!(app.threads.items[0].id, "old");
     }
