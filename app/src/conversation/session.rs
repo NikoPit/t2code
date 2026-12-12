@@ -4,9 +4,9 @@ use std::{
 };
 
 use t2code_harness::{
-    ActivityStatus, AgentActivity, AgentStatus, ApprovalDecision, ApprovalRequest, Harness,
-    HarnessThread, ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
-    ThreadMessage, ThreadMessageContent,
+    ActivityStatus, AgentActivity, AgentStatus, ApprovalDecision, ApprovalRequest,
+    ElicitationAction, ElicitationRequest, Harness, HarnessThread, ModelSettings, PromptImage,
+    PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessage, ThreadMessageContent,
 };
 
 use super::{
@@ -80,6 +80,7 @@ pub struct ThreadSession {
     active_run_transcript_start: usize,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
+    pub elicitations: VecDeque<ElicitationRequest>,
     next_follow_up_id: u64,
 }
 
@@ -96,6 +97,7 @@ impl ThreadSession {
             active_run_transcript_start: 0,
             status: None,
             approvals: VecDeque::new(),
+            elicitations: VecDeque::new(),
             next_follow_up_id: 0,
         }
     }
@@ -126,6 +128,7 @@ impl ThreadSession {
         self.active_run_transcript_start = self.transcript.len();
         self.session = SessionState::Disconnected;
         self.approvals.clear();
+        self.elicitations.clear();
         self.pending_follow_ups.clear();
         self.status = None;
     }
@@ -161,6 +164,7 @@ impl ThreadSession {
     pub(super) fn session_closed(&mut self) {
         self.session = SessionState::Disconnected;
         self.approvals.clear();
+        self.elicitations.clear();
         self.sync_background_status();
     }
 
@@ -169,6 +173,7 @@ impl ThreadSession {
             session.close().await;
         }
         self.approvals.clear();
+        self.elicitations.clear();
         self.sync_background_status();
     }
 
@@ -252,7 +257,10 @@ impl ThreadSession {
                     id: item_id,
                     content: TranscriptContent::Activity(activity),
                 });
-                if !self.has_active_turn() && self.approvals.is_empty() {
+                if !self.has_active_turn()
+                    && self.approvals.is_empty()
+                    && self.elicitations.is_empty()
+                {
                     self.sync_background_status();
                 }
             }
@@ -291,13 +299,15 @@ impl ThreadSession {
             }
             RunEvent::ApprovalResolved { id } => {
                 self.approvals.retain(|request| request.id != id);
-                if self.approvals.is_empty() {
-                    if self.has_active_turn() {
-                        self.status = Some(AgentStatus::Working);
-                    } else {
-                        self.sync_background_status();
-                    }
-                }
+                self.sync_waiting_status();
+            }
+            RunEvent::ElicitationRequired(request) => {
+                self.elicitations.push_back(request);
+                self.sync_waiting_status();
+            }
+            RunEvent::ElicitationResolved { id } => {
+                self.elicitations.retain(|request| request.id != id);
+                self.sync_waiting_status();
             }
             RunEvent::Finished(outcome) => {
                 for pending in &mut self.pending_follow_ups {
@@ -330,6 +340,7 @@ impl ThreadSession {
                 }
                 self.active_run_transcript_start = self.transcript.len();
                 self.approvals.clear();
+                self.elicitations.clear();
             }
         }
     }
@@ -343,6 +354,7 @@ impl ThreadSession {
         self.session = SessionState::Disconnected;
         self.active_run_transcript_start = self.transcript.len();
         self.approvals.clear();
+        self.elicitations.clear();
         self.status = None;
         self.push_local_entry(
             "local-error",
@@ -365,13 +377,34 @@ impl ThreadSession {
         }
         session.respond(id.clone(), decision).await?;
         self.approvals.retain(|approval| approval.id != id);
+        self.sync_waiting_status();
+        Ok(())
+    }
+
+    fn sync_waiting_status(&mut self) {
         if !self.approvals.is_empty() {
             self.status = Some(AgentStatus::WaitingForApproval);
+        } else if !self.elicitations.is_empty() {
+            self.status = Some(AgentStatus::WaitingForInput);
         } else if self.has_active_turn() {
             self.status = Some(AgentStatus::Working);
         } else {
             self.status = None;
             self.sync_background_status();
+        }
+    }
+
+    pub(super) async fn respond_to_elicitation(
+        &mut self,
+        id: String,
+        action: ElicitationAction,
+    ) -> anyhow::Result<()> {
+        if let Some(session) = self.session.handle()
+            && self.elicitations.iter().any(|request| request.id == id)
+        {
+            session.respond_elicitation(id.clone(), action).await?;
+            self.elicitations.retain(|request| request.id != id);
+            self.sync_waiting_status();
         }
         Ok(())
     }
@@ -392,6 +425,9 @@ impl ThreadSession {
             return Ok(PromptSubmission::Ignored);
         }
 
+        if !self.elicitations.is_empty() {
+            anyhow::bail!("Resolve the pending question first");
+        }
         if self.has_active_turn() {
             if !self.approvals.is_empty() {
                 anyhow::bail!("Resolve the pending approval first");
@@ -420,6 +456,7 @@ impl ThreadSession {
         }
 
         self.approvals.clear();
+        self.elicitations.clear();
         self.status = Some(AgentStatus::Starting);
         if let Some(thread) = &mut self.current_thread
             && thread.preview.trim().is_empty()

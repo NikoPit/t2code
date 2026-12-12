@@ -12,7 +12,10 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo, Responder,
         schema::{
-            CancelNotification, ContentBlock, ImageContent, InitializeResponse, LoadSessionRequest,
+            CancelNotification, CompleteElicitationNotification, ContentBlock,
+            CreateElicitationRequest, CreateElicitationResponse,
+            ElicitationAction as AcpElicitationAction, ElicitationMode as AcpElicitationMode,
+            ElicitationScope, ImageContent, InitializeResponse, LoadSessionRequest,
             NewSessionRequest, PermissionOption, PromptRequest, RequestPermissionOutcome,
             RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
             SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason,
@@ -23,8 +26,8 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, HarnessError, PromptImage, PromptInput, RunEvent, RunOutcome,
-    SessionCommand, SessionHandle,
+    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationResponse, HarnessError,
+    PromptImage, PromptInput, RunEvent, RunOutcome, SessionCommand, SessionHandle,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -36,6 +39,7 @@ use crate::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
         send_request, send_request_raw,
     },
+    elicitation::{from_acp_request, to_acp_response},
     error::{self, is_fatal_session_error, is_not_found},
     models::{apply_model_settings, apply_session_config_overrides},
     transcript::UpdateReducer,
@@ -51,11 +55,95 @@ pub(crate) struct SessionContext {
 
 struct ConnectionStreams {
     target: Arc<SessionTarget>,
+    elicitations: Elicitations,
     updates: mpsc::UnboundedReceiver<SessionUpdate>,
     permissions: mpsc::UnboundedReceiver<(
         RequestPermissionRequest,
         Responder<RequestPermissionResponse>,
     )>,
+}
+
+struct PendingElicitation {
+    responder: Responder<CreateElicitationResponse>,
+    url_id: Option<String>,
+}
+
+struct Elicitations {
+    requests: mpsc::UnboundedReceiver<(
+        CreateElicitationRequest,
+        Responder<CreateElicitationResponse>,
+    )>,
+    completions: mpsc::UnboundedReceiver<CompleteElicitationNotification>,
+    pending: HashMap<String, PendingElicitation>,
+    next_id: u64,
+}
+
+impl Elicitations {
+    async fn forward(
+        &mut self,
+        request: CreateElicitationRequest,
+        responder: Responder<CreateElicitationResponse>,
+        events: &mpsc::Sender<RunEvent>,
+    ) -> bool {
+        self.next_id += 1;
+        let id = self.next_id.to_string();
+        let Some(event) = from_acp_request(id.clone(), &request) else {
+            let _ = responder.respond(CreateElicitationResponse::new(
+                AcpElicitationAction::Decline,
+            ));
+            return true;
+        };
+        let url_id = match &request.mode {
+            AcpElicitationMode::Url(url) => Some(url.elicitation_id.to_string()),
+            _ => None,
+        };
+        self.pending
+            .insert(id, PendingElicitation { responder, url_id });
+        events
+            .send(RunEvent::ElicitationRequired(event))
+            .await
+            .is_ok()
+    }
+
+    async fn respond(&mut self, response: ElicitationResponse, events: &mpsc::Sender<RunEvent>) {
+        if let Some(pending) = self.pending.remove(&response.id) {
+            let reply = to_acp_response(response.action, pending.url_id.is_some());
+            let _ = pending.responder.respond(reply);
+            let _ = events
+                .send(RunEvent::ElicitationResolved { id: response.id })
+                .await;
+        }
+    }
+
+    async fn complete(
+        &mut self,
+        notification: CompleteElicitationNotification,
+        events: &mpsc::Sender<RunEvent>,
+    ) {
+        let url_id = notification.elicitation_id.to_string();
+        let id = self.pending.iter().find_map(|(id, pending)| {
+            (pending.url_id.as_deref() == Some(url_id.as_str())).then(|| id.clone())
+        });
+        if let Some(id) = id {
+            self.respond(
+                ElicitationResponse {
+                    id,
+                    action: ElicitationAction::Accept(Default::default()),
+                },
+                events,
+            )
+            .await;
+        }
+    }
+
+    async fn cancel(&mut self, events: &mpsc::Sender<RunEvent>) {
+        for (id, pending) in self.pending.drain() {
+            let _ = pending
+                .responder
+                .respond(CreateElicitationResponse::new(AcpElicitationAction::Cancel));
+            let _ = events.send(RunEvent::ElicitationResolved { id }).await;
+        }
+    }
 }
 
 struct PendingApproval {
@@ -173,6 +261,9 @@ async fn run_session(
     let notification_target = Arc::clone(&target);
     let notification_tx = update_tx.clone();
     let permission_target = Arc::clone(&target);
+    let elicitation_target = Arc::clone(&target);
+    let (elicitation_tx, elicitation_rx) = mpsc::unbounded_channel();
+    let (completion_tx, completion_rx) = mpsc::unbounded_channel();
 
     let turn_active = Arc::new(AtomicBool::new(true));
     let turn_active_slot = Arc::clone(&turn_active);
@@ -207,6 +298,40 @@ async fn run_session(
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_notification(
+            async move |notification: CompleteElicitationNotification, _cx| {
+                let _ = completion_tx.send(notification);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: CreateElicitationRequest,
+                        responder: Responder<CreateElicitationResponse>,
+                        _cx| {
+                let accepted = match request.scope() {
+                    ElicitationScope::Session(scope) => {
+                        elicitation_target.matches(&scope.session_id)
+                    }
+                    ElicitationScope::Request(_) => {
+                        elicitation_target.accepting_updates.load(Ordering::Acquire)
+                    }
+                    _ => false,
+                };
+                if accepted {
+                    if let Err(error) = elicitation_tx.send((request, responder)) {
+                        let _ = error
+                            .0
+                            .1
+                            .respond(CreateElicitationResponse::new(AcpElicitationAction::Cancel));
+                    }
+                    Ok(())
+                } else {
+                    responder.respond(CreateElicitationResponse::new(AcpElicitationAction::Cancel))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .connect_with(transport, async move |connection| {
             drive_session(
                 connection,
@@ -220,6 +345,12 @@ async fn run_session(
                     target,
                     updates: update_rx,
                     permissions: permission_rx,
+                    elicitations: Elicitations {
+                        requests: elicitation_rx,
+                        completions: completion_rx,
+                        pending: HashMap::new(),
+                        next_id: 0,
+                    },
                 },
                 commands,
                 shutdown,
@@ -269,7 +400,7 @@ async fn wait_startup_abort(
                         ),
                     }).await;
                 }
-                Some(SessionCommand::Approval(_)) => {}
+                Some(SessionCommand::Approval(_) | SessionCommand::Elicitation(_)) => {}
                 None => return StartupAbort::Close(None),
             },
         }
@@ -293,6 +424,7 @@ async fn drive_session(
         target,
         mut updates,
         mut permissions,
+        mut elicitations,
     } = streams;
 
     let initialize = tokio::select! {
@@ -397,6 +529,7 @@ async fn drive_session(
         &mut pending_approvals,
         &mut updates,
         &mut permissions,
+        &mut elicitations,
         &mut commands,
         events,
         turn_active,
@@ -437,6 +570,7 @@ async fn drive_session(
                         &mut pending_approvals,
                         &mut updates,
                         &mut permissions,
+        &mut elicitations,
                         &mut commands,
                         events,
                         turn_active,
@@ -449,6 +583,9 @@ async fn drive_session(
                         close_done = done;
                         break;
                     }
+                }
+                Some(SessionCommand::Elicitation(response)) => {
+                    elicitations.respond(response, events).await;
                 }
                 Some(SessionCommand::Approval(response)) => {
                     if let Some(pending) = pending_approvals.remove(&response.id) {
@@ -469,6 +606,14 @@ async fn drive_session(
                 }
                 None => break,
             },
+            Some((request, responder)) = elicitations.requests.recv() => {
+                if !elicitations.forward(request, responder, events).await {
+                    break;
+                }
+            }
+            Some(completion) = elicitations.completions.recv() => {
+                elicitations.complete(completion, events).await;
+            }
             update = updates.recv() => {
                 let Some(update) = update else {
                     break;
@@ -499,6 +644,7 @@ async fn drive_session(
         }
     }
 
+    elicitations.cancel(events).await;
     cancel_pending_approvals(&mut pending_approvals, events).await;
     close_session_if_supported(&connection, &initialize, session_id).await;
     if let Some(done) = close_done {
@@ -526,6 +672,7 @@ async fn run_turn(
         RequestPermissionRequest,
         Responder<RequestPermissionResponse>,
     )>,
+    elicitations: &mut Elicitations,
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
     events: &mpsc::Sender<RunEvent>,
     turn_active: &Arc<AtomicBool>,
@@ -632,21 +779,25 @@ async fn run_turn(
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => {
-                cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                elicitations.cancel(events).await;
+                    cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                 exit = TurnExit::Shutdown(None);
                 break Ok(RunOutcome::Cancelled);
             }
             _ = events.closed() => {
-                cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                elicitations.cancel(events).await;
+                    cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                 exit = TurnExit::Shutdown(None);
                 break Err(anyhow!("Run closed"));
             }
             command = commands.recv() => match command {
                 Some(SessionCommand::CancelTurn) => {
+                    elicitations.cancel(events).await;
                     cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                     break Ok(RunOutcome::Cancelled);
                 }
                 Some(SessionCommand::Close { done }) => {
+                    elicitations.cancel(events).await;
                     cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                     exit = TurnExit::Shutdown(Some(done));
                     break Ok(RunOutcome::Cancelled);
@@ -661,10 +812,14 @@ async fn run_turn(
                             "ACP does not support follow-up messages while a run is in progress".to_owned(),
                         ),
                     }).await.is_err() {
-                        cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                        elicitations.cancel(events).await;
+                    cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                         exit = TurnExit::Shutdown(None);
                         break Err(anyhow!("Run closed"));
                     }
+                }
+                Some(SessionCommand::Elicitation(response)) => {
+                    elicitations.respond(response, events).await;
                 }
                 Some(SessionCommand::Approval(response)) => {
                     if let Some(pending) = pending_approvals.remove(&response.id) {
@@ -676,11 +831,21 @@ async fn run_turn(
                     }
                 }
                 None => {
+                    elicitations.cancel(events).await;
                     cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                     exit = TurnExit::Shutdown(None);
                     break Ok(RunOutcome::Cancelled);
                 }
             },
+            Some((request, responder)) = elicitations.requests.recv() => {
+                if !elicitations.forward(request, responder, events).await {
+                    exit = TurnExit::Shutdown(None);
+                    break Err(anyhow!("Run closed"));
+                }
+            }
+            Some(completion) = elicitations.completions.recv() => {
+                elicitations.complete(completion, events).await;
+            }
             update = updates.recv() => {
                 let Some(update) = update else {
                     exit = TurnExit::Shutdown(None);
@@ -688,7 +853,8 @@ async fn run_turn(
                 };
                 for event in reducer.apply_live(update) {
                     if events.send(event).await.is_err() {
-                        cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                        elicitations.cancel(events).await;
+                    cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                         exit = TurnExit::Shutdown(None);
                         break;
                     }
@@ -709,6 +875,7 @@ async fn run_turn(
                 )
                 .await
                 {
+                    elicitations.cancel(events).await;
                     cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                     exit = TurnExit::Shutdown(None);
                     break Err(anyhow!("Run closed"));
@@ -744,6 +911,7 @@ async fn run_turn(
         }
     };
 
+    elicitations.cancel(events).await;
     cancel_pending_approvals(pending_approvals, events).await;
     reducer.finish_run();
 

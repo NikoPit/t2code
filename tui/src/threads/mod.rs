@@ -167,6 +167,7 @@ impl ThreadListView {
                 let initial_indent = format!("  {marker}");
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
                 let status = match conversations.thread_state(thread) {
+                    ThreadState::WaitingForInput => Some(("(Waiting for input)", Color::Yellow)),
                     ThreadState::WaitingForApproval => {
                         Some(("(Waiting for approval)", Color::Yellow))
                     }
