@@ -746,7 +746,7 @@ async fn run_turn(
         }
     };
 
-    let current_options = std::mem::take(config_options);
+    let current_options = config_options.clone();
     let applied_options = tokio::select! {
         result = async {
             let options = apply_model_settings(connection, session_id, current_options, &input.model_settings).await?;

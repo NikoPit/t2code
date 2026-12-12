@@ -309,6 +309,26 @@ mod tests {
         app
     }
 
+    #[tokio::test]
+    async fn resolving_background_approval_clears_waiting_status() {
+        let mut app = conversation_app();
+        let harness = TestHarness::default();
+        app.submit_prompt("Start".to_owned(), Vec::new(), &harness)
+            .await
+            .unwrap();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "background".to_owned(),
+            description: "Approve background work".to_owned(),
+        }));
+        app.apply_run_event(RunEvent::ApprovalResolved {
+            id: "background".to_owned(),
+        });
+        let session = app.conversation().focused_session().unwrap();
+        assert!(session.approvals.is_empty());
+        assert_eq!(session.status, None);
+    }
+
     #[test]
     fn unread_completion_survives_restarts_until_viewed() {
         let directory = tempfile::tempdir().unwrap();

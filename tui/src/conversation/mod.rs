@@ -17,6 +17,7 @@ mod approval;
 mod commands;
 mod elicitation;
 mod input;
+pub(crate) use input::image_preview;
 
 use self::activity::render_activity;
 use self::approval::ApprovalPrompt;
@@ -1079,6 +1080,18 @@ mod tests {
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn deleting_after_confirmation_uses_replacement_thread_id() {
+        let mut ui = conversation_ui();
+        let harness = TestHarness::default();
+        ui.show_threads();
+        dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
+        apply_run_event(&mut ui, RunEvent::ThreadIdChanged("replacement".into()));
+        dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
+        assert_eq!(harness.deleted_threads.lock().unwrap()[0].1, "replacement");
+        assert!(ui.app.threads().items().is_empty());
+    }
 
     #[test]
     fn saved_user_images_render_above_their_message_after_reopening() {
@@ -2525,13 +2538,17 @@ mod tests {
     #[test]
     fn rejected_follow_up_returns_to_an_empty_composer() {
         let mut ui = conversation_ui();
+        let image = PromptImage {
+            mime_type: "image/png".to_owned(),
+            data: vec![1, 2, 3].into(),
+        };
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .pending_follow_ups
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please check this".to_owned(),
-                images: Vec::new(),
+                images: vec![image.clone()],
                 error: None,
             });
 
@@ -2544,6 +2561,8 @@ mod tests {
         );
 
         assert_eq!(ui.conversation.input.lines(), &["please check this"]);
+        assert_eq!(ui.conversation.pending_images.len(), 1);
+        assert_eq!(ui.conversation.pending_images[0].image, image);
         assert!(
             ui.app
                 .conversation()
