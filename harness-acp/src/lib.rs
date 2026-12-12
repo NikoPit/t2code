@@ -512,6 +512,11 @@ impl Harness for AcpHarness {
                     HarnessThread {
                         id,
                         harness_id: HarnessId::from(harness_id),
+                        updated_at: info
+                            .updated_at
+                            .as_deref()
+                            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                            .map(Into::into),
                         name: info.title.filter(|title| !title.trim().is_empty()),
                         preview: String::new(),
                         working_dir: (!info.cwd.as_os_str().is_empty()).then_some(info.cwd),
@@ -626,6 +631,7 @@ impl Harness for AcpHarness {
             Ok(HarnessThread {
                 id,
                 harness_id: HarnessId::from(harness_id),
+                updated_at: Some(std::time::SystemTime::now()),
                 name: None,
                 preview: String::new(),
                 working_dir: Some(original_working_dir),
@@ -860,6 +866,8 @@ mod tests {
         supports_resume: bool,
         supports_close: bool,
         supports_images: bool,
+        steering_outcome: Option<&'static str>,
+        steers: Arc<Mutex<Vec<serde_json::Value>>>,
         repeat_list_cursor: bool,
         resume_not_found: bool,
         resume_internal_no_rollout: bool,
@@ -927,6 +935,7 @@ mod tests {
             let load_model = Arc::clone(&current_model);
             let load_effort = Arc::clone(&current_effort);
             let prompt_state = state.clone();
+            let steer_state = state.clone();
             let prompt_cancel = Arc::clone(&cancel_notify);
             let cancel_state = state.clone();
             let cancel_trigger = Arc::clone(&cancel_notify);
@@ -960,9 +969,11 @@ mod tests {
                                 PromptCapabilities::new().image(init_state.supports_images),
                             )
                             .session_capabilities(session_caps);
-                        responder.respond(
-                            InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps),
-                        )
+                        let mut response = InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps);
+                        if init_state.steering_outcome.is_some() {
+                            response.meta = Some([("steering".into(), json!({"supported": true}))].into_iter().collect());
+                        }
+                        responder.respond(response)
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -970,7 +981,8 @@ mod tests {
                     async move |req: ListSessionsRequest, responder, _cx| {
                         if req.cursor.is_none() {
                             let response = ListSessionsResponse::new(vec![
-                                SessionInfo::new("sess-1", "/work/alpha").title("First chat"),
+                                SessionInfo::new("sess-1", "/work/alpha").title("First chat")
+                                    .updated_at("1970-01-01T08:00:00.500+08:00"),
                             ])
                             .next_cursor("page-2");
                             responder.respond(response)
@@ -982,7 +994,7 @@ mod tests {
                             responder.respond(ListSessionsResponse::new(vec![SessionInfo::new(
                                 "sess-2",
                                 "/work/beta",
-                            )]))
+                            ).updated_at("invalid")]))
                         }
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1273,6 +1285,14 @@ mod tests {
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
+                .on_receive_request(
+                    async move |req: agent_client_protocol::UntypedMessage, responder, _cx| {
+                        assert_eq!(req.method(), "_session/steering");
+                        steer_state.steers.lock().unwrap().push(req.params);
+                        responder.respond(json!({"outcome": steer_state.steering_outcome}))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .connect_to(agent_channel)
                 .await;
         });
@@ -1309,6 +1329,11 @@ mod tests {
         assert_eq!(threads.len(), 2);
         assert_eq!(threads[0].id, "sess-1");
         assert_eq!(threads[0].name.as_deref(), Some("First chat"));
+        assert_eq!(
+            threads[0].updated_at,
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(500))
+        );
+        assert_eq!(threads[1].updated_at, None);
         assert_eq!(threads[0].working_dir, Some(PathBuf::from("/work/alpha")));
         assert_eq!(threads[0].model, "Model A");
         assert_eq!(threads[0].reasoning_effort, "low");
@@ -1502,6 +1527,90 @@ mod tests {
             .await
             .unwrap();
         session
+    }
+
+    #[tokio::test]
+    async fn steering_only_injects_into_the_running_prompt() {
+        for outcome in [
+            Some("injected"),
+            Some("promptRequired"),
+            Some("failed"),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = MockAgentState {
+                steering_outcome: outcome,
+                block_prompt_until_cancel: true,
+                ..MockAgentState::full()
+            };
+            let mut handle = open_and_send(
+                &state.harness(),
+                dir.path(),
+                "sess-1",
+                "Work",
+                vec![],
+                ModelSettings::default(),
+            )
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut confirmed = false;
+                while let Some(event) = handle.next_event().await {
+                    match event {
+                        RunEvent::AssistantTextDelta { .. } => {
+                            handle
+                                .queue_follow_up(
+                                    "fu".into(),
+                                    "Look".into(),
+                                    vec![t2code_harness::PromptImage {
+                                        mime_type: "image/png".into(),
+                                        data: b"png".to_vec().into(),
+                                    }],
+                                )
+                                .unwrap();
+                        }
+                        RunEvent::FollowUpAccepted { id, text } => {
+                            assert_eq!(outcome, Some("injected"));
+                            assert_eq!(id, "fu");
+                            assert_eq!(text, "Look");
+                            confirmed = true;
+                            handle.cancel_turn();
+                        }
+                        RunEvent::FollowUpRejected { id, error } => {
+                            assert_ne!(outcome, Some("injected"), "{error}");
+                            assert_eq!(id, "fu");
+                            confirmed = true;
+                            handle.cancel_turn();
+                        }
+                        RunEvent::Finished(result) => {
+                            assert_eq!(result, RunOutcome::Cancelled);
+                            assert!(confirmed);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("session closed before cancellation");
+            })
+            .await
+            .unwrap();
+            assert_eq!(state.prompt_count.load(Ordering::SeqCst), 1);
+            let steers = state.steers.lock().unwrap();
+            if outcome.is_some() {
+                assert_eq!(
+                    steers.as_slice(),
+                    &[json!({
+                        "sessionId": "sess-1",
+                        "prompt": [
+                            {"type": "text", "text": "Look"},
+                            {"type": "image", "mimeType": "image/png", "data": "cG5n"}
+                        ],
+                        "_meta": {"steering": {"idleBehavior": "promptRequired"}}
+                    })]
+                );
+            } else {
+                assert!(steers.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

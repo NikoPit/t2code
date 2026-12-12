@@ -460,10 +460,7 @@ impl ConversationView {
             let preview_y = area.bottom().saturating_sub(1);
             let label = truncate_with_ellipsis(&url, area.width.saturating_sub(1));
             frame.render_widget(
-                Paragraph::new(Span::styled(
-                    label,
-                    Style::default().fg(Color::DarkGray),
-                )),
+                Paragraph::new(Span::styled(label, Style::default().fg(Color::DarkGray))),
                 Rect::new(area.x, preview_y, area.width, 1),
             );
         }
@@ -1342,6 +1339,7 @@ mod tests {
         let thread = HarnessThread {
             id: "thread-1".to_owned(),
             harness_id: t2code_harness::HarnessId::from("codex"),
+            updated_at: None,
             name: Some("New thread".to_owned()),
             preview: String::new(),
             working_dir: None,
