@@ -26,9 +26,6 @@ pub struct TestHarness {
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
-    pub quota_status: Option<QuotaSnapshot>,
-    pub quota_error: Option<String>,
-    pub quota_calls: Mutex<usize>,
 }
 
 impl TestHarness {
@@ -201,13 +198,5 @@ impl Harness for TestHarness {
             }
         });
         Ok(SessionHandle::new(events, cmd_tx, shutdown).with_follow_ups(false))
-    }
-
-    async fn quota_status(&self) -> Result<Option<QuotaSnapshot>> {
-        *self.quota_calls.lock().unwrap() += 1;
-        if let Some(error) = &self.quota_error {
-            anyhow::bail!("{error}");
-        }
-        Ok(self.quota_status.clone())
     }
 }
