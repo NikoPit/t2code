@@ -452,6 +452,21 @@ impl ConversationView {
                 |_, _| {},
             );
         }
+
+        if let Some((hover_x, hover_y)) = self.hover_position
+            && area.height >= 2
+            && let Some(url) = self.link_at(hover_x, hover_y)
+        {
+            let preview_y = area.bottom().saturating_sub(1);
+            let label = truncate_with_ellipsis(&url, area.width.saturating_sub(1));
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    label,
+                    Style::default().fg(Color::DarkGray),
+                )),
+                Rect::new(area.x, preview_y, area.width, 1),
+            );
+        }
     }
 
     pub(super) fn link_at(&self, column: u16, row: u16) -> Option<String> {
