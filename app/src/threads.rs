@@ -1,4 +1,4 @@
-use std::{collections::HashSet, future::Future, path::PathBuf, time::Duration};
+use std::{cmp::Reverse, collections::HashSet, future::Future, path::PathBuf, time::Duration};
 
 use crate::conversation::ThreadSession;
 use anyhow::{Context, Result};
@@ -43,6 +43,7 @@ impl ThreadOperation {
 
 #[derive(Default)]
 pub struct Threads {
+    /// Newest activity first. The UI groups threads by source directory.
     pub items: Vec<HarnessThread>,
     pub active_operation: Option<ThreadOperation>,
 }
@@ -77,24 +78,22 @@ impl Threads {
         self.items.retain(|thread| !session.matches_thread(thread));
         self.items
             .insert(position.min(self.items.len()), thread.clone());
-        self.items = group_threads_by_directory(std::mem::take(&mut self.items));
+        self.items.sort_by_key(|thread| Reverse(thread.updated_at));
     }
-}
 
-pub(super) fn group_threads_by_directory(threads: Vec<HarnessThread>) -> Vec<HarnessThread> {
-    let mut groups = Vec::<(Option<PathBuf>, Vec<HarnessThread>)>::new();
-    for thread in threads {
-        let directory = thread.working_dir.clone();
-        if let Some((_, group)) = groups.iter_mut().find(|(path, _)| *path == directory) {
-            group.push(thread);
+    pub(super) fn record_activity(&mut self, session: &mut ThreadSession) {
+        let Some(thread) = &mut session.current_thread else {
+            return;
+        };
+        thread.updated_at = thread.updated_at.max(Some(std::time::SystemTime::now()));
+        if let Some(first) = self.items.first_mut()
+            && first.same_thread(thread)
+        {
+            first.clone_from(thread);
         } else {
-            groups.push((directory, vec![thread]));
+            self.upsert_session_thread(session);
         }
     }
-    groups
-        .into_iter()
-        .flat_map(|(_, threads)| threads)
-        .collect()
 }
 
 /// Lists threads from every harness in `harnesses` concurrently, with an optional per-harness timeout.
@@ -258,6 +257,8 @@ impl crate::App {
                 .iter_mut()
                 .find(|thread| session.matches_thread(thread) && thread.id == current.id)
             {
+                // A listing can predate local messages or omit the timestamp.
+                thread.updated_at = thread.updated_at.max(current.updated_at);
                 if thread.preview.trim().is_empty() {
                     thread.preview.clone_from(&current.preview);
                 }
@@ -275,14 +276,14 @@ impl crate::App {
                 pending.push((*session_id, current.clone()));
             }
         }
-        pending.sort_by_key(|(session_id, _)| std::cmp::Reverse(*session_id));
+        pending.sort_by_key(|(session_id, _)| Reverse(*session_id));
         let mut threads = pending
             .into_iter()
             .map(|(_, thread)| thread)
             .chain(items)
             .collect::<Vec<_>>();
-        threads.sort_by_key(|thread| self.conversation.thread_state(thread));
-        self.threads.items = group_threads_by_directory(threads);
+        threads.sort_by_key(|thread| Reverse(thread.updated_at));
+        self.threads.items = threads;
     }
 
     pub fn open_created_thread(&mut self, thread: HarnessThread) {
@@ -555,6 +556,7 @@ mod tests {
         HarnessThread {
             id: id.to_owned(),
             harness_id: HarnessId::from("test"),
+            updated_at: None,
             name: None,
             preview: String::new(),
             working_dir: Some(PathBuf::from(working_dir)),
@@ -690,21 +692,6 @@ mod tests {
             .unwrap()
             .path();
         assert!(worktree.join("file.txt").is_file());
-    }
-
-    #[test]
-    fn groups_threads_without_changing_the_order_within_each_directory() {
-        let grouped = group_threads_by_directory(vec![
-            thread("first-1", "first"),
-            thread("second", "second"),
-            thread("first-2", "first"),
-        ]);
-
-        let ids = grouped
-            .iter()
-            .map(|thread| thread.id.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(ids, ["first-1", "first-2", "second"]);
     }
 
     #[tokio::test]
@@ -860,7 +847,7 @@ mod tests {
         app.open_created_thread(first.clone());
         app.open_created_thread(second.clone());
         app.open_created_thread(third.clone());
-        let expected = vec![third, first, second];
+        let expected = vec![third, second, first];
 
         for _ in 0..2 {
             assert!(
@@ -1042,6 +1029,7 @@ mod tests {
             listed_threads: Some(vec![HarnessThread {
                 id: "shared-id".to_owned(),
                 harness_id: HarnessId::from("codex"),
+                updated_at: None,
                 name: Some("Codex thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
@@ -1051,6 +1039,7 @@ mod tests {
             created_thread: Some(HarnessThread {
                 id: "codex-new".to_owned(),
                 harness_id: HarnessId::from("codex"),
+                updated_at: None,
                 name: None,
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
@@ -1065,6 +1054,7 @@ mod tests {
             listed_threads: Some(vec![HarnessThread {
                 id: "shared-id".to_owned(),
                 harness_id: HarnessId::from("antigravity"),
+                updated_at: None,
                 name: Some("Antigravity thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
@@ -1074,6 +1064,7 @@ mod tests {
             created_thread: Some(HarnessThread {
                 id: "agy-new".to_owned(),
                 harness_id: HarnessId::from("antigravity"),
+                updated_at: None,
                 name: None,
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
@@ -1211,92 +1202,59 @@ mod tests {
         assert!(app.threads.active_operation.is_none());
     }
 
-    #[tokio::test]
-    async fn thread_refresh_orders_by_status_priority_before_directory_grouping() {
-        use t2code_harness::{ApprovalRequest, RunEvent, RunOutcome};
-
-        let harness = TestHarness::default();
+    #[test]
+    fn refresh_merges_harnesses_by_activity_and_keeps_ties_in_listing_order() {
         let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
-
-        let other_dir_idle = thread("other-idle", "dir-other");
-        let running_dir_idle = thread("running-dir-idle", "dir-running");
-        let running_dir_running = thread("running-dir-running", "dir-running");
-        let unread_dir_idle = thread("unread-dir-idle", "dir-unread");
-        let unread_dir_unread = thread("unread-dir-unread", "dir-unread");
-        let approval_dir_idle = thread("approval-dir-idle", "dir-approval");
-        let approval_dir_running = thread("approval-dir-running", "dir-approval");
-        let approval_dir_unread = thread("approval-dir-unread", "dir-approval");
-        let approval_dir_waiting = thread("approval-dir-waiting", "dir-approval");
-
-        for unread in [&unread_dir_unread, &approval_dir_unread] {
-            app.conversation.open(unread.clone(), Vec::new());
-            assert!(
-                app.submit_prompt("work".to_owned(), Vec::new(), &harness)
-                    .await
-                    .unwrap()
-                    .entry_id()
-                    .is_some()
-            );
-            app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
-        }
-        for running in [&running_dir_running, &approval_dir_running] {
-            app.conversation.open(running.clone(), Vec::new());
-            assert!(
-                app.submit_prompt("work".to_owned(), Vec::new(), &harness)
-                    .await
-                    .unwrap()
-                    .entry_id()
-                    .is_some()
-            );
-        }
-        app.conversation
-            .open(approval_dir_waiting.clone(), Vec::new());
-        assert!(
-            app.submit_prompt("work".to_owned(), Vec::new(), &harness)
-                .await
-                .unwrap()
-                .entry_id()
-                .is_some()
-        );
-        app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
-            id: "approval-1".to_owned(),
-            description: "Run command".to_owned(),
-        }));
-
-        assert!(
-            app.apply_thread_refresh_results(test_refresh_result(Ok(vec![
-                other_dir_idle,
-                running_dir_idle,
-                running_dir_running,
-                unread_dir_idle,
-                unread_dir_unread,
-                approval_dir_idle,
-                approval_dir_running,
-                approval_dir_unread,
-                approval_dir_waiting,
-            ])))
-            .updated
-        );
-
+        let dated = |id, seconds| HarnessThread {
+            updated_at: Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds)),
+            ..thread(id, "workspace")
+        };
+        let mut results = test_refresh_result(Ok(vec![
+            thread("unknown", "workspace"),
+            dated("old", 1),
+            dated("first", 2),
+        ]));
+        results.push(HarnessThreadListResult {
+            harness_id: "other".into(),
+            display_name: "Other".to_owned(),
+            result: Ok(vec![
+                HarnessThread {
+                    harness_id: "other".into(),
+                    ..dated("new", 3)
+                },
+                HarnessThread {
+                    harness_id: "other".into(),
+                    ..dated("second", 2)
+                },
+            ]),
+        });
+        app.apply_thread_refresh_results(results);
         let ids = app
             .threads
             .items
             .iter()
             .map(|thread| thread.id.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(
-            ids,
-            [
-                "approval-dir-waiting",
-                "approval-dir-unread",
-                "approval-dir-running",
-                "approval-dir-idle",
-                "unread-dir-unread",
-                "unread-dir-idle",
-                "running-dir-running",
-                "running-dir-idle",
-                "other-idle",
-            ]
-        );
+        assert_eq!(ids, ["new", "first", "second", "old", "unknown"]);
+    }
+
+    #[tokio::test]
+    async fn local_prompt_stays_recent_after_a_stale_refresh() {
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        let recent = HarnessThread {
+            updated_at: Some(std::time::UNIX_EPOCH),
+            ..thread("recent", "workspace")
+        };
+        let old = thread("old", "workspace");
+        let listing = || test_refresh_result(Ok(vec![recent.clone(), old.clone()]));
+        app.apply_thread_refresh_results(listing());
+        app.open_loaded_thread(old.clone(), Vec::new());
+        assert_eq!(app.threads.items[0].id, "recent");
+        app.submit_prompt("work".to_owned(), Vec::new(), &TestHarness::default())
+            .await
+            .unwrap();
+        assert_eq!(app.threads.items[0].id, "old");
+        app.apply_thread_refresh_results(listing());
+        assert_eq!(app.threads.items[0].id, "old");
     }
 }

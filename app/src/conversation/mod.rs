@@ -102,8 +102,7 @@ impl TranscriptEntry {
     }
 }
 
-/// Activity state of a thread. Variant order defines its sort order in the thread list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadState {
     WaitingForApproval,
     Unread,
@@ -356,6 +355,7 @@ mod tests {
             HarnessThread {
                 id: "thread-1".to_owned(),
                 harness_id: HarnessId::from("test"),
+                updated_at: None,
                 name: None,
                 preview: String::new(),
                 working_dir: None,
@@ -799,6 +799,7 @@ mod tests {
         let thread_b = HarnessThread {
             id: "thread-2".to_owned(),
             harness_id: HarnessId::from("test"),
+            updated_at: None,
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),

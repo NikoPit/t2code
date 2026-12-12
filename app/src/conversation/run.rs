@@ -54,6 +54,15 @@ impl App {
             return;
         };
         let thread_id_changed = matches!(event, Some(RunEvent::ThreadIdChanged(_)));
+        let new_content = matches!(
+            event,
+            Some(
+                RunEvent::AssistantMessage { .. }
+                    | RunEvent::AssistantTextDelta { .. }
+                    | RunEvent::Activity { .. }
+                    | RunEvent::FollowUpAccepted { .. }
+            )
+        );
         let finished = matches!(event, Some(RunEvent::Finished(_)) | None);
         let post_turn_assistant = !session.has_active_turn()
             && matches!(
@@ -70,6 +79,8 @@ impl App {
             !session.has_active_turn() && was_running && !session.is_running();
         if thread_id_changed {
             self.threads.upsert_session_thread(session);
+        } else if new_content {
+            self.threads.record_activity(session);
         }
         let current_thread = session.current_thread.clone();
         if let Some(thread) = current_thread {
@@ -144,7 +155,7 @@ impl App {
             .submit_prompt(working_dir, prompt, images, harness)
             .await?;
         if submission.entry_id().is_some() {
-            self.threads.upsert_session_thread(session);
+            self.threads.record_activity(session);
         }
         Ok(submission)
     }
