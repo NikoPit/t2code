@@ -274,6 +274,15 @@ fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
         }
     }
 
+    let source = app.worktree_source_directory(app.working_dir());
+    let current = source.as_deref().unwrap_or(app.working_dir());
+    if let Some(index) = groups
+        .iter()
+        .position(|(path, _)| path.as_deref() == Some(current))
+    {
+        groups[..=index].rotate_right(1);
+    }
+
     let limit = app.config().threads_per_directory;
     groups
         .into_iter()
@@ -664,7 +673,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
         assert_eq!(ui.threads.pending_delete.as_ref().unwrap().id, "worktree");
         dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
-        assert_eq!(ui.selected_thread().unwrap().id, "source");
+        assert_eq!(ui.selected_thread().unwrap().id, "other");
         assert!(
             ui.app
                 .threads()
@@ -812,7 +821,7 @@ mod tests {
             approval_thread,
         ];
         let now = std::time::SystemTime::now();
-        for (thread, seconds) in listed.iter_mut().zip([2, 4, 1, 6, 3, 5]) {
+        for (thread, seconds) in listed.iter_mut().zip([2, 4, 1, 5, 3, 6]) {
             thread.updated_at = Some(now + std::time::Duration::from_secs(seconds));
         }
         let refresh = || test_refresh_results(Ok(listed.clone()));
@@ -1396,13 +1405,13 @@ mod tests {
     }
 
     #[test]
-    fn thread_list_groups_directories_with_a_blank_line_between_groups() {
+    fn thread_list_shows_the_current_directory_first_and_separates_groups() {
         use std::path::PathBuf;
 
         let first_directory = PathBuf::from("work").join("first");
         let second_directory = PathBuf::from("work").join("second");
         let mut ui = Tui::new(
-            std::env::temp_dir(),
+            first_directory.clone(),
             test_harnesses(),
             t2code_app::Config::default(),
         );
@@ -1438,6 +1447,7 @@ mod tests {
                 reasoning_effort: "default".to_owned(),
             },
         ];
+        threads_mut(&mut ui.app).items.swap(0, 1);
 
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
