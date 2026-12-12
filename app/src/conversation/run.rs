@@ -87,9 +87,9 @@ impl App {
     }
 
     pub async fn shutdown(&mut self) {
-        for session in self.conversation.sessions.values() {
+        for session in self.conversation.sessions.values_mut() {
             if session.has_active_turn()
-                && let Some(handle) = session.session.handle()
+                && let Some(handle) = session.session.handle_mut()
             {
                 handle.cancel_turn();
             }
@@ -168,7 +168,7 @@ impl App {
         if !session.has_active_turn() && (session.status.is_none() || !session.is_running()) {
             return false;
         }
-        let Some(handle) = session.session.handle() else {
+        let Some(handle) = session.session.handle_mut() else {
             return false;
         };
         if !handle.cancel_turn() {

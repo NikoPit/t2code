@@ -197,6 +197,7 @@ impl Harness for TestHarness {
                 }
             }
         });
-        Ok(SessionHandle::new(events, cmd_tx, shutdown).with_follow_ups(false))
+        Ok(SessionHandle::new(events, cmd_tx, shutdown)
+            .with_follow_ups(crate::FollowUpMode::Disabled))
     }
 }

@@ -414,7 +414,7 @@ impl crate::App {
         };
         if let Some(session) = self.conversation.session_mut(session_id)
             && session.has_active_turn()
-            && let Some(handle) = session.session.handle()
+            && let Some(handle) = session.session.handle_mut()
         {
             handle.cancel_turn();
         }
