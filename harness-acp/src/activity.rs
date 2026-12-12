@@ -69,6 +69,7 @@ pub(crate) fn tool_call_activities(
 ) -> Vec<(TranscriptMessageId, AgentActivity)> {
     let status = Some(tool_status(tool_call.status));
 
+    // Handle diffs first (FileChange)
     let diffs = tool_call
         .content
         .iter()
@@ -101,27 +102,16 @@ pub(crate) fn tool_call_activities(
     }
 
     let output = extract_output(tool_call, terminal_meta);
-
-    if tool_call.kind == ToolKind::Execute {
-        let command = extract_command(tool_call);
-        return vec![(
-            tool_call.tool_call_id.to_string().into(),
-            AgentActivity {
-                status,
-                kind: AgentActivityKind::CommandExecution {
-                    display_command: display_command(&command),
-                    command,
-                    output,
-                    exit_code: extract_exit_code(
-                        tool_call.raw_output.as_ref(),
-                        terminal_meta.exit_code,
-                    ),
-                },
-            },
-        )];
-    }
-
     let input = tool_call.raw_input.clone().unwrap_or(Value::Null);
+    let title = (!tool_call.title.trim().is_empty()).then(|| tool_call.title.clone());
+    let tool_name = tool_call
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+
+    // Check for MCP tools first
     if let Some((server, tool)) = tool_call.name.as_deref().and_then(parse_mcp_tool_name) {
         return vec![(
             tool_call.tool_call_id.to_string().into(),
@@ -137,76 +127,237 @@ pub(crate) fn tool_call_activities(
         )];
     }
 
-    // Handle specific tool types
-    if let Some(tool_name) = tool_call.name.as_deref() {
-        let tool_name_lower = tool_name.to_lowercase();
+    // Match on ToolKind to determine activity type
+    match tool_call.kind {
+        ToolKind::Execute => {
+            let command = extract_command(tool_call);
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::CommandExecution {
+                        display_command: display_command(&command),
+                        command,
+                        output,
+                        exit_code: extract_exit_code(
+                            tool_call.raw_output.as_ref(),
+                            terminal_meta.exit_code,
+                        ),
+                    },
+                },
+            )]
+        }
+        ToolKind::Read => {
+            // Check tool name for specific read operations
+            if let Some(tool_name_str) = tool_call.name.as_deref() {
+                let tool_name_lower = tool_name_str.to_lowercase();
 
-        // ReadFile tool
-        if tool_name_lower.contains("read") && tool_name_lower.contains("file") {
+                // ListDirectory operation
+                if (tool_name_lower.contains("list") || tool_name_lower.contains("ls"))
+                    && (tool_name_lower.contains("dir") || tool_name_lower.contains("directory"))
+                {
+                    if let Some(path) = extract_file_path(&input) {
+                        return vec![(
+                            tool_call.tool_call_id.to_string().into(),
+                            AgentActivity {
+                                status,
+                                kind: AgentActivityKind::ListDirectory {
+                                    path,
+                                    entries: output,
+                                },
+                            },
+                        )];
+                    }
+                }
+            }
+
+            // Try to extract path for file reads
             if let Some(path) = extract_file_path(&input) {
-                return vec![(
+                vec![(
                     tool_call.tool_call_id.to_string().into(),
                     AgentActivity {
                         status,
                         kind: AgentActivityKind::ReadFile { path, content: output },
                     },
-                )];
+                )]
+            } else {
+                // Generic read operation
+                let name = title
+                    .or_else(|| tool_name.clone())
+                    .unwrap_or_else(|| "Read".to_owned());
+                vec![(
+                    tool_call.tool_call_id.to_string().into(),
+                    AgentActivity {
+                        status,
+                        kind: AgentActivityKind::Read { name, input, output },
+                    },
+                )]
             }
         }
-
-        // WriteFile tool
-        if tool_name_lower.contains("write") && tool_name_lower.contains("file") {
+        ToolKind::Edit => {
+            // Try to extract path for file writes
             if let Some(path) = extract_file_path(&input) {
-                return vec![(
+                vec![(
                     tool_call.tool_call_id.to_string().into(),
                     AgentActivity {
                         status,
                         kind: AgentActivityKind::WriteFile { path, content: output },
                     },
-                )];
-            }
-        }
-
-        // ListDirectory tool
-        if (tool_name_lower.contains("list") || tool_name_lower.contains("ls"))
-            && (tool_name_lower.contains("dir") || tool_name_lower.contains("directory")) {
-            if let Some(path) = extract_file_path(&input) {
-                return vec![(
+                )]
+            } else {
+                // Generic edit operation
+                let name = tool_name
+                    .or(title)
+                    .unwrap_or_else(|| "Edit".to_owned());
+                vec![(
                     tool_call.tool_call_id.to_string().into(),
                     AgentActivity {
                         status,
-                        kind: AgentActivityKind::ListDirectory { path, entries: output },
+                        kind: AgentActivityKind::ToolCall {
+                            name,
+                            input,
+                            output,
+                        },
                     },
-                )];
+                )]
             }
         }
+        ToolKind::Delete => {
+            let name = tool_name
+                .or(title)
+                .unwrap_or_else(|| "Delete".to_owned());
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::ToolCall {
+                        name,
+                        input,
+                        output,
+                    },
+                },
+            )]
+        }
+        ToolKind::Move => {
+            let name = tool_name
+                .or(title)
+                .unwrap_or_else(|| "Move".to_owned());
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::ToolCall {
+                        name,
+                        input,
+                        output,
+                    },
+                },
+            )]
+        }
+        ToolKind::Search => {
+            let name = tool_name
+                .or(title)
+                .unwrap_or_else(|| "Search".to_owned());
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::ToolCall {
+                        name,
+                        input,
+                        output,
+                    },
+                },
+            )]
+        }
+        ToolKind::Think => {
+            let name = tool_name
+                .or(title)
+                .unwrap_or_else(|| "Think".to_owned());
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::ToolCall {
+                        name,
+                        input,
+                        output,
+                    },
+                },
+            )]
+        }
+        ToolKind::Fetch => {
+            let name = tool_name
+                .or(title)
+                .unwrap_or_else(|| "Fetch".to_owned());
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::ToolCall {
+                        name,
+                        input,
+                        output,
+                    },
+                },
+            )]
+        }
+        ToolKind::SwitchMode => {
+            let name = tool_name
+                .or(title)
+                .unwrap_or_else(|| "Switch Mode".to_owned());
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::ToolCall {
+                        name,
+                        input,
+                        output,
+                    },
+                },
+            )]
+        }
+        ToolKind::Other => {
+            let name = if input.is_null() {
+                title.or(tool_name)
+            } else {
+                tool_name.or(title)
+            }
+            .unwrap_or_else(|| "Tool".to_owned());
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::ToolCall {
+                        name,
+                        input,
+                        output,
+                    },
+                },
+            )]
+        }
+        _ => {
+            // Fallback for future ToolKind variants
+            let name = if input.is_null() {
+                title.or(tool_name)
+            } else {
+                tool_name.or(title)
+            }
+            .unwrap_or_else(|| "Tool".to_owned());
+            vec![(
+                tool_call.tool_call_id.to_string().into(),
+                AgentActivity {
+                    status,
+                    kind: AgentActivityKind::ToolCall {
+                        name,
+                        input,
+                        output,
+                    },
+                },
+            )]
+        }
     }
-
-    let title = (!tool_call.title.trim().is_empty()).then(|| tool_call.title.clone());
-    let tool_name = tool_call
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned);
-    let name = if input.is_null() {
-        title.or(tool_name)
-    } else {
-        tool_name.or(title)
-    }
-    .unwrap_or_else(|| "Tool".to_owned());
-
-    vec![(
-        tool_call.tool_call_id.to_string().into(),
-        AgentActivity {
-            status,
-            kind: AgentActivityKind::ToolCall {
-                name,
-                input,
-                output,
-            },
-        },
-    )]
 }
 
 /// Formats a human-readable approval prompt for an ACP permission request.
@@ -710,7 +861,7 @@ mod tests {
             tool_call_activities(&title_only_read, &read_meta)[0].1,
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
-                kind: AgentActivityKind::ToolCall {
+                kind: AgentActivityKind::Read {
                     name: "Read file '/tmp/note.txt'".to_owned(),
                     input: Value::Null,
                     output: Some("alpha\nbeta\n".to_owned()),
@@ -770,6 +921,47 @@ mod tests {
                 kind: AgentActivityKind::ListDirectory {
                     path: "/tmp".to_owned(),
                     entries: Some("file1.txt\nfile2.txt".to_owned()),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn maps_read_tool_calls() {
+        let empty_meta = ToolCallTerminalMeta::default();
+
+        let read_tool = ToolCall::new("read-1", "Query database")
+            .name("query")
+            .kind(ToolKind::Read)
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({"query": "SELECT * FROM users"}))
+            .raw_output(json!("3 rows returned"));
+        assert_eq!(
+            tool_call_activities(&read_tool, &empty_meta)[0].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::Read {
+                    name: "Query database".to_owned(),
+                    input: json!({"query": "SELECT * FROM users"}),
+                    output: Some("3 rows returned".to_owned()),
+                },
+            }
+        );
+
+        let read_no_title = ToolCall::new("read-2", "")
+            .name("get_config")
+            .kind(ToolKind::Read)
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({"key": "timeout"}))
+            .raw_output(json!("30s"));
+        assert_eq!(
+            tool_call_activities(&read_no_title, &empty_meta)[0].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::Read {
+                    name: "get_config".to_owned(),
+                    input: json!({"key": "timeout"}),
+                    output: Some("30s".to_owned()),
                 },
             }
         );
