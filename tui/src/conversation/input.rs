@@ -153,10 +153,14 @@ impl Tui {
                     {
                         return;
                     }
-                    if let Some(url) = self.conversation.link_at(mouse.column, mouse.row) {
-                        let _ = open::that(url);
-                    } else {
-                        self.conversation.selection.mouse(mouse);
+                    match self.conversation.link_at(mouse.column, mouse.row) {
+                        Some(url) => {
+                            if let Err(error) = open::that(&url) {
+                                self.toasts
+                                    .error(format!("Could not open link: {error}"));
+                            }
+                        }
+                        None => self.conversation.selection.mouse(mouse),
                     }
                 }
                 _ => self.conversation.selection.mouse(mouse),
