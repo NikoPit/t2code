@@ -136,6 +136,14 @@ macro_rules! define_acp_harness {
                 self.inner.load_thread(working_dir, thread_id).await
             }
 
+            async fn quota_status(
+                &self,
+            ) -> $crate::__private::anyhow::Result<
+                Option<$crate::__private::t2code_harness::QuotaSnapshot>,
+            > {
+                self.inner.quota_status().await
+            }
+
             async fn open_session(
                 &self,
                 working_dir: &::std::path::Path,

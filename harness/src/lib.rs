@@ -1,10 +1,12 @@
 mod error;
+mod quota;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
 
 pub use error::HarnessError;
+pub use quota::{QuotaMeter, QuotaMeterStatus, QuotaPool, QuotaPoolState, QuotaSnapshot};
 
 use std::{
     path::{Path, PathBuf},
@@ -285,6 +287,7 @@ pub enum RunEvent {
     ApprovalResolved {
         id: String,
     },
+    QuotaUpdated(QuotaSnapshot),
     Finished(RunOutcome),
 }
 
@@ -443,6 +446,11 @@ pub trait Harness: Send + Sync {
 
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
+
+    /// Returns an account quota snapshot if the backend supports quota reporting.
+    async fn quota_status(&self) -> Result<Option<QuotaSnapshot>> {
+        Ok(None)
+    }
 }
 
 /// Ordered collection of harnesses available to the application.

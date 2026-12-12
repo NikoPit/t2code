@@ -246,15 +246,20 @@ impl ThreadListView {
                 Span::styled("]", shortcut),
             ]);
         }
+        let active_harness_id = app
+            .new_thread_harness_id()
+            .or_else(|| harnesses.first().map(|descriptor| &descriptor.id));
+        let quota_badge = super::quota::footer_badge(app, active_harness_id);
         super::footer::draw_split(
             frame,
             areas[2],
             0,
-            [self.models.footer(
+            std::iter::once(self.models.footer(
                 app.new_thread_harness_id(),
                 app.new_thread_settings(),
                 harnesses,
-            )],
+            ))
+            .chain(quota_badge),
             [
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),

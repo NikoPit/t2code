@@ -24,7 +24,7 @@ pub(crate) type PendingThreadAction<'a> = Pin<Box<dyn Future<Output = ThreadActi
 
 impl Tui {
     pub(crate) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
-        if self.screen != Screen::Threads || self.threads.models.is_open() {
+        if self.screen != Screen::Threads || self.threads.models.is_open() || self.quota.is_open() {
             return None;
         }
         let Event::Key(key) = event else {
@@ -314,6 +314,9 @@ impl Tui {
                     self.app.new_thread_settings(),
                     ModelPickerTarget::NewThread,
                 );
+            }
+            KeyCode::Char('u') if key.modifiers.is_empty() => {
+                self.quota.open(None, &self.app);
             }
             KeyCode::Char('a') if key.modifiers.is_empty() => self.toggle_show_all_threads(),
             KeyCode::Up => self.threads.move_selection_up(),
