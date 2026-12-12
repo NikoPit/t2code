@@ -95,7 +95,10 @@ impl TranscriptEntry {
             TranscriptContent::Activity(activity) => match &activity.kind {
                 AgentActivityKind::CommandExecution { command, .. } => command,
                 AgentActivityKind::FileChange { change } => &change.path,
-                AgentActivityKind::ToolCall { name, .. } => name,
+                AgentActivityKind::Search { name, .. }
+                | AgentActivityKind::Read { name, .. }
+                | AgentActivityKind::Fetch { name, .. }
+                | AgentActivityKind::ToolCall { name, .. } => name,
                 AgentActivityKind::McpCall { tool, .. } => tool,
             },
         }

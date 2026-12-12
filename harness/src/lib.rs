@@ -172,7 +172,21 @@ pub enum AgentActivityKind {
     FileChange {
         change: FileChange,
     },
-    // Named calls represent built-in tools such as Claude Code's Edit or Pi's read.
+    Search {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+    Read {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+    Fetch {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
     #[allow(dead_code)]
     ToolCall {
         name: String,
