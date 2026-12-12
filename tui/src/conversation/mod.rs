@@ -1030,6 +1030,18 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
+    #[tokio::test]
+    async fn deleting_after_confirmation_uses_replacement_thread_id() {
+        let mut ui = conversation_ui();
+        let harness = TestHarness::default();
+        ui.show_threads();
+        dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
+        apply_run_event(&mut ui, RunEvent::ThreadIdChanged("replacement".into()));
+        dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
+        assert_eq!(harness.deleted_threads.lock().unwrap()[0].1, "replacement");
+        assert!(ui.app.threads().items().is_empty());
+    }
+
     #[test]
     fn saved_user_images_render_above_their_message_after_reopening() {
         use ratatui_image::picker::{Picker, ProtocolType};
