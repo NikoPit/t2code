@@ -102,7 +102,14 @@ pub(super) fn reply_text(
         }
         parts.retain(|part| !part.trim().is_empty());
         if !parts.is_empty() {
-            replies.push(parts.join("\n\n"));
+            // Match codex-acp's history replay format and question length limit.
+            let question = field
+                .label()
+                .chars()
+                .take(512)
+                .collect::<String>()
+                .replace(['\r', '\n'], " ");
+            replies.push(format!("> {question}\n\n{}", parts.join("\n\n")));
         }
     }
     (!replies.is_empty()).then(|| replies.join("\n\n"))
@@ -171,7 +178,10 @@ mod tests {
             )]
             .into(),
         );
-        assert_eq!(reply_text(&request, &choice).as_deref(), Some("VS Code"));
+        assert_eq!(
+            reply_text(&request, &choice).as_deref(),
+            Some("> Which editor do you use?\n\nVS Code")
+        );
         let custom = ElicitationAction::Accept(
             [
                 (
@@ -185,7 +195,10 @@ mod tests {
             ]
             .into(),
         );
-        assert_eq!(reply_text(&request, &custom).as_deref(), Some("Zed"));
+        assert_eq!(
+            reply_text(&request, &custom).as_deref(),
+            Some("> Which editor do you use?\n\nZed")
+        );
         assert_eq!(reply_text(&request, &ElicitationAction::Decline), None);
 
         assert!(reply_text(&request, &ElicitationAction::Cancel).is_none());
@@ -212,7 +225,7 @@ mod tests {
         );
         assert_eq!(
             reply_text(&request, &both).as_deref(),
-            Some("VS Code\n\nVim")
+            Some("> Which editor do you use?\n\nVS Code\n\n> Backup editor?\n\nVim")
         );
 
         raw.meta = None;
