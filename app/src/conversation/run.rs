@@ -63,7 +63,6 @@ impl App {
                     | RunEvent::AssistantTextDelta { .. }
                     | RunEvent::Activity { .. }
                     | RunEvent::FollowUpAccepted { .. }
-                    | RunEvent::ElicitationQuestion { .. }
                     | RunEvent::UserMessage { .. }
             )
         );

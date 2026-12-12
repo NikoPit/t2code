@@ -256,12 +256,6 @@ impl ThreadSession {
                     content: TranscriptContent::Assistant { text },
                 });
             }
-            RunEvent::ElicitationQuestion { text } => {
-                self.push_local_entry(
-                    "elicitation-question",
-                    TranscriptContent::ElicitationQuestion { text },
-                );
-            }
             RunEvent::UserMessage { text } => {
                 self.push_local_entry(
                     "user-message",

@@ -275,10 +275,6 @@ pub enum RunEvent {
         item_id: TranscriptMessageId,
         text: String,
     },
-    /// A question to display in the transcript, separate from the interactive form.
-    ElicitationQuestion {
-        text: String,
-    },
     /// A user message to append without sending another prompt.
     UserMessage {
         text: String,

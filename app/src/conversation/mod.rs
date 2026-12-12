@@ -75,9 +75,6 @@ pub enum TranscriptContent {
     Assistant {
         text: String,
     },
-    ElicitationQuestion {
-        text: String,
-    },
     Activity(AgentActivity),
     System {
         text: String,
@@ -93,7 +90,6 @@ impl TranscriptEntry {
         match &self.content {
             TranscriptContent::User { text, .. }
             | TranscriptContent::Assistant { text }
-            | TranscriptContent::ElicitationQuestion { text }
             | TranscriptContent::System { text }
             | TranscriptContent::Error { text } => text,
             TranscriptContent::Activity(activity) => match &activity.kind {
@@ -1533,37 +1529,22 @@ mod tests {
         app.apply_run_event(RunEvent::ElicitationResolved {
             id: "async-question".to_owned(),
         });
-        for (question, answer) in [
-            ("Which editor do you use?", "VS Code"),
-            ("Which shell do you use?", "zsh"),
-        ] {
-            app.apply_run_event(RunEvent::ElicitationQuestion {
-                text: question.to_owned(),
-            });
-            app.apply_run_event(RunEvent::UserMessage {
-                text: answer.to_owned(),
-            });
-        }
-        let transcript = &app.conversation.focused_session().unwrap().transcript;
-        let entries = &transcript[transcript.len() - 4..];
-        for (pair, (question, answer)) in entries.chunks_exact(2).zip([
-            ("Which editor do you use?", "VS Code"),
-            ("Which shell do you use?", "zsh"),
-        ]) {
-            assert_eq!(
-                pair[0].content,
-                TranscriptContent::ElicitationQuestion {
-                    text: question.to_owned()
-                },
-            );
-            assert_eq!(
-                pair[1].content,
-                TranscriptContent::User {
-                    text: answer.to_owned(),
-                    images: Vec::new()
-                },
-            );
-        }
+        let text = "VS Code".to_owned();
+        app.apply_run_event(RunEvent::UserMessage { text: text.clone() });
+        let entry = app
+            .conversation
+            .focused_session()
+            .unwrap()
+            .transcript
+            .last()
+            .unwrap();
+        assert_eq!(
+            entry.content,
+            TranscriptContent::User {
+                text,
+                images: Vec::new()
+            }
+        );
         app.apply_run_event(RunEvent::ElicitationRequired(request));
         assert_eq!(
             app.conversation
