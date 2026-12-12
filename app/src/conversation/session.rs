@@ -313,14 +313,7 @@ impl ThreadSession {
                 self.approvals.push_back(request);
             }
             RunEvent::ApprovalResolved { id } => {
-                self.approvals.retain(|request| request.id != id);
-                if self.approvals.is_empty() {
-                    if self.has_active_turn() {
-                        self.status = Some(AgentStatus::Working);
-                    } else {
-                        self.sync_background_status();
-                    }
-                }
+                self.resolve_approval(&id);
             }
             RunEvent::Finished(outcome) => {
                 for pending in &mut self.pending_follow_ups {
@@ -389,7 +382,16 @@ impl ThreadSession {
             return Ok(());
         }
         session.respond(id.clone(), decision).await?;
+        self.resolve_approval(&id);
+        Ok(())
+    }
+
+    fn resolve_approval(&mut self, id: &str) {
+        let previous_count = self.approvals.len();
         self.approvals.retain(|approval| approval.id != id);
+        if self.approvals.len() == previous_count {
+            return;
+        }
         if !self.approvals.is_empty() {
             self.status = Some(AgentStatus::WaitingForApproval);
         } else if self.has_active_turn() {
@@ -398,7 +400,6 @@ impl ThreadSession {
             self.status = None;
             self.sync_background_status();
         }
-        Ok(())
     }
 
     pub(super) async fn submit_prompt(
