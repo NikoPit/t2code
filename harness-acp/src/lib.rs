@@ -135,9 +135,9 @@ pub enum DeleteSessionOutcome {
 #[derive(Clone, Copy)]
 pub struct ElicitationHooks {
     /// Applies adapter metadata to a decoded request.
-    pub configure_request: fn(&CreateElicitationRequest, &mut ElicitationRequest),
+    pub on_request: fn(&CreateElicitationRequest, &mut ElicitationRequest),
     /// Returns the local transcript text for a submitted response, when applicable.
-    pub reply_text: fn(&ElicitationRequest, &ElicitationAction) -> Option<String>,
+    pub on_reply: fn(&ElicitationRequest, &ElicitationAction) -> Option<String>,
 }
 
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.

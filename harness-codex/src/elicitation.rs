@@ -9,12 +9,12 @@ use t2code_harness_acp::{AcpHarness, ElicitationHooks};
 
 pub(super) fn configure(harness: AcpHarness) -> AcpHarness {
     harness.with_elicitation_hooks(ElicitationHooks {
-        configure_request,
-        reply_text: async_reply_text,
+        on_request,
+        on_reply,
     })
 }
 
-fn configure_request(raw: &CreateElicitationRequest, request: &mut ElicitationRequest) {
+fn on_request(raw: &CreateElicitationRequest, request: &mut ElicitationRequest) {
     request.blocks_turn = raw
         .meta
         .as_ref()
@@ -59,7 +59,7 @@ fn configure_request(raw: &CreateElicitationRequest, request: &mut ElicitationRe
 }
 
 /// Mirrors the quoted question and answer that codex-acp includes in history replay.
-fn async_reply_text(request: &ElicitationRequest, action: &ElicitationAction) -> Option<String> {
+fn on_reply(request: &ElicitationRequest, action: &ElicitationAction) -> Option<String> {
     if request.blocks_turn {
         return None;
     }
@@ -157,7 +157,7 @@ mod tests {
                 custom_answers: Default::default(),
             }),
         };
-        configure_request(&raw, &mut request);
+        on_request(&raw, &mut request);
         assert!(!request.blocks_turn);
         let choice = ElicitationAction::Accept(
             [(
@@ -167,7 +167,7 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            async_reply_text(&request, &choice).as_deref(),
+            on_reply(&request, &choice).as_deref(),
             Some("> Which editor do you use?\n\nVS Code")
         );
         let custom = ElicitationAction::Accept(
@@ -184,17 +184,14 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            async_reply_text(&request, &custom).as_deref(),
+            on_reply(&request, &custom).as_deref(),
             Some("> Which editor do you use?\n\nZed")
         );
-        assert_eq!(
-            async_reply_text(&request, &ElicitationAction::Decline),
-            None
-        );
+        assert_eq!(on_reply(&request, &ElicitationAction::Decline), None);
 
         raw.meta = None;
-        configure_request(&raw, &mut request);
+        on_request(&raw, &mut request);
         assert!(request.blocks_turn);
-        assert_eq!(async_reply_text(&request, &choice), None);
+        assert_eq!(on_reply(&request, &choice), None);
     }
 }

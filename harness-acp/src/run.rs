@@ -100,7 +100,7 @@ impl Elicitations {
             return true;
         };
         if let Some(hooks) = self.hooks {
-            (hooks.configure_request)(&request, &mut event);
+            (hooks.on_request)(&request, &mut event);
         }
         let url_id = match &request.mode {
             AcpElicitationMode::Url(url) => Some(url.elicitation_id.to_string()),
@@ -124,7 +124,7 @@ impl Elicitations {
         if let Some(pending) = self.pending.remove(&response.id) {
             let text = self
                 .hooks
-                .and_then(|hooks| (hooks.reply_text)(&pending.request, &response.action));
+                .and_then(|hooks| (hooks.on_reply)(&pending.request, &response.action));
             let reply = to_acp_response(response.action, pending.url_id.is_some());
             if pending.responder.respond(reply).is_ok()
                 && let Some(text) = text
