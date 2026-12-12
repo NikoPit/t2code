@@ -73,6 +73,13 @@ fn prepare_image(
     ))
 }
 
+pub(crate) fn image_preview(picker: &Picker, image: &PromptImage) -> Option<Protocol> {
+    let decoded = image::load_from_memory(&image.data).ok()?;
+    picker
+        .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
+        .ok()
+}
+
 impl Tui {
     pub(crate) fn open_conversation(&mut self) {
         self.app.mark_focused_completion_seen();
@@ -110,12 +117,7 @@ impl Tui {
                 }
                 let protocols = images
                     .iter()
-                    .filter_map(|image| {
-                        let decoded = image::load_from_memory(&image.data).ok()?;
-                        picker
-                            .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
-                            .ok()
-                    })
+                    .filter_map(|image| image_preview(picker, image))
                     .collect::<Vec<_>>();
                 if !protocols.is_empty() {
                     previews.insert(entry_id, protocols);
