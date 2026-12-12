@@ -275,8 +275,14 @@ pub enum RunEvent {
         item_id: TranscriptMessageId,
         text: String,
     },
-    /// Questions and answers submitted together through an elicitation form.
-    ElicitationAnswered(Vec<ElicitationAnswer>),
+    /// A question to display in the transcript, separate from the interactive form.
+    ElicitationQuestion {
+        text: String,
+    },
+    /// A user message to append without sending another prompt.
+    UserMessage {
+        text: String,
+    },
     Activity {
         item_id: TranscriptMessageId,
         activity: AgentActivity,
@@ -305,12 +311,6 @@ pub enum RunEvent {
         id: String,
     },
     Finished(RunOutcome),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ElicitationAnswer {
-    pub question: String,
-    pub answer: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

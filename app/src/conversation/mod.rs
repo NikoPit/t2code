@@ -1533,16 +1533,17 @@ mod tests {
         app.apply_run_event(RunEvent::ElicitationResolved {
             id: "async-question".to_owned(),
         });
-        app.apply_run_event(RunEvent::ElicitationAnswered(vec![
-            t2code_harness::ElicitationAnswer {
-                question: "Which editor do you use?".to_owned(),
-                answer: "VS Code".to_owned(),
-            },
-            t2code_harness::ElicitationAnswer {
-                question: "Which shell do you use?".to_owned(),
-                answer: "zsh".to_owned(),
-            },
-        ]));
+        for (question, answer) in [
+            ("Which editor do you use?", "VS Code"),
+            ("Which shell do you use?", "zsh"),
+        ] {
+            app.apply_run_event(RunEvent::ElicitationQuestion {
+                text: question.to_owned(),
+            });
+            app.apply_run_event(RunEvent::UserMessage {
+                text: answer.to_owned(),
+            });
+        }
         let transcript = &app.conversation.focused_session().unwrap().transcript;
         let entries = &transcript[transcript.len() - 4..];
         for (pair, (question, answer)) in entries.chunks_exact(2).zip([

@@ -39,9 +39,8 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    ElicitationAction, ElicitationAnswer, ElicitationCustomAnswer, ElicitationRequest, Harness,
-    HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle,
-    ThreadMessage,
+    ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness, HarnessError,
+    HarnessId, HarnessThread, ModelCatalog, ModelSettings, RunEvent, SessionHandle, ThreadMessage,
 };
 use tokio::time::timeout;
 
@@ -137,8 +136,8 @@ pub enum DeleteSessionOutcome {
 pub struct ElicitationHooks {
     /// Reads adapter metadata, using the decoded request to validate field references.
     pub request_options: fn(&CreateElicitationRequest, &ElicitationRequest) -> ElicitationOptions,
-    /// Returns the questions and answers to display after submitting a response.
-    pub transcript_answers: fn(&ElicitationRequest, &ElicitationAction) -> Vec<ElicitationAnswer>,
+    /// Returns events to forward in order after the response is sent successfully.
+    pub response_events: fn(&ElicitationRequest, &ElicitationAction) -> Vec<RunEvent>,
 }
 
 /// Adapter-specific settings for an incoming elicitation.
@@ -1921,7 +1920,7 @@ mod tests {
                             .unwrap();
                     }
                 },
-                RunEvent::ElicitationAnswered(_) => {
+                RunEvent::ElicitationQuestion { .. } | RunEvent::UserMessage { .. } => {
                     panic!("standard ACP forms do not echo answers")
                 }
                 RunEvent::Finished(outcome) => {

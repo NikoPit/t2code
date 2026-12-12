@@ -2,8 +2,8 @@ use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, ElicitationMode as AcpElicitationMode, ElicitationPropertySchema,
 };
 use t2code_harness::{
-    ElicitationAction, ElicitationAnswer, ElicitationCustomAnswer, ElicitationFieldKind,
-    ElicitationMode, ElicitationRequest, ElicitationValue,
+    ElicitationAction, ElicitationCustomAnswer, ElicitationFieldKind, ElicitationMode,
+    ElicitationRequest, ElicitationValue, RunEvent,
 };
 use t2code_harness_acp::ElicitationOptions;
 
@@ -61,10 +61,10 @@ pub(super) fn request_options(
     }
 }
 
-pub(super) fn transcript_answers(
+pub(super) fn response_events(
     request: &ElicitationRequest,
     action: &ElicitationAction,
-) -> Vec<ElicitationAnswer> {
+) -> Vec<RunEvent> {
     if request.blocks_turn {
         return Vec::new();
     }
@@ -72,7 +72,7 @@ pub(super) fn transcript_answers(
     else {
         return Vec::new();
     };
-    let mut replies = Vec::new();
+    let mut events = Vec::new();
     for field in &form.fields {
         if form
             .custom_answers
@@ -102,13 +102,15 @@ pub(super) fn transcript_answers(
         }
         parts.retain(|part| !part.trim().is_empty());
         if !parts.is_empty() {
-            replies.push(ElicitationAnswer {
-                question: field.label().to_owned(),
-                answer: parts.join("\n\n"),
+            events.push(RunEvent::ElicitationQuestion {
+                text: field.label().to_owned(),
+            });
+            events.push(RunEvent::UserMessage {
+                text: parts.join("\n\n"),
             });
         }
     }
-    replies
+    events
 }
 
 #[cfg(test)]
@@ -118,7 +120,7 @@ mod tests {
     use t2code_harness::{ElicitationField, ElicitationForm, ElicitationOption};
 
     #[test]
-    fn codex_elicitation_metadata_enables_live_replies_and_custom_answers() {
+    fn codex_elicitation_metadata_enables_live_events_and_custom_answers() {
         let mut raw: CreateElicitationRequest = serde_json::from_value(json!({
             "sessionId": "session",
             "mode": "form",
@@ -174,13 +176,11 @@ mod tests {
             )]
             .into(),
         );
-        assert_eq!(
-            transcript_answers(&request, &choice),
-            [ElicitationAnswer {
-                question: "Which editor do you use?".to_owned(),
-                answer: "VS Code".to_owned(),
-            }]
-        );
+        assert!(matches!(
+            response_events(&request, &choice).as_slice(),
+            [RunEvent::ElicitationQuestion { text: question }, RunEvent::UserMessage { text: answer }]
+                if question == "Which editor do you use?" && answer == "VS Code"
+        ));
         let custom = ElicitationAction::Accept(
             [
                 (
@@ -194,19 +194,45 @@ mod tests {
             ]
             .into(),
         );
-        assert_eq!(
-            transcript_answers(&request, &custom),
-            [ElicitationAnswer {
-                question: "Which editor do you use?".to_owned(),
-                answer: "Zed".to_owned(),
-            }]
+        assert!(matches!(
+            response_events(&request, &custom).as_slice(),
+            [RunEvent::ElicitationQuestion { text: question }, RunEvent::UserMessage { text: answer }]
+                if question == "Which editor do you use?" && answer == "Zed"
+        ));
+        assert!(response_events(&request, &ElicitationAction::Decline).is_empty());
+
+        let ElicitationMode::Form(form) = &mut request.mode else {
+            unreachable!();
+        };
+        let mut second = form.fields[0].clone();
+        second.name = "editor_backup".to_owned();
+        second.title = Some("Backup editor?".to_owned());
+        form.fields.push(second);
+        let both = ElicitationAction::Accept(
+            [
+                (
+                    "editor".to_owned(),
+                    ElicitationValue::String("VS Code".to_owned()),
+                ),
+                (
+                    "editor_backup".to_owned(),
+                    ElicitationValue::String("Vim".to_owned()),
+                ),
+            ]
+            .into(),
         );
-        assert!(transcript_answers(&request, &ElicitationAction::Decline).is_empty());
+        assert!(matches!(
+            response_events(&request, &both).as_slice(),
+            [RunEvent::ElicitationQuestion { text: first }, RunEvent::UserMessage { text: editor },
+             RunEvent::ElicitationQuestion { text: second }, RunEvent::UserMessage { text: backup }]
+            if first == "Which editor do you use?" && editor == "VS Code"
+                && second == "Backup editor?" && backup == "Vim"
+        ));
 
         raw.meta = None;
         let options = request_options(&raw, &request);
         assert!(options.blocks_turn);
         request.blocks_turn = options.blocks_turn;
-        assert!(transcript_answers(&request, &choice).is_empty());
+        assert!(response_events(&request, &choice).is_empty());
     }
 }

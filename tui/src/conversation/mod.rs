@@ -1752,10 +1752,15 @@ mod tests {
         let mut ui = conversation_ui();
         apply_run_event(
             &mut ui,
-            RunEvent::ElicitationAnswered(vec![t2code_harness::ElicitationAnswer {
-                question: "Which editor do you use?".to_owned(),
-                answer: "VS Code".to_owned(),
-            }]),
+            RunEvent::ElicitationQuestion {
+                text: "Which editor do you use?".to_owned(),
+            },
+        );
+        apply_run_event(
+            &mut ui,
+            RunEvent::UserMessage {
+                text: "VS Code".to_owned(),
+            },
         );
         let rendered = render_transcript(
             ui.app.conversation().focused_session().unwrap(),
