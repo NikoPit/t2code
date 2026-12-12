@@ -14,6 +14,8 @@ use t2code_harness::{
 
 use crate::wrapping::{ellipsis_line, wrap_with_indent};
 
+pub(super) const ELICITATION_MARKER_COLOR: Color = Color::Blue;
+
 pub(super) enum ElicitationCommand {
     Respond(ElicitationAction),
     OpenUrl(String),
@@ -805,7 +807,7 @@ impl ElicitationPrompt {
             lines.truncate(body_height);
         }
 
-        let marker_style = Style::default().fg(Color::Blue);
+        let marker_style = Style::default().fg(ELICITATION_MARKER_COLOR);
         let action_row = actions_y.saturating_sub(area.y);
         let first_text_row = lines.iter().position(|line| !line.to_string().is_empty());
         let marker_lines = (0..area.height)

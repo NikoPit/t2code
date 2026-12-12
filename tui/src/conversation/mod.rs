@@ -20,7 +20,9 @@ mod input;
 
 use self::activity::render_activity;
 use self::approval::ApprovalPrompt;
-use self::elicitation::{ElicitationCommand, ElicitationPrompt, ElicitationState};
+use self::elicitation::{
+    ELICITATION_MARKER_COLOR, ElicitationCommand, ElicitationPrompt, ElicitationState,
+};
 use self::input::prompt_editor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
@@ -229,7 +231,7 @@ impl ConversationView {
                     2.min(areas[2].width),
                     areas[3].bottom().saturating_sub(marker_y),
                 ),
-                Color::Yellow,
+                ELICITATION_MARKER_COLOR,
             );
         } else {
             let visible_suggestions = suggestion_height.min(areas[2].height.saturating_sub(2));
@@ -2042,6 +2044,42 @@ mod tests {
                     assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn elicitation_marker_stays_blue_through_the_footer() {
+        use t2code_harness::{ElicitationForm, ElicitationMode, ElicitationRequest};
+
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::ElicitationRequired(ElicitationRequest {
+                id: "elicitation-1".to_owned(),
+                message: "Continue?".to_owned(),
+                mode: ElicitationMode::Form(ElicitationForm {
+                    title: None,
+                    description: None,
+                    fields: Vec::new(),
+                }),
+            }),
+        );
+        let height = 12;
+        let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        let prompt_y = (0..height)
+            .find(|&y| {
+                (0..40)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("Continue?")
+            })
+            .expect("elicitation prompt is visible");
+        for y in prompt_y..height {
+            assert_eq!(buffer[(0, y)].symbol(), "▎");
+            assert_eq!(buffer[(0, y)].fg, Color::Blue);
         }
     }
 
