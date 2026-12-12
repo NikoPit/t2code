@@ -6,9 +6,9 @@ mod error;
 pub mod test_support;
 
 pub use elicitation::{
-    ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm, ElicitationMode,
-    ElicitationOption, ElicitationRequest, ElicitationResponse, ElicitationStringFormat,
-    ElicitationUrl, ElicitationValue,
+    ElicitationAction, ElicitationCustomAnswer, ElicitationField, ElicitationFieldKind,
+    ElicitationForm, ElicitationMode, ElicitationOption, ElicitationRequest, ElicitationResponse,
+    ElicitationStringFormat, ElicitationUrl, ElicitationValue,
 };
 pub use error::HarnessError;
 

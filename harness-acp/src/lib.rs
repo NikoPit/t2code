@@ -29,17 +29,18 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            ArchiveSessionRequest, DeleteSessionRequest, InitializeResponse, ListSessionsRequest,
-            LoadSessionRequest, NewSessionRequest, SessionArchiveFilter, SessionId,
-            SessionNotification, SessionOptionsRequest, SessionUpdate,
+            ArchiveSessionRequest, CreateElicitationRequest, DeleteSessionRequest,
+            InitializeResponse, ListSessionsRequest, LoadSessionRequest, NewSessionRequest,
+            SessionArchiveFilter, SessionId, SessionNotification, SessionOptionsRequest,
+            SessionUpdate,
         },
     },
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle,
-    ThreadMessage,
+    ElicitationAction, ElicitationRequest, Harness, HarnessError, HarnessId, HarnessThread,
+    ModelCatalog, ModelSettings, SessionHandle, ThreadMessage,
 };
 use tokio::time::timeout;
 
@@ -130,6 +131,15 @@ pub enum DeleteSessionOutcome {
     Unsupported,
 }
 
+/// Adapter-specific extensions to standard ACP elicitation.
+#[derive(Clone, Copy)]
+pub struct ElicitationHooks {
+    /// Applies adapter metadata to a decoded request.
+    pub configure_request: fn(&CreateElicitationRequest, &mut ElicitationRequest),
+    /// Returns the local transcript text for a submitted response, when applicable.
+    pub reply_text: fn(&ElicitationRequest, &ElicitationAction) -> Option<String>,
+}
+
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
 #[derive(Clone)]
 pub struct AcpHarness {
@@ -137,6 +147,7 @@ pub struct AcpHarness {
     display_name: &'static str,
     config: AcpAgentConfig,
     session_configs: Vec<(String, String)>,
+    elicitation_hooks: Option<ElicitationHooks>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     next_run_id: Arc<AtomicU64>,
@@ -170,12 +181,20 @@ impl AcpHarness {
             display_name: "ACP",
             config,
             session_configs: Vec::new(),
+            elicitation_hooks: None,
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             next_run_id: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             test_transport: None,
         }
+    }
+
+    /// Registers elicitation extensions for this harness's adapter.
+    #[must_use]
+    pub fn with_elicitation_hooks(mut self, hooks: ElicitationHooks) -> Self {
+        self.elicitation_hooks = Some(hooks);
+        self
     }
 
     /// Sets the stable harness identifier used for persisted app state.
@@ -781,6 +800,7 @@ impl Harness for AcpHarness {
         let context = run::SessionContext {
             display_name: self.display_name,
             session_configs: self.session_configs.clone(),
+            elicitation_hooks: self.elicitation_hooks,
             pending_first_turn: Arc::clone(&self.pending_first_turn),
             model_cache: Arc::clone(&self.model_cache),
             next_run_id: Arc::clone(&self.next_run_id),
@@ -880,7 +900,6 @@ mod tests {
         delete_not_found: bool,
         request_permission: bool,
         request_form_elicitation: bool,
-        async_form_elicitation: bool,
         request_url_elicitation: bool,
         client_elicitation_caps: Arc<Mutex<Option<ElicitationCapabilities>>>,
         elicitation_responses: Arc<Mutex<Vec<CreateElicitationResponse>>>,
@@ -1232,16 +1251,13 @@ mod tests {
                                     ),
                                 );
                                 schema.required = Some(vec!["env".to_owned()]);
-                                let mut request = CreateElicitationRequest::new(
-                                        ElicitationFormMode::new(
-                                            ElicitationSessionScope::new(req.session_id.clone()),
-                                            schema,
-                                        ),
-                                        "Choose an environment",
- );
-                                if state.async_form_elicitation {
-                                    request.meta = Some([("codex".to_owned(), serde_json::json!({ "delivery": "async" }))].into_iter().collect());
-                                }
+                                let request = CreateElicitationRequest::new(
+                                    ElicitationFormMode::new(
+                                        ElicitationSessionScope::new(req.session_id.clone()),
+                                        schema,
+                                    ),
+                                    "Choose an environment",
+                                );
                                 let response = connection.send_request(request)
                                     .block_task()
                                     .await?;
@@ -1849,7 +1865,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = MockAgentState {
             request_form_elicitation: true,
-            async_form_elicitation: true,
             request_url_elicitation: true,
             ..MockAgentState::full()
         };
@@ -1865,7 +1880,6 @@ mod tests {
 
         let mut seen_form = false;
         let mut seen_url = false;
-        let mut replies = Vec::new();
         let mut finished = None;
         while let Some(event) = handle.next_event().await {
             match event {
@@ -1898,7 +1912,9 @@ mod tests {
                             .unwrap();
                     }
                 },
-                RunEvent::UserElicitationReply { text } => replies.push(text),
+                RunEvent::UserElicitationReply { .. } => {
+                    panic!("standard ACP forms do not echo answers")
+                }
                 RunEvent::Finished(outcome) => {
                     finished = Some(outcome);
                     break;
@@ -1909,7 +1925,6 @@ mod tests {
 
         assert!(seen_form);
         assert!(seen_url);
-        assert_eq!(replies, ["> env\n\nprod"]);
         assert_eq!(finished, Some(RunOutcome::Succeeded));
 
         let caps = state

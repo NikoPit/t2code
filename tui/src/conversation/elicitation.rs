@@ -160,7 +160,12 @@ impl FormState {
                 .fields
                 .iter()
                 .enumerate()
-                .filter(|(_, field)| !form.custom_answers.values().any(|name| name == &field.name))
+                .filter(|(_, field)| {
+                    !form
+                        .custom_answers
+                        .values()
+                        .any(|custom| custom.field_name == field.name)
+                })
                 .map(|(index, _)| index)
                 .collect(),
             editing_custom_answer: false,
@@ -170,8 +175,16 @@ impl FormState {
     }
 
     fn custom_field(form: &ElicitationForm, field: usize) -> Option<usize> {
-        let name = form.custom_answers.get(&form.fields[field].name)?;
-        form.fields.iter().position(|field| field.name == *name)
+        let custom = form.custom_answers.get(&form.fields[field].name)?;
+        form.fields
+            .iter()
+            .position(|field| field.name == custom.field_name)
+    }
+
+    fn custom_option(form: &ElicitationForm, field: usize) -> Option<&str> {
+        form.custom_answers
+            .get(&form.fields[field].name)
+            .map(|custom| custom.option_value.as_str())
     }
 
     fn input_field(&self, form: &ElicitationForm) -> usize {
@@ -234,9 +247,9 @@ impl FormState {
                 ElicitationFieldKind::SingleSelect { options, .. },
                 FieldState::SingleSelect { cursor, selected },
             ) = (&form.fields[field].kind, &mut self.fields[field])
-                && options
-                    .get(*cursor)
-                    .is_some_and(|option| option.value == "None of the above")
+                && options.get(*cursor).is_some_and(|option| {
+                    Some(option.value.as_str()) == Self::custom_option(form, field)
+                })
                 && Self::custom_field(form, field).is_some()
             {
                 *selected = Some(*cursor);
@@ -289,7 +302,7 @@ impl FormState {
                     self.skipped[field] = false;
                     self.confirmed[field] = false;
                     self.error = None;
-                    if option.value == "None of the above"
+                    if Some(option.value.as_str()) == Self::custom_option(form, field)
                         && Self::custom_field(form, field).is_some()
                     {
                         self.editing_custom_answer = true;
@@ -362,7 +375,7 @@ impl FormState {
             let field = &form.fields[index];
             let result = validate_field(field, &self.fields[index]);
             let custom = Self::custom_field(form, index).filter(|_| {
-                matches!(&result, Ok(Some(ElicitationValue::String(value))) if value == "None of the above")
+                matches!(&result, Ok(Some(ElicitationValue::String(value))) if Some(value.as_str()) == Self::custom_option(form, index))
             });
             let answer = match custom {
                 Some(note) => validate_field(&form.fields[note], &self.fields[note]),
@@ -399,7 +412,7 @@ impl FormState {
             match validate_field(field, &self.fields[index]) {
                 Ok(Some(value)) => {
                     if let Some(custom) = Self::custom_field(form, index)
-                        && matches!(&value, ElicitationValue::String(value) if value == "None of the above")
+                        && matches!(&value, ElicitationValue::String(value) if Some(value.as_str()) == Self::custom_option(form, index))
                     {
                         let note = &form.fields[custom];
                         match validate_field(note, &self.fields[custom]) {
@@ -797,7 +810,7 @@ impl ElicitationPrompt {
                         &mut lines,
                         field,
                         &form_state.fields[index],
-                        FormState::custom_field(form, index).is_some(),
+                        FormState::custom_option(form, index),
                         text_width,
                     );
                     if form_state.editing_custom_answer {
@@ -905,7 +918,7 @@ fn render_answer(
     lines: &mut Vec<Line<'static>>,
     field: &ElicitationField,
     state: &FieldState,
-    has_custom_answer: bool,
+    custom_option: Option<&str>,
     width: u16,
 ) -> usize {
     let mut focused = lines.len();
@@ -915,7 +928,7 @@ fn render_answer(
             FieldState::SingleSelect { cursor, .. },
         ) => {
             for (index, option) in options.iter().enumerate() {
-                let label = if has_custom_answer && option.value == "None of the above" {
+                let label = if Some(option.value.as_str()) == custom_option {
                     "Other"
                 } else {
                     &option.title
@@ -1206,15 +1219,20 @@ mod tests {
             unreachable!();
         };
         options.push(t2code_harness::ElicitationOption {
-            value: "None of the above".to_owned(),
-            title: "None of the above".to_owned(),
+            value: "custom".to_owned(),
+            title: "custom".to_owned(),
         });
         form.fields.truncate(2);
         let mut note = sample_text_field();
         note.name = "env_note".to_owned();
         form.fields.push(note);
-        form.custom_answers
-            .insert("env".to_owned(), "env_note".to_owned());
+        form.custom_answers.insert(
+            "env".to_owned(),
+            t2code_harness::ElicitationCustomAnswer {
+                option_value: "custom".to_owned(),
+                field_name: "env_note".to_owned(),
+            },
+        );
         let mut state = ElicitationState::for_request(&request);
 
         let prompt = |state: &ElicitationState| {
@@ -1256,7 +1274,7 @@ mod tests {
         };
         assert_eq!(
             values.get("env"),
-            Some(&ElicitationValue::String("None of the above".into()))
+            Some(&ElicitationValue::String("custom".into()))
         );
         assert_eq!(
             values.get("env_note"),

@@ -34,19 +34,20 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ModelMetadataCache,
+    ElicitationHooks, ModelMetadataCache,
     activity::{approval_description, permission_response},
     connection::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
         send_request, send_request_raw,
     },
-    elicitation::{async_reply_text, from_acp_request, to_acp_response},
+    elicitation::{from_acp_request, to_acp_response},
     error::{self, is_fatal_session_error, is_not_found},
     models::{apply_model_settings, apply_session_config_overrides},
     transcript::UpdateReducer,
 };
 
 pub(crate) struct SessionContext {
+    pub(crate) elicitation_hooks: Option<ElicitationHooks>,
     pub(crate) display_name: &'static str,
     pub(crate) session_configs: Vec<(String, String)>,
     pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
@@ -73,6 +74,7 @@ struct PendingElicitation {
 }
 
 struct Elicitations {
+    hooks: Option<ElicitationHooks>,
     requests: mpsc::UnboundedReceiver<(
         CreateElicitationRequest,
         Responder<CreateElicitationResponse>,
@@ -91,12 +93,15 @@ impl Elicitations {
         let id = NEXT_ELICITATION_ID
             .fetch_add(1, Ordering::Relaxed)
             .to_string();
-        let Some(event) = from_acp_request(id.clone(), &request) else {
+        let Some(mut event) = from_acp_request(id.clone(), &request) else {
             let _ = responder.respond(CreateElicitationResponse::new(
                 AcpElicitationAction::Decline,
             ));
             return true;
         };
+        if let Some(hooks) = self.hooks {
+            (hooks.configure_request)(&request, &mut event);
+        }
         let url_id = match &request.mode {
             AcpElicitationMode::Url(url) => Some(url.elicitation_id.to_string()),
             _ => None,
@@ -117,7 +122,9 @@ impl Elicitations {
 
     async fn respond(&mut self, response: ElicitationResponse, events: &mpsc::Sender<RunEvent>) {
         if let Some(pending) = self.pending.remove(&response.id) {
-            let text = async_reply_text(&pending.request, &response.action);
+            let text = self
+                .hooks
+                .and_then(|hooks| (hooks.reply_text)(&pending.request, &response.action));
             let reply = to_acp_response(response.action, pending.url_id.is_some());
             if pending.responder.respond(reply).is_ok()
                 && let Some(text) = text
@@ -348,6 +355,7 @@ async fn run_session(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |connection| {
+            let hooks = context.elicitation_hooks;
             drive_session(
                 connection,
                 context,
@@ -361,6 +369,7 @@ async fn run_session(
                     updates: update_rx,
                     permissions: permission_rx,
                     elicitations: Elicitations {
+                        hooks,
                         requests: elicitation_rx,
                         completions: completion_rx,
                         pending: HashMap::new(),

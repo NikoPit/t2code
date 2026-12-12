@@ -34,66 +34,9 @@ pub(crate) fn from_acp_request(
     Some(ElicitationRequest {
         id,
         message: request.message.clone(),
-        // codex-acp tags requests that stay open while the agent keeps working.
-        blocks_turn: request
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("codex"))
-            .and_then(|codex| codex.get("delivery"))
-            .and_then(serde_json::Value::as_str)
-            != Some("async"),
+        blocks_turn: true,
         mode,
     })
-}
-
-/// Mirrors the quoted question and answer that codex-acp includes in history replay.
-pub(crate) fn async_reply_text(
-    request: &ElicitationRequest,
-    action: &ElicitationAction,
-) -> Option<String> {
-    if request.blocks_turn {
-        return None;
-    }
-    let (ElicitationMode::Form(form), ElicitationAction::Accept(answers)) = (&request.mode, action)
-    else {
-        return None;
-    };
-    let mut replies = Vec::new();
-    for field in &form.fields {
-        if form.custom_answers.values().any(|name| name == &field.name) {
-            continue;
-        }
-        let custom_field = form.custom_answers.get(&field.name);
-        let mut parts = match answers.get(&field.name) {
-            Some(ElicitationValue::String(value))
-                if custom_field.is_some() && value == "None of the above" =>
-            {
-                Vec::new()
-            }
-            Some(ElicitationValue::String(value)) => vec![value.trim().to_owned()],
-            Some(ElicitationValue::StringArray(values)) => values.clone(),
-            Some(ElicitationValue::Integer(value)) => vec![value.to_string()],
-            Some(ElicitationValue::Number(value)) => vec![value.to_string()],
-            Some(ElicitationValue::Boolean(value)) => vec![value.to_string()],
-            None => Vec::new(),
-        };
-        if let Some(ElicitationValue::String(note)) =
-            custom_field.and_then(|name| answers.get(name))
-        {
-            parts.push(note.trim().to_owned());
-        }
-        parts.retain(|part| !part.trim().is_empty());
-        if !parts.is_empty() {
-            let question = field
-                .label()
-                .chars()
-                .take(512)
-                .collect::<String>()
-                .replace(['\r', '\n'], " ");
-            replies.push(format!("> {question}\n\n{}", parts.join("\n\n")));
-        }
-    }
-    (!replies.is_empty()).then(|| replies.join("\n\n"))
 }
 
 fn from_acp_schema(schema: &ElicitationSchema) -> Option<ElicitationForm> {
@@ -112,31 +55,8 @@ fn from_acp_schema(schema: &ElicitationSchema) -> Option<ElicitationForm> {
         fields.push(field);
     }
 
-    let custom_answers = schema
-        .properties
-        .iter()
-        .filter_map(|(name, property)| {
-            let ElicitationPropertySchema::String(property) = property else {
-                return None;
-            };
-            let codex = property.meta.as_ref()?.get("codex")?;
-            let question = codex.get("questionId")?.as_str()?;
-            if codex.get("role")?.as_str()? != "user_note" {
-                return None;
-            }
-            fields.iter().find(|field| {
-                field.name == question
-                    && matches!(&field.kind,
-                ElicitationFieldKind::SingleSelect { options, .. }
-                    if options.iter().any(|option| option.value == "None of the above"))
-            })?;
-            Some((question.to_owned(), name.clone()))
-        })
-        .collect();
-
     Some(ElicitationForm {
-        custom_answers,
-
+        custom_answers: Default::default(),
         title: schema.title.clone(),
         description: schema.description.clone(),
         fields,
@@ -374,20 +294,6 @@ mod tests {
 
         let converted = from_acp_request("1".to_owned(), &request).expect("form converts");
         assert!(converted.blocks_turn);
-        let mut async_request = request.clone();
-        async_request.meta = Some(
-            [(
-                "codex".to_owned(),
-                serde_json::json!({ "delivery": "async" }),
-            )]
-            .into_iter()
-            .collect(),
-        );
-        assert!(
-            !from_acp_request("async".to_owned(), &async_request)
-                .unwrap()
-                .blocks_turn
-        );
         assert_eq!(converted.id, "1");
         assert_eq!(converted.message, "Provide deployment parameters");
         let ElicitationMode::Form(form) = converted.mode else {

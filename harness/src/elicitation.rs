@@ -27,8 +27,14 @@ pub struct ElicitationForm {
     pub title: Option<String>,
     pub description: Option<String>,
     pub fields: Vec<ElicitationField>,
-    /// Maps a choice field to the text field used for its custom answer.
-    pub custom_answers: BTreeMap<String, String>,
+    /// Maps a choice field to its custom answer configuration.
+    pub custom_answers: BTreeMap<String, ElicitationCustomAnswer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationCustomAnswer {
+    pub option_value: String,
+    pub field_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
