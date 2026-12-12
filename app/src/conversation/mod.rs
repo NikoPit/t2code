@@ -105,6 +105,7 @@ impl TranscriptEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadState {
     WaitingForApproval,
+    WaitingForInput,
     Unread,
     Running,
     Idle,
@@ -182,6 +183,14 @@ impl Conversation {
         })
     }
 
+    pub fn thread_is_waiting_for_input(&self, thread: &HarnessThread) -> bool {
+        self.sessions.values().any(|session| {
+            session.session.is_connected()
+                && !session.elicitations.is_empty()
+                && session.matches_thread(thread)
+        })
+    }
+
     /// Whether an ended run has an unviewed result and should display `(Unread)`.
     /// An ended run may have succeeded, failed, been cancelled, or disconnected.
     pub fn thread_has_unread_completion(&self, thread: &HarnessThread) -> bool {
@@ -191,6 +200,8 @@ impl Conversation {
     pub fn thread_state(&self, thread: &HarnessThread) -> ThreadState {
         if self.thread_is_waiting_for_approval(thread) {
             ThreadState::WaitingForApproval
+        } else if self.thread_is_waiting_for_input(thread) {
+            ThreadState::WaitingForInput
         } else if self.thread_has_unread_completion(thread) {
             ThreadState::Unread
         } else if self.thread_is_running(thread) {
@@ -1472,6 +1483,65 @@ mod tests {
             TranscriptContent::Error {
                 text: "start failed".to_owned(),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn elicitation_lifecycle_tracks_waiting_status_and_responses() {
+        use t2code_harness::{
+            ElicitationAction, ElicitationForm, ElicitationMode, ElicitationRequest,
+        };
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        let mut app = conversation_app();
+        let (_events, events) = mpsc::channel(1);
+        let (commands, mut responses) = mpsc::unbounded_channel();
+        app.conversation.focused_session_mut().unwrap().session = SessionState::InTurn(
+            SessionHandle::new(events, commands, CancellationToken::new()),
+        );
+
+        app.apply_run_event(RunEvent::ElicitationRequired(ElicitationRequest {
+            id: "elicit-1".to_owned(),
+            message: "Pick a branch".to_owned(),
+            mode: ElicitationMode::Form(ElicitationForm {
+                title: None,
+                description: None,
+                fields: Vec::new(),
+            }),
+        }));
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .as_ref(),
+            Some(&AgentStatus::WaitingForInput)
+        );
+        assert!(!AgentStatus::WaitingForInput.show_spinner());
+
+        app.respond_to_elicitation("elicit-1".to_owned(), ElicitationAction::Decline)
+            .await
+            .unwrap();
+        let Ok(SessionCommand::Elicitation(response)) = responses.try_recv() else {
+            panic!("expected an elicitation response");
+        };
+        assert_eq!(response.id, "elicit-1");
+        assert_eq!(response.action, ElicitationAction::Decline);
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .elicitations
+                .is_empty()
+        );
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .as_ref(),
+            Some(&AgentStatus::Working)
         );
     }
 }
