@@ -15,6 +15,7 @@ macro_rules! define_acp_harness {
             display_name: $display_name:expr,
             default_command: $default_command:expr,
             default_args: [$($default_arg:expr),* $(,)?]
+            $(, hidden_tool_call_id_prefixes: [$($hidden_prefix:expr),* $(,)?])?
             $(, delete_fallback: $delete_fallback:path)? $(,)?
         }
     ) => {
@@ -48,7 +49,8 @@ macro_rules! define_acp_harness {
                 Self {
                     inner: $crate::AcpHarness::new(command)
                         .args(args)
-                        .identity($id, $display_name),
+                        .identity($id, $display_name)
+                        $( $(.hide_tool_call_id_prefix($hidden_prefix))* )?,
                 }
             }
 
@@ -56,7 +58,9 @@ macro_rules! define_acp_harness {
             #[must_use]
             pub fn from_acp(harness: $crate::AcpHarness) -> Self {
                 Self {
-                    inner: harness.identity($id, $display_name),
+                    inner: harness
+                        .identity($id, $display_name)
+                        $( $(.hide_tool_call_id_prefix($hidden_prefix))* )?,
                 }
             }
 

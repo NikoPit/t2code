@@ -7,6 +7,7 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Codex",
         default_command: "codex-acp",
         default_args: [],
+        hidden_tool_call_id_prefixes: ["guardian_assessment:"],
     }
 }
 

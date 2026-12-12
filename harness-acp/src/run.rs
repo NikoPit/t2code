@@ -47,6 +47,7 @@ pub(crate) struct SessionContext {
     pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
     pub(crate) model_cache: Arc<Mutex<ModelMetadataCache>>,
     pub(crate) next_run_id: Arc<AtomicU64>,
+    pub(crate) hidden_tool_call_id_prefixes: Vec<String>,
 }
 
 struct ConnectionStreams {
@@ -378,6 +379,9 @@ async fn drive_session(
     target.start_accepting();
 
     let mut reducer = UpdateReducer::default();
+    for prefix in &context.hidden_tool_call_id_prefixes {
+        reducer.hide_tool_call_id_prefix(prefix.clone());
+    }
     let mut next_approval_id = 0_u64;
     let mut pending_approvals = HashMap::<String, PendingApproval>::new();
 
