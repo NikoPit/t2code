@@ -864,6 +864,7 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct MockAgentState {
+        reject_first_model_update: bool,
         supports_list: bool,
         supports_options: bool,
         supports_delete: bool,
@@ -1046,6 +1047,14 @@ mod tests {
                             .unwrap()
                             .push((id.clone(), value.clone()));
                         if id == "model" {
+                            if set_state.reject_first_model_update
+                                && set_state.set_config_calls.lock().unwrap().len() == 1
+                            {
+                                return responder.respond_with_error(Error::new(
+                                    ErrorCode::INVALID_PARAMS,
+                                    "try again",
+                                ));
+                            }
                             *set_model.lock().unwrap() = value;
                         } else if id == "reasoning_effort" {
                             *set_effort.lock().unwrap() = value;
@@ -1567,6 +1576,40 @@ mod tests {
                 text: "Saved reply".to_owned(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn failed_model_update_is_retried_on_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            reject_first_model_update: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
+        let input = PromptInput {
+            prompt: "Hello".to_owned(),
+            images: Vec::new(),
+            model_settings: ModelSettings {
+                model: Some("model-b".to_owned()),
+                reasoning_effort: None,
+            },
+        };
+        for should_succeed in [false, true] {
+            session.send_prompt(input.clone()).await.unwrap();
+            loop {
+                let event = session.next_event().await.expect("turn reports an outcome");
+                if let RunEvent::Finished(outcome) = event {
+                    assert_eq!(matches!(outcome, RunOutcome::Succeeded), should_succeed);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            *state.set_config_calls.lock().unwrap(),
+            vec![("model".to_owned(), "model-b".to_owned()); 2],
+        );
+        session.close().await;
     }
 
     async fn open_and_send(
