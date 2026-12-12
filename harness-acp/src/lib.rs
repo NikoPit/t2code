@@ -17,7 +17,7 @@ pub mod __private {
 }
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicU64},
@@ -29,17 +29,18 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            ArchiveSessionRequest, DeleteSessionRequest, InitializeResponse, ListSessionsRequest,
-            LoadSessionRequest, NewSessionRequest, SessionArchiveFilter, SessionId,
-            SessionNotification, SessionOptionsRequest, SessionUpdate,
+            ArchiveSessionRequest, CreateElicitationRequest, DeleteSessionRequest,
+            InitializeResponse, ListSessionsRequest, LoadSessionRequest, NewSessionRequest,
+            SessionArchiveFilter, SessionId, SessionNotification, SessionOptionsRequest,
+            SessionUpdate,
         },
     },
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle,
-    ThreadMessage,
+    ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness, HarnessError,
+    HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle, ThreadMessage,
 };
 use tokio::time::timeout;
 
@@ -130,6 +131,23 @@ pub enum DeleteSessionOutcome {
     Unsupported,
 }
 
+/// Adapter-specific extensions to standard ACP elicitation.
+#[derive(Clone, Copy)]
+pub struct ElicitationHooks {
+    /// Reads adapter metadata, using the decoded request to validate field references.
+    pub request_options: fn(&CreateElicitationRequest, &ElicitationRequest) -> ElicitationOptions,
+    /// Returns the local transcript text for a submitted response, when applicable.
+    pub reply_text: fn(&ElicitationRequest, &ElicitationAction) -> Option<String>,
+}
+
+/// Adapter-specific settings for an incoming elicitation.
+pub struct ElicitationOptions {
+    /// Whether the agent pauses its work until the user answers.
+    pub blocks_turn: bool,
+    /// Maps each choice field to its custom answer configuration.
+    pub custom_answers: BTreeMap<String, ElicitationCustomAnswer>,
+}
+
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
 #[derive(Clone)]
 pub struct AcpHarness {
@@ -137,6 +155,7 @@ pub struct AcpHarness {
     display_name: &'static str,
     config: AcpAgentConfig,
     session_configs: Vec<(String, String)>,
+    elicitation_hooks: Option<ElicitationHooks>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     next_run_id: Arc<AtomicU64>,
@@ -170,12 +189,20 @@ impl AcpHarness {
             display_name: "ACP",
             config,
             session_configs: Vec::new(),
+            elicitation_hooks: None,
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             next_run_id: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             test_transport: None,
         }
+    }
+
+    /// Registers elicitation extensions for this harness's adapter.
+    #[must_use]
+    pub fn with_elicitation_hooks(mut self, hooks: ElicitationHooks) -> Self {
+        self.elicitation_hooks = Some(hooks);
+        self
     }
 
     /// Sets the stable harness identifier used for persisted app state.
@@ -781,6 +808,7 @@ impl Harness for AcpHarness {
         let context = run::SessionContext {
             display_name: self.display_name,
             session_configs: self.session_configs.clone(),
+            elicitation_hooks: self.elicitation_hooks,
             pending_first_turn: Arc::clone(&self.pending_first_turn),
             model_cache: Arc::clone(&self.model_cache),
             next_run_id: Arc::clone(&self.next_run_id),
@@ -1231,14 +1259,14 @@ mod tests {
                                     ),
                                 );
                                 schema.required = Some(vec!["env".to_owned()]);
-                                let response = connection
-                                    .send_request(CreateElicitationRequest::new(
-                                        ElicitationFormMode::new(
-                                            ElicitationSessionScope::new(req.session_id.clone()),
-                                            schema,
-                                        ),
-                                        "Choose an environment",
-                                    ))
+                                let request = CreateElicitationRequest::new(
+                                    ElicitationFormMode::new(
+                                        ElicitationSessionScope::new(req.session_id.clone()),
+                                        schema,
+                                    ),
+                                    "Choose an environment",
+                                );
+                                let response = connection.send_request(request)
                                     .block_task()
                                     .await?;
                                 state
@@ -1892,6 +1920,9 @@ mod tests {
                             .unwrap();
                     }
                 },
+                RunEvent::UserElicitationReply { .. } => {
+                    panic!("standard ACP forms do not echo answers")
+                }
                 RunEvent::Finished(outcome) => {
                     finished = Some(outcome);
                     break;

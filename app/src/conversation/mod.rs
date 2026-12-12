@@ -186,7 +186,7 @@ impl Conversation {
     pub fn thread_is_waiting_for_input(&self, thread: &HarnessThread) -> bool {
         self.sessions.values().any(|session| {
             session.session.is_connected()
-                && !session.elicitations.is_empty()
+                && session.has_blocking_elicitation()
                 && session.matches_thread(thread)
         })
     }
@@ -1501,15 +1501,51 @@ mod tests {
             SessionHandle::new(events, commands, CancellationToken::new()),
         );
 
-        app.apply_run_event(RunEvent::ElicitationRequired(ElicitationRequest {
+        let request = ElicitationRequest {
+            blocks_turn: true,
             id: "elicit-1".to_owned(),
             message: "Pick a branch".to_owned(),
             mode: ElicitationMode::Form(ElicitationForm {
+                custom_answers: Default::default(),
                 title: None,
                 description: None,
                 fields: Vec::new(),
             }),
+        };
+        app.apply_run_event(RunEvent::ElicitationRequired(ElicitationRequest {
+            blocks_turn: false,
+            id: "async-question".to_owned(),
+            ..request.clone()
         }));
+        let session = app.conversation.focused_session().unwrap();
+        assert_eq!(session.status, Some(AgentStatus::Working));
+        assert!(session.status.as_ref().unwrap().show_spinner());
+        assert_eq!(session.elicitations.len(), 1);
+        assert!(
+            !app.conversation
+                .thread_is_waiting_for_input(session.current_thread.as_ref().unwrap())
+        );
+
+        app.apply_run_event(RunEvent::ElicitationResolved {
+            id: "async-question".to_owned(),
+        });
+        let text = "> Which editor do you use?\n\nVS Code".to_owned();
+        app.apply_run_event(RunEvent::UserElicitationReply { text: text.clone() });
+        let entry = app
+            .conversation
+            .focused_session()
+            .unwrap()
+            .transcript
+            .last()
+            .unwrap();
+        assert_eq!(
+            entry.content,
+            TranscriptContent::User {
+                text,
+                images: Vec::new()
+            }
+        );
+        app.apply_run_event(RunEvent::ElicitationRequired(request));
         assert_eq!(
             app.conversation
                 .focused_session()

@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+agent-client-protocol.workspace = true
+t2code-harness.workspace = true
 t2code-harness-acp.workspace = true
 
 [dev-dependencies]
-t2code-harness.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

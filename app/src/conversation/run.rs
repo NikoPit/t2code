@@ -63,6 +63,7 @@ impl App {
                     | RunEvent::AssistantTextDelta { .. }
                     | RunEvent::Activity { .. }
                     | RunEvent::FollowUpAccepted { .. }
+                    | RunEvent::UserElicitationReply { .. }
             )
         );
         let finished = matches!(event, Some(RunEvent::Finished(_)) | None);

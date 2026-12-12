@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 pub struct ElicitationRequest {
     pub id: String,
     pub message: String,
+    /// Whether the agent pauses its work until this request is answered.
+    pub blocks_turn: bool,
     pub mode: ElicitationMode,
 }
 
@@ -25,6 +27,14 @@ pub struct ElicitationForm {
     pub title: Option<String>,
     pub description: Option<String>,
     pub fields: Vec<ElicitationField>,
+    /// Maps a choice field to its custom answer configuration.
+    pub custom_answers: BTreeMap<String, ElicitationCustomAnswer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationCustomAnswer {
+    pub option_value: String,
+    pub field_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
