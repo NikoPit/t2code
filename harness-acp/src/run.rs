@@ -100,7 +100,7 @@ impl Elicitations {
             return true;
         };
         if let Some(hooks) = self.hooks {
-            let options = (hooks.on_request)(&request, &event);
+            let options = (hooks.request_options)(&request, &event);
             event.blocks_turn = options.blocks_turn;
             if let ElicitationMode::Form(form) = &mut event.mode {
                 form.custom_answers = options.custom_answers;
@@ -128,7 +128,7 @@ impl Elicitations {
         if let Some(pending) = self.pending.remove(&response.id) {
             let text = self
                 .hooks
-                .and_then(|hooks| (hooks.on_reply)(&pending.request, &response.action));
+                .and_then(|hooks| (hooks.reply_text)(&pending.request, &response.action));
             let reply = to_acp_response(response.action, pending.url_id.is_some());
             if pending.responder.respond(reply).is_ok()
                 && let Some(text) = text

@@ -135,9 +135,9 @@ pub enum DeleteSessionOutcome {
 #[derive(Clone, Copy)]
 pub struct ElicitationHooks {
     /// Reads adapter metadata, using the decoded request to validate field references.
-    pub on_request: fn(&CreateElicitationRequest, &ElicitationRequest) -> ElicitationOptions,
+    pub request_options: fn(&CreateElicitationRequest, &ElicitationRequest) -> ElicitationOptions,
     /// Returns the local transcript text for a submitted response, when applicable.
-    pub on_reply: fn(&ElicitationRequest, &ElicitationAction) -> Option<String>,
+    pub reply_text: fn(&ElicitationRequest, &ElicitationAction) -> Option<String>,
 }
 
 /// Adapter-specific settings for an incoming elicitation.

@@ -10,8 +10,8 @@ t2code_harness_acp::define_acp_harness! {
         default_command: "codex-acp",
         default_args: [],
         elicitation_hooks: t2code_harness_acp::ElicitationHooks {
-            on_request: elicitation::on_request,
-            on_reply: elicitation::on_reply,
+            request_options: elicitation::request_options,
+            reply_text: elicitation::reply_text,
         },
     }
 }

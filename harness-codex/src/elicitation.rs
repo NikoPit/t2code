@@ -7,7 +7,7 @@ use t2code_harness::{
 };
 use t2code_harness_acp::ElicitationOptions;
 
-pub(super) fn on_request(
+pub(super) fn request_options(
     raw: &CreateElicitationRequest,
     request: &ElicitationRequest,
 ) -> ElicitationOptions {
@@ -62,7 +62,10 @@ pub(super) fn on_request(
 }
 
 /// Mirrors the quoted question and answer that codex-acp includes in history replay.
-pub(super) fn on_reply(request: &ElicitationRequest, action: &ElicitationAction) -> Option<String> {
+pub(super) fn reply_text(
+    request: &ElicitationRequest,
+    action: &ElicitationAction,
+) -> Option<String> {
     if request.blocks_turn {
         return None;
     }
@@ -160,7 +163,7 @@ mod tests {
                 custom_answers: Default::default(),
             }),
         };
-        let options = on_request(&raw, &request);
+        let options = request_options(&raw, &request);
         assert!(!options.blocks_turn);
         assert_eq!(options.custom_answers["editor"].field_name, "note");
         request.blocks_turn = options.blocks_turn;
@@ -176,7 +179,7 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            on_reply(&request, &choice).as_deref(),
+            reply_text(&request, &choice).as_deref(),
             Some("> Which editor do you use?\n\nVS Code")
         );
         let custom = ElicitationAction::Accept(
@@ -193,15 +196,15 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            on_reply(&request, &custom).as_deref(),
+            reply_text(&request, &custom).as_deref(),
             Some("> Which editor do you use?\n\nZed")
         );
-        assert_eq!(on_reply(&request, &ElicitationAction::Decline), None);
+        assert_eq!(reply_text(&request, &ElicitationAction::Decline), None);
 
         raw.meta = None;
-        let options = on_request(&raw, &request);
+        let options = request_options(&raw, &request);
         assert!(options.blocks_turn);
         request.blocks_turn = options.blocks_turn;
-        assert_eq!(on_reply(&request, &choice), None);
+        assert_eq!(reply_text(&request, &choice), None);
     }
 }
