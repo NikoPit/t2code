@@ -6,7 +6,7 @@ use t2code_harness::{HarnessSet, HarnessThread, ThreadMessage};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
-use super::{ThreadAction, ThreadKey, displayed_threads};
+use super::{ThreadAction, displayed_threads};
 
 pub(crate) enum ThreadActionOutcome {
     Created(anyhow::Result<HarnessThread>),
@@ -197,7 +197,6 @@ impl Tui {
         let selected = self.selected_thread().cloned();
         let outcome = self.app.refresh_threads(harnesses).await;
         if outcome.updated {
-            self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
         }
         if let Some(error) = outcome.error {
@@ -209,30 +208,10 @@ impl Tui {
         let selected = self.selected_thread().cloned();
         let outcome = self.app.apply_thread_refresh_results(results);
         if outcome.updated {
-            self.update_thread_order();
             self.restore_thread_selection(selected.as_ref());
         }
         if let Some(error) = outcome.error {
             self.toasts.error(error);
-        }
-    }
-
-    fn update_thread_order(&mut self) {
-        let snapshot = super::ThreadListView {
-            show_all: true,
-            ..super::ThreadListView::default()
-        };
-        let current = displayed_threads(&self.app, &snapshot)
-            .map(ThreadKey::from)
-            .collect::<Vec<_>>();
-        let Some(order) = &mut self.threads.order else {
-            self.threads.order = Some(current);
-            return;
-        };
-        for key in current {
-            if !order.contains(&key) {
-                order.push(key);
-            }
         }
     }
 
@@ -251,7 +230,6 @@ impl Tui {
 
     pub(crate) fn show_threads(&mut self) {
         self.screen = Screen::Threads;
-        self.threads.order = None;
         if let Some(current) = self
             .app
             .conversation()

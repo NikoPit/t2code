@@ -82,6 +82,7 @@ pub struct ThreadSession {
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
     pub elicitations: VecDeque<ElicitationRequest>,
+    next_local_entry_id: usize,
     next_follow_up_id: u64,
 }
 
@@ -100,6 +101,7 @@ impl ThreadSession {
             status: None,
             approvals: VecDeque::new(),
             elicitations: VecDeque::new(),
+            next_local_entry_id: 0,
             next_follow_up_id: 0,
         }
     }
@@ -178,9 +180,18 @@ impl ThreadSession {
         })
     }
 
-    fn push_local_entry(&mut self, prefix: &str, content: TranscriptContent) {
-        let id = format!("{prefix}-{}", self.transcript.len()).into();
-        self.transcript.push(TranscriptEntry { id, content });
+    fn push_local_entry(
+        &mut self,
+        prefix: &str,
+        content: TranscriptContent,
+    ) -> TranscriptMessageId {
+        let id = TranscriptMessageId::from(format!("{prefix}-{}", self.next_local_entry_id));
+        self.next_local_entry_id += 1;
+        self.transcript.push(TranscriptEntry {
+            id: id.clone(),
+            content,
+        });
+        id
     }
 
     fn push_entry(&mut self, entry: TranscriptEntry) {
@@ -255,6 +266,23 @@ impl ThreadSession {
                     id: item_id,
                     content: TranscriptContent::Activity(activity),
                 });
+                if !self.has_active_turn()
+                    && self.approvals.is_empty()
+                    && self.elicitations.is_empty()
+                {
+                    self.sync_background_status();
+                }
+            }
+            RunEvent::ActivityRemoved { item_id } => {
+                self.running_activity_ids.remove(&item_id);
+                if let Some(index) = self.transcript.iter().position(|entry| {
+                    entry.id == item_id && matches!(entry.content, TranscriptContent::Activity(_))
+                }) {
+                    self.transcript.remove(index);
+                    if index < self.active_run_transcript_start {
+                        self.active_run_transcript_start -= 1;
+                    }
+                }
                 if !self.has_active_turn()
                     && self.approvals.is_empty()
                     && self.elicitations.is_empty()
@@ -462,14 +490,13 @@ impl ThreadSession {
         {
             thread.preview = prompt.lines().next().unwrap_or_default().to_owned();
         }
-        let entry_id = TranscriptMessageId::from(format!("local-user-{}", self.transcript.len()));
-        self.transcript.push(TranscriptEntry {
-            id: entry_id.clone(),
-            content: TranscriptContent::User {
+        let entry_id = self.push_local_entry(
+            "local-user",
+            TranscriptContent::User {
                 text: prompt.clone(),
                 images: images.clone(),
             },
-        });
+        );
         self.active_run_transcript_start = self.transcript.len();
         let thread_id = self
             .current_thread

@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
 use t2code_app::{App, WorktreeMode, conversation::ThreadState};
-use t2code_harness::{HarnessId, HarnessThread};
+#[cfg(test)]
+use t2code_harness::HarnessId;
+use t2code_harness::HarnessThread;
 
 use super::HarnessDescriptor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
@@ -37,26 +39,8 @@ pub(super) struct ThreadListView {
     pub(super) refresh_requested: bool,
     pub(super) pending_delete: Option<HarnessThread>,
     pub(super) models: models::ModelPickerView,
-    pub(super) order: Option<Vec<ThreadKey>>,
     /// Shows threads beyond the per-directory limit.
     pub(super) show_all: bool,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct ThreadKey {
-    harness_id: HarnessId,
-    id: String,
-    working_dir: Option<PathBuf>,
-}
-
-impl From<&HarnessThread> for ThreadKey {
-    fn from(thread: &HarnessThread) -> Self {
-        Self {
-            harness_id: thread.harness_id.clone(),
-            id: thread.id.clone(),
-            working_dir: thread.working_dir.clone(),
-        }
-    }
 }
 
 impl ThreadListView {
@@ -279,23 +263,7 @@ struct ThreadGroup {
 
 fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
     let mut groups = Vec::<(Option<PathBuf>, Vec<usize>)>::new();
-    let mut indices = (0..app.threads().items().len()).collect::<Vec<_>>();
-    if let Some(order) = view.order.as_deref() {
-        indices.sort_by_key(|index| {
-            let thread = &app.threads().items()[*index];
-            order
-                .iter()
-                .position(|key| key == &ThreadKey::from(thread))
-                .unwrap_or(usize::MAX)
-        });
-    } else {
-        indices.sort_by_key(|index| {
-            app.conversation()
-                .thread_state(&app.threads().items()[*index])
-        });
-    }
-    for index in indices {
-        let thread = &app.threads().items()[index];
+    for (index, thread) in app.threads().items().iter().enumerate() {
         let directory = thread.working_dir.as_ref().map(|directory| {
             app.worktree_source_directory(directory)
                 .unwrap_or_else(|| directory.clone())
@@ -608,6 +576,7 @@ mod tests {
             .map(|index| HarnessThread {
                 id: format!("thread-{index}"),
                 harness_id: HarnessId::from("test"),
+                updated_at: None,
                 name: None,
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
@@ -707,7 +676,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_order_stays_fixed_until_the_menu_is_reopened() {
+    async fn refresh_reorders_the_open_menu_and_keeps_the_selected_thread() {
         let harness = TestHarness::default();
         let mut ui = Tui::new(
             std::env::temp_dir(),
@@ -716,39 +685,35 @@ mod tests {
         );
         let first = HarnessThread {
             id: "first".to_owned(),
+            updated_at: Some(std::time::UNIX_EPOCH),
             ..test_thread()
         };
-        let second = HarnessThread {
+        let mut second = HarnessThread {
             id: "second".to_owned(),
             ..test_thread()
         };
-
         ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![
             first.clone(),
             second.clone(),
         ])));
-        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![
-            second.clone(),
-            first.clone(),
-        ])));
+        second.updated_at = Some(std::time::SystemTime::now());
+        ui.app.open_loaded_thread(first.clone(), Vec::new());
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![first, second])));
         assert_eq!(ui.selected_thread().unwrap().id, "first");
-        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "second");
 
-        ui.show_threads();
-        ui.threads.selected = 0;
-        ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![
-            first.clone(),
-            second.clone(),
-        ])));
-        ui.threads.selected = 0;
-        assert_eq!(ui.selected_thread().unwrap().id, "first");
-        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        ui.apply_run_update(Some(t2code_harness::RunEvent::AssistantMessage {
+            item_id: "reply".into(),
+            text: "Done".to_owned(),
+        }));
         assert_eq!(ui.selected_thread().unwrap().id, "second");
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "first");
     }
 
     #[tokio::test]
-    async fn thread_list_orders_by_status_priority_and_keeps_order_until_reopened() {
+    async fn thread_list_groups_worktrees_by_activity_regardless_of_status() {
         use t2code_harness::{ApprovalRequest, RunEvent, RunOutcome};
 
         let repository = git_repository();
@@ -839,34 +804,37 @@ mod tests {
             description: "Run command".to_owned(),
         })));
 
-        let listed = vec![
-            idle_thread.clone(),
-            running_dir_idle.clone(),
-            running_thread.clone(),
-            source_idle.clone(),
-            worktree_unread.clone(),
-            approval_thread.clone(),
+        let mut listed = vec![
+            idle_thread,
+            running_dir_idle,
+            running_thread,
+            source_idle,
+            worktree_unread,
+            approval_thread,
         ];
-        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed.clone())));
-
-        let displayed = |ui: &Tui| {
-            displayed_threads(&ui.app, &ui.threads)
-                .map(|thread| thread.id.clone())
-                .collect::<Vec<_>>()
+        let now = std::time::SystemTime::now();
+        for (thread, seconds) in listed.iter_mut().zip([2, 4, 1, 6, 3, 5]) {
+            thread.updated_at = Some(now + std::time::Duration::from_secs(seconds));
+        }
+        let refresh = || test_refresh_results(Ok(listed.clone()));
+        ui.apply_thread_refresh_results(refresh());
+        let check_order = |ui: &Tui| {
+            let ids = displayed_threads(&ui.app, &ui.threads)
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ids,
+                [
+                    "source-idle",
+                    "worktree-unread",
+                    "approval-thread",
+                    "running-dir-idle",
+                    "running-thread",
+                    "idle-thread",
+                ]
+            );
         };
-        assert_eq!(
-            displayed(&ui),
-            [
-                "approval-thread",
-                "worktree-unread",
-                "source-idle",
-                "running-thread",
-                "running-dir-idle",
-                "idle-thread",
-            ]
-        );
-
-        // Status changes and refreshes while the menu stays open keep the frozen order.
+        check_order(&ui);
         ui.apply_session_run_update(t2code_app::conversation::RunUpdate {
             session_id: running_session,
             event: Some(RunEvent::ApprovalRequired(ApprovalRequest {
@@ -874,33 +842,10 @@ mod tests {
                 description: "Approve running thread".to_owned(),
             })),
         });
-        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed.clone())));
-        assert_eq!(
-            displayed(&ui),
-            [
-                "approval-thread",
-                "worktree-unread",
-                "source-idle",
-                "running-thread",
-                "running-dir-idle",
-                "idle-thread",
-            ]
-        );
-
-        // Reopening the menu reorders using the latest statuses.
+        check_order(&ui);
         ui.show_threads();
-        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed)));
-        assert_eq!(
-            displayed(&ui),
-            [
-                "running-thread",
-                "running-dir-idle",
-                "approval-thread",
-                "worktree-unread",
-                "source-idle",
-                "idle-thread",
-            ]
-        );
+        ui.apply_thread_refresh_results(refresh());
+        check_order(&ui);
     }
 
     #[tokio::test]
@@ -1180,7 +1125,10 @@ mod tests {
     fn thread_status_labels_are_parenthesized_colored_and_right_aligned() {
         use t2code_harness::{AgentStatus, ApprovalRequest, RunEvent, RunOutcome};
 
-        let thread = test_thread();
+        let thread = HarnessThread {
+            working_dir: Some("workspace".into()),
+            ..test_thread()
+        };
         let mut ui = Tui::new(
             std::env::temp_dir(),
             test_harnesses(),
@@ -1250,7 +1198,7 @@ mod tests {
             }
             terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
             let buffer = terminal.backend().buffer();
-            let row = (0..60).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
+            let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
 
             assert_eq!(
                 row,
@@ -1260,8 +1208,8 @@ mod tests {
                 )
             );
             for x in 60 - label.len() as u16..60 {
-                assert_eq!(buffer[(x, 3)].fg, color);
-                assert!(buffer[(x, 3)].modifier.contains(Modifier::BOLD));
+                assert_eq!(buffer[(x, 2)].fg, color);
+                assert!(buffer[(x, 2)].modifier.contains(Modifier::BOLD));
             }
         }
     }
@@ -1349,7 +1297,10 @@ mod tests {
 
     #[tokio::test]
     async fn unread_completion_is_blue_and_clears_when_opened() {
-        let thread = test_thread();
+        let thread = HarnessThread {
+            working_dir: Some("workspace".into()),
+            ..test_thread()
+        };
         let harness = TestHarness::default();
         let mut ui = Tui::new(
             std::env::temp_dir(),
@@ -1372,13 +1323,13 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
-        let row = (0..60).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
+        let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
         assert_eq!(
             row,
             format!("  › Test thread{}(Unread)", " ".repeat(60 - 4 - 11 - 8))
         );
         for x in 52..60 {
-            assert_eq!(buffer[(x, 3)].fg, Color::Blue);
+            assert_eq!(buffer[(x, 2)].fg, Color::Blue);
         }
 
         ui.run_thread_action(ThreadAction::Open(thread.clone()), &harness)
@@ -1460,6 +1411,7 @@ mod tests {
             HarnessThread {
                 id: "first-1".to_owned(),
                 harness_id: HarnessId::from("test"),
+                updated_at: None,
                 name: Some("First one".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
@@ -1469,6 +1421,7 @@ mod tests {
             HarnessThread {
                 id: "second".to_owned(),
                 harness_id: HarnessId::from("test"),
+                updated_at: None,
                 name: Some("Second directory".to_owned()),
                 preview: String::new(),
                 working_dir: Some(second_directory.clone()),
@@ -1478,6 +1431,7 @@ mod tests {
             HarnessThread {
                 id: "first-2".to_owned(),
                 harness_id: HarnessId::from("test"),
+                updated_at: None,
                 name: Some("First two".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
@@ -1520,6 +1474,7 @@ mod tests {
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
             harness_id: HarnessId::from("test"),
+            updated_at: None,
             name: Some("Test thread".to_owned()),
             preview: String::new(),
             working_dir: Some(directory),
@@ -1548,6 +1503,7 @@ mod tests {
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-1".to_owned(),
             harness_id: HarnessId::from("test"),
+            updated_at: None,
             name: Some("I traced Ghostty. named".to_owned()),
             preview: String::new(),
             working_dir: Some(std::path::PathBuf::from("x")),
