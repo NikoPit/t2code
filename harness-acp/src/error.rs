@@ -1,9 +1,6 @@
 use std::io::ErrorKind;
 
-use agent_client_protocol::{
-    ErrorCode, is_connection_terminated, is_incoming_transport_closed,
-    v1::schema::QuotaExceededErrorData,
-};
+use agent_client_protocol::{ErrorCode, is_connection_terminated, is_incoming_transport_closed};
 use serde_json::Value;
 use t2code_harness::HarnessError;
 
@@ -37,27 +34,6 @@ pub(crate) fn normalize(error: anyhow::Error) -> HarnessError {
     if let Some(acp_error) = error.downcast_ref::<agent_client_protocol::Error>() {
         if is_connection_terminated(acp_error) || is_incoming_transport_closed(acp_error) {
             return HarnessError::Disconnected;
-        }
-        if acp_error.code == ErrorCode::QUOTA_EXCEEDED {
-            let parsed = acp_error
-                .data
-                .clone()
-                .and_then(|data| serde_json::from_value::<QuotaExceededErrorData>(data).ok());
-            let message = collapse_whitespace(&acp_error.message);
-            return HarnessError::QuotaExceeded {
-                message: if message.is_empty() {
-                    "Quota exceeded".to_owned()
-                } else {
-                    message
-                },
-                pool_id: parsed
-                    .as_ref()
-                    .and_then(|data| data.pool_id.as_ref().map(ToString::to_string)),
-                meter_id: parsed
-                    .as_ref()
-                    .and_then(|data| data.meter_id.as_ref().map(ToString::to_string)),
-                resets_at: parsed.and_then(|data| data.resets_at),
-            };
         }
         let details = error_text(acp_error).to_ascii_lowercase();
         if details.contains("already has an active turn") {
@@ -251,36 +227,5 @@ mod tests {
         let in_use = agent_client_protocol::Error::internal_error()
             .data(json!({"details": "thread abc already has an active writer"}));
         assert_eq!(normalize(in_use.into()), HarnessError::ThreadInUse);
-    }
-
-    #[test]
-    fn classifies_quota_exceeded_errors() {
-        let with_data =
-            agent_client_protocol::Error::new(ErrorCode::QUOTA_EXCEEDED, "5-hour limit reached")
-                .data(json!({
-                    "poolId": "plan",
-                    "meterId": "five_hour",
-                    "resetsAt": "2026-12-11T18:00:00Z"
-                }));
-        assert_eq!(
-            normalize(with_data.into()),
-            HarnessError::QuotaExceeded {
-                message: "5-hour limit reached".to_owned(),
-                pool_id: Some("plan".to_owned()),
-                meter_id: Some("five_hour".to_owned()),
-                resets_at: Some("2026-12-11T18:00:00Z".to_owned()),
-            }
-        );
-
-        let without_data = agent_client_protocol::Error::new(ErrorCode::QUOTA_EXCEEDED, "");
-        assert_eq!(
-            normalize(without_data.into()),
-            HarnessError::QuotaExceeded {
-                message: "Quota exceeded".to_owned(),
-                pool_id: None,
-                meter_id: None,
-                resets_at: None,
-            }
-        );
     }
 }

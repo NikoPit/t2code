@@ -13,10 +13,10 @@ use agent_client_protocol::{
         ConnectionTo, Responder,
         schema::{
             CancelNotification, ContentBlock, ImageContent, InitializeResponse, LoadSessionRequest,
-            NewSessionRequest, PermissionOption, PromptRequest, QuotaStatusUpdateNotification,
-            RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-            ResumeSessionRequest, SessionConfigOption, SessionId, SessionNotification,
-            SessionUpdate, StopReason, TextContent,
+            NewSessionRequest, PermissionOption, PromptRequest, RequestPermissionOutcome,
+            RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+            SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason,
+            TextContent,
         },
     },
 };
@@ -38,7 +38,6 @@ use crate::{
     },
     error::{self, is_fatal_session_error, is_not_found},
     models::{apply_model_settings, apply_session_config_overrides},
-    quota::{fetch_quota_if_supported, snapshot_from_notification},
     transcript::UpdateReducer,
 };
 
@@ -53,7 +52,6 @@ pub(crate) struct SessionContext {
 struct ConnectionStreams {
     target: Arc<SessionTarget>,
     updates: mpsc::UnboundedReceiver<SessionUpdate>,
-    quota_updates: mpsc::UnboundedReceiver<QuotaSnapshot>,
     permissions: mpsc::UnboundedReceiver<(
         RequestPermissionRequest,
         Responder<RequestPermissionResponse>,
@@ -166,7 +164,6 @@ async fn run_session(
     }
 
     let (update_tx, update_rx) = mpsc::unbounded_channel::<SessionUpdate>();
-    let (quota_tx, quota_rx) = mpsc::unbounded_channel::<QuotaSnapshot>();
     let (permission_tx, permission_rx) = mpsc::unbounded_channel::<(
         RequestPermissionRequest,
         Responder<RequestPermissionResponse>,
@@ -189,13 +186,6 @@ async fn run_session(
                 if notification_target.matches(&notification.session_id) {
                     let _ = notification_tx.send(notification.update);
                 }
-                Ok(())
-            },
-            agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_notification(
-            async move |notification: QuotaStatusUpdateNotification, _cx| {
-                let _ = quota_tx.send(snapshot_from_notification(notification));
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -229,7 +219,6 @@ async fn run_session(
                 ConnectionStreams {
                     target,
                     updates: update_rx,
-                    quota_updates: quota_rx,
                     permissions: permission_rx,
                 },
                 commands,
@@ -303,7 +292,6 @@ async fn drive_session(
     let ConnectionStreams {
         target,
         mut updates,
-        mut quota_updates,
         mut permissions,
     } = streams;
 
@@ -728,10 +716,6 @@ async fn run_turn(
             }
             response = &mut prompt_future => {
                 // Flush any updates queued before the prompt response arrived.
-                while let Ok(snapshot) = quota_updates.try_recv() {
-                    received_quota_update = true;
-                    events.send(RunEvent::QuotaUpdated(snapshot)).await?;
-                }
                 while let Ok(update) = updates.try_recv() {
                     for event in reducer.apply_live(update) {
                         if events.send(event).await.is_err() {

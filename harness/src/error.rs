@@ -13,28 +13,9 @@ pub enum HarnessError {
     Disconnected,
     #[error("The agent did not respond in time.")]
     Timeout,
-    #[error("{}", format_quota_exceeded(message, resets_at.as_deref()))]
-    QuotaExceeded {
-        message: String,
-        pool_id: Option<String>,
-        meter_id: Option<String>,
-        resets_at: Option<String>,
-    },
     /// An unclassified failure, retaining the backend's error details.
     #[error("{0}")]
     Other(String),
-}
-
-fn format_quota_exceeded(message: &str, resets_at: Option<&str>) -> String {
-    let base = if message.trim().is_empty() {
-        "Quota exceeded"
-    } else {
-        message.trim()
-    };
-    match resets_at.filter(|value| !value.trim().is_empty()) {
-        Some(resets_at) => format!("{base} (resets at {resets_at})"),
-        None => base.to_owned(),
-    }
 }
 
 impl HarnessError {

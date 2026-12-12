@@ -1,12 +1,10 @@
 mod error;
-mod quota;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
 
 pub use error::HarnessError;
-pub use quota::{QuotaMeter, QuotaMeterStatus, QuotaPool, QuotaPoolState, QuotaSnapshot};
 
 use std::{
     path::{Path, PathBuf},
@@ -287,7 +285,6 @@ pub enum RunEvent {
     ApprovalResolved {
         id: String,
     },
-    QuotaUpdated(QuotaSnapshot),
     Finished(RunOutcome),
 }
 

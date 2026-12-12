@@ -5,7 +5,6 @@ mod connection;
 mod error;
 mod macros;
 mod models;
-mod quota;
 mod run;
 mod transcript;
 
@@ -786,19 +785,6 @@ impl Harness for AcpHarness {
             thread_id.to_owned(),
         ))
     }
-
-    async fn quota_status(&self) -> Result<Option<QuotaSnapshot>> {
-        if !self.is_installed() {
-            return Err(HarnessError::NotInstalled.into());
-        }
-        let display_name = self.display_name;
-        self.with_connection(move |connection, initialize| async move {
-            quota::fetch_quota_if_supported(&connection, &initialize, display_name, REQUEST_TIMEOUT)
-                .await
-        })
-        .await
-        .map_err(|error| error::normalize(error).into())
-    }
 }
 
 #[cfg(test)]
@@ -812,10 +798,7 @@ mod tests {
             CloseSessionResponse, ContentBlock, ContentChunk, DeleteSessionResponse, Diff,
             InitializeRequest, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
             PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
-            PromptResponse, QuotaCapabilities, QuotaMeter as AcpQuotaMeter,
-            QuotaMeterStatus as AcpQuotaMeterStatus, QuotaPool as AcpQuotaPool,
-            QuotaPoolState as AcpQuotaPoolState, QuotaStatusRequest, QuotaStatusResponse,
-            QuotaStatusUpdateNotification, RequestPermissionOutcome, RequestPermissionRequest,
+            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
             ResumeSessionRequest, ResumeSessionResponse, SessionArchiveCapabilities,
             SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
             SessionConfigOptionCategory, SessionConfigSelectOption, SessionDeleteCapabilities,
@@ -877,9 +860,6 @@ mod tests {
         supports_resume: bool,
         supports_close: bool,
         supports_images: bool,
-        supports_quota: bool,
-        push_quota_update_on_prompt: bool,
-        fail_prompt_quota_exceeded: bool,
         repeat_list_cursor: bool,
         resume_not_found: bool,
         resume_internal_no_rollout: bool,
@@ -974,15 +954,12 @@ mod tests {
                         if init_state.supports_close {
                             session_caps = session_caps.close(SessionCloseCapabilities::new());
                         }
-                        let mut caps = AgentCapabilities::new()
+                        let caps = AgentCapabilities::new()
                             .load_session(init_state.supports_load)
                             .prompt_capabilities(
                                 PromptCapabilities::new().image(init_state.supports_images),
                             )
                             .session_capabilities(session_caps);
-                        if init_state.supports_quota {
-                            caps = caps.quota(QuotaCapabilities::new());
-                        }
                         responder.respond(
                             InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps),
                         )
@@ -1155,51 +1132,12 @@ mod tests {
                     agent_client_protocol::on_receive_notification!(),
                 )
                 .on_receive_request(
-                    async move |_req: QuotaStatusRequest, responder, _cx| {
-                        let meter = AcpQuotaMeter::new("five_hour")
-                            .label("5-hour limit".to_owned())
-                            .used_percent(42.0)
-                            .window("PT5H".to_owned())
-                            .resets_at("2026-12-11T18:00:00Z".to_owned())
-                            .status(AcpQuotaMeterStatus::Ok);
-                        let pool = AcpQuotaPool::new("plan", vec![meter])
-                            .label("Plan usage".to_owned())
-                            .state(AcpQuotaPoolState::Available);
-                        responder.respond(QuotaStatusResponse::new(vec![pool]))
-                    },
-                    agent_client_protocol::on_receive_request!(),
-                )
-                .on_receive_request(
                     async move |req: PromptRequest, responder, cx| {
                         prompt_state.prompt_count.fetch_add(1, Ordering::SeqCst);
                         let state = prompt_state.clone();
                         let cancel_notify = Arc::clone(&prompt_cancel);
                         let connection = cx.clone();
                         cx.spawn(async move {
-                            if state.push_quota_update_on_prompt {
-                                let meter = AcpQuotaMeter::new("five_hour")
-                                    .label("5-hour limit".to_owned())
-                                    .used_percent(95.0)
-                                    .window("PT5H".to_owned())
-                                    .status(AcpQuotaMeterStatus::Warning);
-                                let pool = AcpQuotaPool::new("plan", vec![meter])
-                                    .label("Plan usage".to_owned())
-                                    .state(AcpQuotaPoolState::Available);
-                                connection.send_notification(
-                                    QuotaStatusUpdateNotification::new(vec![pool]),
-                                )?;
-                            }
-                            if state.fail_prompt_quota_exceeded {
-                                responder.respond_with_error(
-                                    Error::new(ErrorCode::QUOTA_EXCEEDED, "5-hour limit reached")
-                                        .data(json!({
-                                            "poolId": "plan",
-                                            "meterId": "five_hour",
-                                            "resetsAt": "2026-12-11T18:00:00Z"
-                                        })),
-                                )?;
-                                return Ok(());
-                            }
                             let mut chunk = ContentChunk::new(ContentBlock::Text(
                                 TextContent::new("Working on it."),
                             ));

@@ -124,7 +124,6 @@ impl ConversationView {
         harness_name: &str,
         model_settings: &ModelSettings,
         model_display_name: Option<&str>,
-        quota_badge: Option<Line<'static>>,
     ) {
         self.working_dir = location.working_dir.to_path_buf();
         let approval = conversation
@@ -293,7 +292,6 @@ impl ConversationView {
             location.in_worktree,
             model_settings,
             model_display_name,
-            quota_badge,
         );
         let (area, color) = footer_marker;
         let marker_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
@@ -975,7 +973,6 @@ fn draw_footer(
     in_worktree: bool,
     model_settings: &ModelSettings,
     model_display_name: Option<&str>,
-    quota_badge: Option<Line<'static>>,
 ) {
     let thread_name = thread
         .and_then(|thread| thread.name.as_deref())
@@ -987,21 +984,13 @@ fn draw_footer(
         })
         .unwrap_or("New thread");
 
-    let mut left = vec![Line::from(harness_footer(
-        thread,
-        model_settings,
-        model_display_name,
-        harness_name,
-    ))];
-    if let Some(badge) = quota_badge {
-        left.push(badge);
-    }
+    let left = harness_footer(thread, model_settings, model_display_name, harness_name);
     let mut right = vec![display_path(working_dir)];
     if in_worktree {
         right.push("In worktree".to_owned());
     }
     right.push(thread_name.to_owned());
-    crate::footer::draw_split(frame, area, 2, left, right);
+    crate::footer::draw_split(frame, area, 2, [left], right);
 }
 
 fn harness_footer(
@@ -1371,7 +1360,6 @@ mod tests {
                     false,
                     &ModelSettings::default(),
                     None,
-                    None,
                 )
             })
             .unwrap();
@@ -1431,7 +1419,6 @@ mod tests {
                     "Codex",
                     false,
                     &ModelSettings::default(),
-                    None,
                     None,
                 )
             })
