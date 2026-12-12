@@ -45,11 +45,25 @@ pub(crate) struct UpdateReducer {
 }
 
 impl UpdateReducer {
+    #[cfg(test)]
     pub(crate) fn for_live_run(run_id: u64) -> Self {
         Self {
             run_id: Some(run_id),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn begin_run(&mut self, run_id: u64) {
+        self.run_id = Some(run_id);
+        self.open_user_id = None;
+        self.open_assistant_id = None;
+        self.showing_notice = false;
+    }
+
+    pub(crate) fn finish_run(&mut self) {
+        self.open_user_id = None;
+        self.open_assistant_id = None;
+        self.showing_notice = false;
     }
 
     pub(crate) fn tool_call(&self, id: &ToolCallId) -> Option<&ToolCall> {

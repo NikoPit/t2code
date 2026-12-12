@@ -1,6 +1,6 @@
 pub mod conversation;
 mod json_store;
-pub mod quota;
+mod new_thread_model;
 pub mod threads;
 mod unread_thread_store;
 mod worktrees;
@@ -21,8 +21,7 @@ pub struct App {
     conversation: conversation::Conversation,
     quotas: quota::Quotas,
     worktree_settings: worktrees::WorktreeSettings,
-    new_thread_harness_id: Option<HarnessId>,
-    new_thread_settings: ModelSettings,
+    new_thread_model: new_thread_model::NewThreadModelStore,
     config: Config,
 }
 
@@ -33,9 +32,7 @@ impl App {
             working_dir,
             threads: threads::Threads::new(),
             conversation: conversation::Conversation::new(),
-            quotas: quota::Quotas::default(),
-            new_thread_harness_id: None,
-            new_thread_settings: ModelSettings::default(),
+            new_thread_model: new_thread_model::NewThreadModelStore::default(),
             config,
         }
     }
@@ -44,24 +41,40 @@ impl App {
         &self.working_dir
     }
 
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     pub fn threads(&self) -> &threads::Threads {
         &self.threads
     }
 
     pub fn new_thread_harness_id(&self) -> Option<&HarnessId> {
-        self.new_thread_harness_id.as_ref()
+        self.new_thread_model.harness_id()
     }
 
     pub fn set_new_thread_harness(&mut self, harness_id: Option<HarnessId>) {
-        self.new_thread_harness_id = harness_id;
+        self.new_thread_model.set_harness(harness_id);
     }
 
     pub fn new_thread_settings(&self) -> &ModelSettings {
-        &self.new_thread_settings
+        self.new_thread_model.settings()
     }
 
     pub fn set_new_thread_settings(&mut self, settings: ModelSettings) {
-        self.new_thread_settings = settings;
+        self.new_thread_model.set_settings(settings);
+    }
+
+    pub fn save_new_thread_model(
+        &mut self,
+        harness_id: Option<HarnessId>,
+        settings: ModelSettings,
+    ) -> anyhow::Result<()> {
+        self.new_thread_model.save(harness_id, settings)
+    }
+
+    pub fn load_new_thread_model(&mut self, path: PathBuf) -> anyhow::Result<()> {
+        self.new_thread_model.load(path)
     }
 
     pub fn focused_model_settings(&self) -> &ModelSettings {
@@ -94,22 +107,6 @@ impl App {
         &self.conversation
     }
 
-    pub fn quotas(&self) -> &quota::Quotas {
-        &self.quotas
-    }
-
-    pub fn mark_quotas_loading(&mut self, harness_ids: impl IntoIterator<Item = HarnessId>) {
-        self.quotas.mark_loading(harness_ids);
-    }
-
-    pub fn apply_quota_results(&mut self, results: Vec<quota::HarnessQuotaResult>) {
-        self.quotas.apply_results(results);
-    }
-
-    pub fn set_thread_status(&mut self, status: Option<threads::ThreadStatus>) {
-        self.threads.status = status;
-    }
-
     pub fn mark_focused_completion_seen(&mut self) {
         self.conversation.mark_focused_completion_seen();
     }
@@ -117,7 +114,7 @@ impl App {
     pub fn focus_thread(&mut self, thread: &t2code_harness::HarnessThread) -> bool {
         let focused = self.conversation.focus_thread(thread);
         if focused {
-            self.threads.status = None;
+            self.threads.active_operation = None;
         }
         focused
     }
@@ -128,7 +125,7 @@ impl App {
         messages: Vec<t2code_harness::ThreadMessage>,
     ) {
         self.conversation.open(thread, messages);
-        self.threads.status = None;
+        self.threads.active_operation = None;
     }
 
     pub fn take_unread_thread_store_error(&mut self) -> Option<anyhow::Error> {
@@ -161,6 +158,14 @@ impl App {
             })?;
         self.worktree_settings
             .load(state_directory.join("t2code/worktree-settings.json"))?;
+        self.new_thread_model
+            .load(state_directory.join("t2code/new-thread-model.json"))?;
+        if let Some(harness_id) = self.new_thread_model.harness_id()
+            && harnesses.harness(harness_id).is_none()
+        {
+            self.new_thread_model.set_harness(None);
+            self.new_thread_model.set_settings(ModelSettings::default());
+        }
         for harness in harnesses.harnesses() {
             self.conversation.load_unread_thread_store(
                 HarnessId::from(harness.id()),
@@ -223,6 +228,6 @@ mod tests {
             &*harness.loaded_threads.lock().unwrap(),
             &[(working_dir, "thread-1".to_owned())]
         );
-        assert!(app.threads.status.is_none());
+        assert!(app.threads.active_operation.is_none());
     }
 }

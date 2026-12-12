@@ -7,7 +7,7 @@ use ratatui::style::Style;
 use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
-use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage, TranscriptMessageId};
+use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage};
 
 use super::super::{Screen, Tui};
 use super::{ConversationView, PendingImage};
@@ -132,6 +132,9 @@ impl Tui {
     ) {
         if self.threads.models.is_open() {
             self.threads.models.handle_event(event, &mut self.app);
+            if let Some(error) = self.threads.models.take_save_error() {
+                self.toasts.error(error);
+            }
             return;
         }
         match event {
@@ -150,10 +153,14 @@ impl Tui {
                     {
                         return;
                     }
-                    if let Some(url) = self.conversation.link_at(mouse.column, mouse.row) {
-                        let _ = open::that(url);
-                    } else {
-                        self.conversation.selection.mouse(mouse);
+                    match self.conversation.link_at(mouse.column, mouse.row) {
+                        Some(url) => {
+                            if let Err(error) = open::that(&url) {
+                                self.toasts
+                                    .error(format!("Could not open link: {error}"));
+                            }
+                        }
+                        None => self.conversation.selection.mouse(mouse),
                     }
                 }
                 _ => self.conversation.selection.mouse(mouse),
@@ -188,7 +195,7 @@ impl Tui {
             return;
         }
         if key.code == KeyCode::Esc {
-            if !self.app.cancel_run() {
+            if !self.app.cancel_run() && !self.toasts.clear() {
                 self.show_threads();
             }
             return;
@@ -339,10 +346,9 @@ impl Tui {
     }
 
     fn paste_image(&mut self, report_error: bool) {
-        self.conversation.image_paste_error = None;
         match load_clipboard_image(self.image_picker.clone()) {
             Ok((image, preview)) => self.conversation.add_pasted_image(image, preview),
-            Err(error) if report_error => self.conversation.image_paste_error = Some(error),
+            Err(error) if report_error => self.toasts.error(format!("Image paste failed: {error}")),
             Err(_) => {}
         }
     }
@@ -366,7 +372,9 @@ impl Tui {
                 .front(),
         ) {
             let id = approval.id.clone();
-            self.app.respond_to_approval(id, decision).await;
+            if let Err(error) = self.app.respond_to_approval(id, decision).await {
+                self.toasts.error(error.to_string());
+            }
         }
     }
 
@@ -422,44 +430,30 @@ impl Tui {
             .conversation()
             .focused_id()
             .expect("thread is open");
-        let session = self
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open");
-        let is_follow_up = session.active_run.is_some();
-        let transcript_len = session.transcript.len();
-        if self.app.submit_prompt(prompt, images, harnesses).await {
-            let image_entry_id = if is_follow_up {
-                self.app
-                    .conversation()
-                    .focused_session()
-                    .and_then(|session| session.pending_follow_ups.last())
-                    .map(|follow_up| {
-                        TranscriptMessageId::from(format!("accepted-{}", follow_up.id))
-                    })
-            } else {
-                Some(TranscriptMessageId::from(format!(
-                    "local-user-{transcript_len}"
-                )))
-            };
-            let previews = pending_images
-                .into_iter()
-                .filter_map(|item| item.preview)
-                .collect::<Vec<_>>();
-            if let Some(image_entry_id) = image_entry_id
-                && !previews.is_empty()
-            {
-                self.conversation
-                    .sent_image_previews
-                    .entry(session_id)
-                    .or_default()
-                    .insert(image_entry_id, previews);
+        match self.app.submit_prompt(prompt, images, harnesses).await {
+            Ok(submission) => {
+                if let Some(image_entry_id) = submission.into_entry_id() {
+                    let previews = pending_images
+                        .into_iter()
+                        .filter_map(|item| item.preview)
+                        .collect::<Vec<_>>();
+                    if !previews.is_empty() {
+                        self.conversation
+                            .sent_image_previews
+                            .entry(session_id)
+                            .or_default()
+                            .insert(image_entry_id, previews);
+                    }
+                    self.conversation.invalidate_transcript_cache();
+                    self.conversation.clear_prompt();
+                } else {
+                    self.conversation.pending_images = pending_images;
+                }
             }
-            self.conversation.invalidate_transcript_cache();
-            self.conversation.clear_prompt();
-        } else {
-            self.conversation.pending_images = pending_images;
+            Err(error) => {
+                self.conversation.pending_images = pending_images;
+                self.toasts.error(format!("{error:#}"));
+            }
         }
     }
 }

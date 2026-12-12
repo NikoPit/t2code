@@ -20,10 +20,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::AtomicU64},
 };
 
 pub use agent_client_protocol::AcpAgentConfig;
@@ -41,11 +38,10 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, QuotaSnapshot,
-    RunEvent, RunHandle, RunOutcome, RunRequest, ThreadMessage,
+    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle,
+    ThreadMessage,
 };
-use tokio::{sync::mpsc, time::timeout};
-use tokio_util::sync::CancellationToken;
+use tokio::time::timeout;
 
 #[cfg(test)]
 use connection::TestTransportFactory;
@@ -123,6 +119,15 @@ impl ModelMetadataCache {
             .unwrap_or_else(|| "default".to_owned());
         (model, reasoning_effort)
     }
+}
+
+/// Result of attempting to delete or archive a session through the ACP agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteSessionOutcome {
+    /// The agent deleted or archived the session, or reported it as already absent.
+    Deleted,
+    /// The agent advertises neither session deletion nor session archiving.
+    Unsupported,
 }
 
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
@@ -257,6 +262,74 @@ impl AcpHarness {
     #[must_use]
     pub fn config(&self) -> &AcpAgentConfig {
         &self.config
+    }
+
+    /// Attempts to delete or archive a session via the ACP agent.
+    ///
+    /// Returns [`DeleteSessionOutcome::Unsupported`] when the agent advertises neither
+    /// `session/delete` nor `session/archive`.
+    pub async fn try_delete_thread(&self, thread_id: &str) -> Result<DeleteSessionOutcome> {
+        self.delete_thread_inner(thread_id, false).await
+    }
+
+    async fn delete_thread_inner(
+        &self,
+        thread_id: &str,
+        allow_turnless_noop: bool,
+    ) -> Result<DeleteSessionOutcome> {
+        let session_id = SessionId::new(thread_id.to_owned());
+        let display_name = self.display_name;
+        let is_turnless = self
+            .pending_first_turn
+            .lock()
+            .expect("pending_first_turn lock poisoned")
+            .remove(thread_id);
+        self.model_cache
+            .lock()
+            .expect("model_cache lock poisoned")
+            .by_session
+            .remove(thread_id);
+
+        self.with_connection(move |connection, initialize| async move {
+            let caps = &initialize.agent_capabilities.session_capabilities;
+            let result = if caps.delete.is_some() {
+                send_request_raw(
+                    &connection,
+                    DeleteSessionRequest::new(session_id),
+                    REQUEST_TIMEOUT,
+                    || format!("{display_name} session deletion timed out"),
+                )
+                .await?
+                .map(|_| ())
+            } else if caps.archive.is_some() {
+                send_request_raw(
+                    &connection,
+                    ArchiveSessionRequest::new(session_id),
+                    REQUEST_TIMEOUT,
+                    || format!("{display_name} session archiving timed out"),
+                )
+                .await?
+                .map(|_| ())
+            } else if allow_turnless_noop && is_turnless {
+                return Ok(DeleteSessionOutcome::Deleted);
+            } else {
+                return Ok(DeleteSessionOutcome::Unsupported);
+            };
+
+            match result {
+                Ok(()) => Ok(DeleteSessionOutcome::Deleted),
+                Err(error)
+                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) =>
+                {
+                    Ok(DeleteSessionOutcome::Deleted)
+                }
+                Err(error) => {
+                    Err(error).with_context(|| format!("could not delete {display_name} session"))
+                }
+            }
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
     }
 
     #[cfg(test)]
@@ -566,59 +639,16 @@ impl Harness for AcpHarness {
     }
 
     async fn delete_thread(&self, _working_dir: &Path, thread_id: &str) -> Result<()> {
-        let session_id = SessionId::new(thread_id.to_owned());
-        let display_name = self.display_name;
-        let is_turnless = self
-            .pending_first_turn
-            .lock()
-            .expect("pending_first_turn lock poisoned")
-            .remove(thread_id);
-        self.model_cache
-            .lock()
-            .expect("model_cache lock poisoned")
-            .by_session
-            .remove(thread_id);
-
-        self.with_connection(move |connection, initialize| async move {
-            let caps = &initialize.agent_capabilities.session_capabilities;
-            let result = if caps.delete.is_some() {
-                send_request_raw(
-                    &connection,
-                    DeleteSessionRequest::new(session_id),
-                    REQUEST_TIMEOUT,
-                    || format!("{display_name} session deletion timed out"),
-                )
-                .await?
-                .map(|_| ())
-            } else if caps.archive.is_some() {
-                send_request_raw(
-                    &connection,
-                    ArchiveSessionRequest::new(session_id),
-                    REQUEST_TIMEOUT,
-                    || format!("{display_name} session archiving timed out"),
-                )
-                .await?
-                .map(|_| ())
-            } else if is_turnless {
-                return Ok(());
-            } else {
-                bail!("{display_name} does not support deleting sessions");
-            };
-
-            match result {
-                Ok(()) => Ok(()),
-                Err(error)
-                    if is_not_found(&error) || (is_turnless && !is_fatal_session_error(&error)) =>
-                {
-                    Ok(())
-                }
-                Err(error) => {
-                    Err(error).with_context(|| format!("could not delete {display_name} session"))
-                }
+        match self.delete_thread_inner(thread_id, true).await? {
+            DeleteSessionOutcome::Deleted => Ok(()),
+            DeleteSessionOutcome::Unsupported => {
+                let display_name = self.display_name;
+                Err(error::normalize(anyhow::anyhow!(
+                    "{display_name} does not support deleting sessions"
+                ))
+                .into())
             }
-        })
-        .await
-        .map_err(|error| error::normalize(error).into())
+        }
     }
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
@@ -736,44 +766,25 @@ impl Harness for AcpHarness {
         result.map_err(|error| error::normalize(error).into())
     }
 
-    async fn start(&self, request: RunRequest) -> Result<RunHandle> {
+    async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle> {
         if !self.is_installed() {
             return Err(HarnessError::NotInstalled.into());
         }
-        let (event_tx, event_rx) = mpsc::channel(128);
-        let (approval_tx, approval_rx) = mpsc::channel(8);
-        let (follow_up_tx, follow_up_rx) = mpsc::channel(8);
-        let cancel = CancellationToken::new();
-        let run_cancel = cancel.clone();
+        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let transport = self.transport();
-        let context = run::RunContext {
+        let context = run::SessionContext {
             display_name: self.display_name,
-            run_id: self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1,
             session_configs: self.session_configs.clone(),
             pending_first_turn: Arc::clone(&self.pending_first_turn),
             model_cache: Arc::clone(&self.model_cache),
+            next_run_id: Arc::clone(&self.next_run_id),
         };
-
-        tokio::spawn(async move {
-            let result = run::run_prompt(
-                transport,
-                context,
-                request,
-                &event_tx,
-                approval_rx,
-                follow_up_rx,
-                &run_cancel,
-            )
-            .await;
-            let outcome = match result {
-                Ok(outcome) => outcome,
-                Err(_) if run_cancel.is_cancelled() => RunOutcome::Cancelled,
-                Err(error) => RunOutcome::Failed(error::normalize(error)),
-            };
-            let _ = event_tx.send(RunEvent::Finished(outcome)).await;
-        });
-
-        Ok(RunHandle::new(event_rx, cancel, approval_tx, follow_up_tx))
+        Ok(run::spawn_session(
+            transport,
+            context,
+            cwd,
+            thread_id.to_owned(),
+        ))
     }
 
     async fn quota_status(&self) -> Result<Option<QuotaSnapshot>> {
@@ -818,7 +829,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use t2code_harness::{
         ActivityStatus, AgentActivityKind, AgentStatus, ApprovalDecision, FileChangeKind,
-        HarnessError, ThreadMessageContent,
+        HarnessError, PromptInput, RunEvent, RunOutcome, ThreadMessageContent,
     };
 
     fn sample_config_options(model: &str, effort: &str) -> Vec<SessionConfigOption> {
@@ -884,6 +895,8 @@ mod tests {
         permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
         cancelled: Arc<AtomicBool>,
         prompt_count: Arc<AtomicUsize>,
+        connection_count: Arc<AtomicUsize>,
+        post_turn_update_trigger: Option<Arc<tokio::sync::Notify>>,
     }
 
     impl MockAgentState {
@@ -910,6 +923,7 @@ mod tests {
     }
 
     fn spawn_mock_agent(state: MockAgentState) -> DynConnectTo<Client> {
+        state.connection_count.fetch_add(1, Ordering::SeqCst);
         let (client_channel, agent_channel) = Channel::duplex();
         tokio::spawn(async move {
             let current_model = Arc::new(Mutex::new("model-a".to_owned()));
@@ -1251,6 +1265,41 @@ mod tests {
                                     .respond(PromptResponse::new(StopReason::Cancelled));
                             }
 
+                            if let Some(trigger) = state.post_turn_update_trigger.clone() {
+                                let bg_connection = connection.clone();
+                                let bg_session_id = req.session_id.clone();
+                                let bg_state = state.clone();
+                                tokio::spawn(async move {
+                                    trigger.notified().await;
+                                    let _ = bg_connection.send_notification(
+                                        SessionNotification::new(
+                                            bg_session_id.clone(),
+                                            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                                "tool-1",
+                                                ToolCallUpdateFields::new()
+                                                    .status(ToolCallStatus::Completed)
+                                                    .raw_output(
+                                                        json!({"output": "bg done", "exitCode": 0}),
+                                                    ),
+                                            )),
+                                        ),
+                                    );
+                                    let mut bg_chunk = ContentChunk::new(ContentBlock::Text(
+                                        TextContent::new("Background task finished."),
+                                    ));
+                                    if !bg_state.omit_message_ids {
+                                        bg_chunk = bg_chunk.message_id("bg-msg-1");
+                                    }
+                                    let _ = bg_connection.send_notification(
+                                        SessionNotification::new(
+                                            bg_session_id,
+                                            SessionUpdate::AgentMessageChunk(bg_chunk),
+                                        ),
+                                    );
+                                });
+                                return responder.respond(PromptResponse::new(StopReason::EndTurn));
+                            }
+
                             connection.send_notification(SessionNotification::new(
                                 req.session_id.clone(),
                                 SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
@@ -1439,6 +1488,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn try_delete_thread_reports_unsupported_when_delete_and_archive_are_absent() {
+        let unsupported_state = MockAgentState {
+            supports_delete: false,
+            supports_archive: false,
+            ..MockAgentState::full()
+        };
+        let outcome = unsupported_state
+            .harness()
+            .try_delete_thread("sess-1")
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeleteSessionOutcome::Unsupported);
+
+        let supported_state = MockAgentState::full();
+        let outcome = supported_state
+            .harness()
+            .try_delete_thread("sess-1")
+            .await
+            .unwrap();
+        assert_eq!(outcome, DeleteSessionOutcome::Deleted);
+        assert_eq!(
+            supported_state.deleted_sessions.lock().unwrap().as_slice(),
+            &["sess-1"]
+        );
+    }
+
+    #[tokio::test]
     async fn loads_replayed_thread_history_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let harness = MockAgentState::full().harness();
@@ -1460,6 +1536,26 @@ mod tests {
         );
     }
 
+    async fn open_and_send(
+        harness: &AcpHarness,
+        working_dir: &Path,
+        thread_id: &str,
+        prompt: &str,
+        images: Vec<t2code_harness::PromptImage>,
+        model_settings: ModelSettings,
+    ) -> SessionHandle {
+        let session = harness.open_session(working_dir, thread_id).await.unwrap();
+        session
+            .send_prompt(PromptInput {
+                prompt: prompt.to_owned(),
+                images,
+                model_settings,
+            })
+            .await
+            .unwrap();
+        session
+    }
+
     #[tokio::test]
     async fn runs_prompt_through_streaming_approvals_file_changes_and_follow_up_rejection() {
         let dir = tempfile::tempdir().unwrap();
@@ -1468,19 +1564,18 @@ mod tests {
             ..MockAgentState::full()
         };
         let harness = state.harness();
-        let mut handle = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
-                prompt: "Run tests".to_owned(),
-                images: Vec::new(),
-                model_settings: ModelSettings {
-                    model: Some("model-b".to_owned()),
-                    reasoning_effort: Some("high".to_owned()),
-                },
-            })
-            .await
-            .unwrap();
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            "sess-1",
+            "Run tests",
+            Vec::new(),
+            ModelSettings {
+                model: Some("model-b".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            },
+        )
+        .await;
 
         handle
             .queue_follow_up("fu-1".to_owned(), "One more thing".to_owned(), Vec::new())
@@ -1495,7 +1590,11 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let done = matches!(event, RunEvent::Finished(_));
             events.push(event);
+            if done {
+                break;
+            }
         }
 
         assert!(
@@ -1556,21 +1655,24 @@ mod tests {
             resume_not_found: true,
             ..MockAgentState::full()
         };
-        let mut handle = state
-            .harness()
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "turnless-thread".to_owned(),
-                prompt: "Hello".to_owned(),
-                images: Vec::new(),
-                model_settings: ModelSettings::default(),
-            })
-            .await
-            .unwrap();
+        let harness = state.harness();
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            "turnless-thread",
+            "Hello",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
 
         let mut events = Vec::new();
         while let Some(event) = handle.next_event().await {
+            let done = matches!(event, RunEvent::Finished(_));
             events.push(event);
+            if done {
+                break;
+            }
         }
 
         assert!(events.iter().any(|event| matches!(
@@ -1591,25 +1693,25 @@ mod tests {
             block_prompt_until_cancel: true,
             ..MockAgentState::full()
         };
-        let mut handle = state
-            .harness()
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
-                prompt: "Long task".to_owned(),
-                images: Vec::new(),
-                model_settings: ModelSettings::default(),
-            })
-            .await
-            .unwrap();
+        let harness = state.harness();
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            "sess-1",
+            "Long task",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
 
         let mut finished = None;
         while let Some(event) = handle.next_event().await {
             if matches!(event, RunEvent::ApprovalRequired(_)) {
-                handle.cancel();
+                handle.cancel_turn();
             }
             if let RunEvent::Finished(outcome) = event {
                 finished = Some(outcome);
+                break;
             }
         }
 
@@ -1629,21 +1731,24 @@ mod tests {
             supports_load: true,
             ..MockAgentState::full()
         };
-        let mut handle = state
-            .harness()
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
-                prompt: "Continue".to_owned(),
-                images: Vec::new(),
-                model_settings: ModelSettings::default(),
-            })
-            .await
-            .unwrap();
+        let harness = state.harness();
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            "sess-1",
+            "Continue",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
 
         let mut events = Vec::new();
         while let Some(event) = handle.next_event().await {
+            let done = matches!(event, RunEvent::Finished(_));
             events.push(event);
+            if done {
+                break;
+            }
         }
 
         assert!(!events.iter().any(|event| matches!(
@@ -1667,25 +1772,25 @@ mod tests {
             supports_images: false,
             ..MockAgentState::full()
         };
-        let mut handle = state
-            .harness()
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
-                prompt: "Inspect".to_owned(),
-                images: vec![t2code_harness::PromptImage {
-                    mime_type: "image/png".to_owned(),
-                    data: b"png".to_vec().into(),
-                }],
-                model_settings: ModelSettings::default(),
-            })
-            .await
-            .unwrap();
+        let harness = state.harness();
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            "sess-1",
+            "Inspect",
+            vec![t2code_harness::PromptImage {
+                mime_type: "image/png".to_owned(),
+                data: b"png".to_vec().into(),
+            }],
+            ModelSettings::default(),
+        )
+        .await;
 
         let mut finished = None;
         while let Some(event) = handle.next_event().await {
             if let RunEvent::Finished(outcome) = event {
                 finished = Some(outcome);
+                break;
             }
         }
 
@@ -1709,21 +1814,21 @@ mod tests {
             .create_thread(dir.path(), &ModelSettings::default())
             .await
             .unwrap();
-        let mut handle = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: created.id,
-                prompt: "Hello".to_owned(),
-                images: Vec::new(),
-                model_settings: ModelSettings::default(),
-            })
-            .await
-            .unwrap();
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            &created.id,
+            "Hello",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
 
         let mut finished = None;
         while let Some(event) = handle.next_event().await {
             if let RunEvent::Finished(outcome) = event {
                 finished = Some(outcome);
+                break;
             }
         }
 
@@ -1768,17 +1873,16 @@ mod tests {
             cancel_on_permission_deny: true,
             ..MockAgentState::full()
         };
-        let mut handle = state
-            .harness()
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
-                prompt: "Edit file".to_owned(),
-                images: Vec::new(),
-                model_settings: ModelSettings::default(),
-            })
-            .await
-            .unwrap();
+        let harness = state.harness();
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            "sess-1",
+            "Edit file",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
 
         let mut finished = None;
         while let Some(event) = handle.next_event().await {
@@ -1789,7 +1893,10 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                RunEvent::Finished(outcome) => finished = Some(outcome),
+                RunEvent::Finished(outcome) => {
+                    finished = Some(outcome);
+                    break;
+                }
                 _ => {}
             }
         }
@@ -1806,10 +1913,9 @@ mod tests {
         };
         let harness = state.harness();
 
-        let mut first_handle = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
+        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
+        session
+            .send_prompt(PromptInput {
                 prompt: "First message".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
@@ -1817,16 +1923,16 @@ mod tests {
             .await
             .unwrap();
         let mut first_item_id = None;
-        while let Some(event) = first_handle.next_event().await {
+        while let Some(event) = session.next_event().await {
             if let RunEvent::AssistantTextDelta { item_id, .. } = event {
                 first_item_id = Some(item_id);
+            } else if matches!(event, RunEvent::Finished(_)) {
+                break;
             }
         }
 
-        let mut second_handle = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
+        session
+            .send_prompt(PromptInput {
                 prompt: "Second message".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
@@ -1834,9 +1940,11 @@ mod tests {
             .await
             .unwrap();
         let mut second_item_id = None;
-        while let Some(event) = second_handle.next_event().await {
+        while let Some(event) = session.next_event().await {
             if let RunEvent::AssistantTextDelta { item_id, .. } = event {
                 second_item_id = Some(item_id);
+            } else if matches!(event, RunEvent::Finished(_)) {
+                break;
             }
         }
 
@@ -1874,81 +1982,101 @@ mod tests {
         let load_err = harness.load_thread(dir.path(), "sess-1").await.unwrap_err();
         assert!(HarnessError::is_not_installed(&load_err));
 
-        let start_err = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
-                prompt: "hi".to_owned(),
-                images: Vec::new(),
-                model_settings: ModelSettings::default(),
-            })
+        let open_err = harness
+            .open_session(dir.path(), "sess-1")
             .await
             .err()
-            .expect("start should fail when binary is missing");
-        assert!(HarnessError::is_not_installed(&start_err));
-
-        let quota_err = harness.quota_status().await.unwrap_err();
-        assert!(HarnessError::is_not_installed(&quota_err));
+            .expect("open_session should fail when binary is missing");
+        assert!(HarnessError::is_not_installed(&open_err));
     }
 
     #[tokio::test]
-    async fn quota_status_respects_agent_capability() {
-        let unsupported = MockAgentState::full().harness();
-        assert_eq!(unsupported.quota_status().await.unwrap(), None);
-
-        let mut state = MockAgentState::full();
-        state.supports_quota = true;
-        let supported = state.harness();
-        let snapshot = supported
-            .quota_status()
-            .await
-            .unwrap()
-            .expect("quota snapshot should be returned");
-        assert_eq!(snapshot.pools.len(), 1);
-        assert_eq!(snapshot.pools[0].pool_id, "plan");
-        assert_eq!(snapshot.pools[0].meters[0].used_percent, Some(42.0));
-    }
-
-    #[tokio::test]
-    async fn live_run_forwards_quota_updates_and_quota_exceeded_errors() {
+    async fn keeps_session_alive_across_turns_and_delivers_post_turn_background_updates() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = MockAgentState::full();
-        state.supports_quota = true;
-        state.push_quota_update_on_prompt = true;
-        state.fail_prompt_quota_exceeded = true;
+        let trigger = Arc::new(tokio::sync::Notify::new());
+        let state = MockAgentState {
+            post_turn_update_trigger: Some(Arc::clone(&trigger)),
+            ..MockAgentState::full()
+        };
         let harness = state.harness();
 
-        let mut handle = harness
-            .start(RunRequest {
-                working_dir: dir.path().to_path_buf(),
-                thread_id: "sess-1".to_owned(),
-                prompt: "hi".to_owned(),
+        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
+        session
+            .send_prompt(PromptInput {
+                prompt: "Start background build".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
             })
             .await
             .unwrap();
 
-        let mut saw_update = None;
-        let mut outcome = None;
-        while let Some(event) = handle.next_event().await {
-            match event {
-                RunEvent::QuotaUpdated(snapshot) => saw_update = Some(snapshot),
-                RunEvent::Finished(run_outcome) => outcome = Some(run_outcome),
-                _ => {}
+        let mut first_finished = None;
+        while let Some(event) = session.next_event().await {
+            if let RunEvent::Finished(outcome) = event {
+                first_finished = Some(outcome);
+                break;
             }
         }
+        assert_eq!(first_finished, Some(RunOutcome::Succeeded));
+        assert!(state.closed_sessions.lock().unwrap().is_empty());
+        assert_eq!(state.connection_count.load(Ordering::SeqCst), 1);
 
-        let snapshot = saw_update.expect("should receive quota update notification");
-        assert_eq!(snapshot.pools[0].meters[0].used_percent, Some(95.0));
+        trigger.notify_one();
+
+        let first_bg = timeout(std::time::Duration::from_secs(2), session.next_event())
+            .await
+            .expect("timed out waiting for background activity update")
+            .expect("session channel closed early");
+        assert!(matches!(
+            first_bg,
+            RunEvent::Activity {
+                ref item_id,
+                ref activity,
+            } if item_id.as_str() == "tool-1"
+                && activity.status == Some(ActivityStatus::Completed)
+                && matches!(
+                    &activity.kind,
+                    AgentActivityKind::CommandExecution {
+                        output: Some(output),
+                        exit_code: Some(0),
+                        ..
+                    } if output == "bg done"
+                )
+        ));
+
+        let second_bg = timeout(std::time::Duration::from_secs(2), session.next_event())
+            .await
+            .expect("timed out waiting for background assistant message")
+            .expect("session channel closed early");
+        assert!(matches!(
+            second_bg,
+            RunEvent::AssistantTextDelta { ref item_id, ref delta }
+                if item_id.as_str() == "bg-msg-1" && delta == "Background task finished."
+        ));
+
+        session
+            .send_prompt(PromptInput {
+                prompt: "Follow up".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+            })
+            .await
+            .unwrap();
+        let mut second_finished = None;
+        while let Some(event) = session.next_event().await {
+            if let RunEvent::Finished(outcome) = event {
+                second_finished = Some(outcome);
+                break;
+            }
+        }
+        assert_eq!(second_finished, Some(RunOutcome::Succeeded));
+        assert_eq!(state.connection_count.load(Ordering::SeqCst), 1);
+        assert_eq!(state.prompt_count.load(Ordering::SeqCst), 2);
+
+        session.close().await;
         assert_eq!(
-            outcome,
-            Some(RunOutcome::Failed(HarnessError::QuotaExceeded {
-                message: "5-hour limit reached".to_owned(),
-                pool_id: Some("plan".to_owned()),
-                meter_id: Some("five_hour".to_owned()),
-                resets_at: Some("2026-12-11T18:00:00Z".to_owned()),
-            }))
+            state.closed_sessions.lock().unwrap().as_slice(),
+            &["sess-1"]
         );
     }
 }

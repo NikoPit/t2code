@@ -7,7 +7,7 @@ use ratatui::{
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthStr;
 
-use t2code_app::{App, WorktreeMode};
+use t2code_app::{App, WorktreeMode, conversation::ThreadState};
 use t2code_harness::{HarnessId, HarnessThread};
 
 use super::HarnessDescriptor;
@@ -38,6 +38,8 @@ pub(super) struct ThreadListView {
     pub(super) pending_delete: Option<HarnessThread>,
     pub(super) models: models::ModelPickerView,
     pub(super) order: Option<Vec<ThreadKey>>,
+    /// Shows threads beyond the per-directory limit.
+    pub(super) show_all: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -73,7 +75,7 @@ impl ThreadListView {
         frame: &mut ratatui::Frame<'_>,
         app: &App,
         spinner_frame: usize,
-        quit_pending: bool,
+        hide_operation: bool,
         harnesses: &[HarnessDescriptor],
     ) {
         let threads = app.threads();
@@ -83,27 +85,56 @@ impl ThreadListView {
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(1),
-                Constraint::Length(u16::from(quit_pending || threads.status.is_some())),
                 Constraint::Length(1),
             ])
             .split(frame.area());
 
-        frame.render_widget(
-            Paragraph::new("Threads").style(Style::default().add_modifier(Modifier::BOLD)),
-            areas[0],
-        );
+        let mut header = vec![Span::styled(
+            "Threads",
+            Style::default().add_modifier(Modifier::BOLD),
+        )];
+        if !hide_operation && let Some(operation) = threads.active_operation() {
+            let title_width = UnicodeWidthStr::width("Threads") as u16;
+            let spinner = super::spinner_glyph(spinner_frame);
+            let spinner_width = UnicodeWidthStr::width(spinner) as u16;
+            let available = areas[0].width.saturating_sub(title_width + 2);
+            if available > spinner_width + 1 {
+                let label = truncate_with_ellipsis(
+                    &operation.label(),
+                    available.saturating_sub(spinner_width + 1),
+                );
+                let label_width = UnicodeWidthStr::width(label.as_str()) as u16;
+                let spacer_width = areas[0]
+                    .width
+                    .saturating_sub(title_width + label_width + 1 + spinner_width);
+                header.extend([
+                    Span::raw(" ".repeat(spacer_width as usize)),
+                    Span::styled(label, Style::default().fg(Color::DarkGray)),
+                    Span::raw(" "),
+                    Span::styled(spinner, Style::default().fg(Color::Cyan)),
+                ]);
+            } else if available >= spinner_width {
+                let spacer_width = areas[0].width.saturating_sub(title_width + spinner_width);
+                header.extend([
+                    Span::raw(" ".repeat(spacer_width as usize)),
+                    Span::styled(spinner, Style::default().fg(Color::Cyan)),
+                ]);
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(header)), areas[0]);
 
-        let groups = thread_groups(app, self.order.as_deref());
+        let groups = thread_groups(app, self);
         let selected_index = groups
             .iter()
-            .flat_map(|(_, indices)| indices)
+            .flat_map(|group| &group.threads)
             .nth(self.selected)
             .copied();
         let mut lines = Vec::new();
         let mut selected_row = 0;
         let group_count = groups.len();
-        for (group_index, (directory, thread_indices)) in groups.into_iter().enumerate() {
-            let heading = directory
+        for (group_index, group) in groups.into_iter().enumerate() {
+            let heading = group
+                .directory
                 .as_deref()
                 .map(display_path)
                 .unwrap_or_else(|| "Unknown working directory".to_owned());
@@ -114,7 +145,7 @@ impl ThreadListView {
                 lines.push(Line::from(Span::styled(line, heading_style)));
             }
 
-            for index in thread_indices {
+            for index in group.threads {
                 let thread = &threads.items[index];
                 let selected = Some(index) == selected_index;
                 if selected {
@@ -135,14 +166,13 @@ impl ThreadListView {
                 let marker = if selected { "› " } else { "  " };
                 let initial_indent = format!("  {marker}");
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
-                let status = if conversations.thread_is_waiting_for_approval(thread) {
-                    Some(("(Waiting for approval)", Color::Yellow))
-                } else if conversations.thread_is_running(thread) {
-                    Some(("(Running)", Color::Green))
-                } else if conversations.thread_has_unread_completion(thread) {
-                    Some(("(Unread)", Color::Blue))
-                } else {
-                    None
+                let status = match conversations.thread_state(thread) {
+                    ThreadState::WaitingForApproval => {
+                        Some(("(Waiting for approval)", Color::Yellow))
+                    }
+                    ThreadState::Unread => Some(("(Unread)", Color::Blue)),
+                    ThreadState::Running => Some(("(Running)", Color::Green)),
+                    ThreadState::Idle => None,
                 };
                 let status = status.filter(|(label, _)| {
                     areas[1].width >= prefix_width + UnicodeWidthStr::width(*label) as u16 + 2
@@ -174,6 +204,9 @@ impl ThreadListView {
                 }
                 lines.push(Line::from(row));
             }
+            if group.overflow > 0 {
+                lines.push(overflow_line(group.overflow, self.show_all));
+            }
             if group_index + 1 < group_count {
                 lines.push(Line::default());
             }
@@ -193,12 +226,6 @@ impl ThreadListView {
             Paragraph::new(Text::from(lines)).scroll((offset.min(u16::MAX as usize) as u16, 0)),
             areas[1],
         );
-        if !quit_pending && let Some(status) = &threads.status {
-            super::status::draw_thread(frame, areas[2], status, spinner_frame);
-        }
-        if quit_pending {
-            super::status::draw_quit_confirmation(frame, areas[2]);
-        }
         let muted = Style::default().fg(Color::DarkGray);
         let label = Style::default().fg(Color::Gray);
         let shortcut = muted;
@@ -232,7 +259,7 @@ impl ThreadListView {
         }
         super::footer::draw_split(
             frame,
-            areas[3],
+            areas[2],
             0,
             left,
             [
@@ -248,16 +275,29 @@ impl ThreadListView {
     }
 }
 
-fn thread_groups(app: &App, order: Option<&[ThreadKey]>) -> Vec<(Option<PathBuf>, Vec<usize>)> {
-    let mut groups = Vec::<(Option<std::path::PathBuf>, Vec<usize>)>::new();
+struct ThreadGroup {
+    directory: Option<PathBuf>,
+    /// Indices into the backing thread list, in display order.
+    threads: Vec<usize>,
+    /// Threads beyond the per-directory limit, hidden unless all threads are shown.
+    overflow: usize,
+}
+
+fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
+    let mut groups = Vec::<(Option<PathBuf>, Vec<usize>)>::new();
     let mut indices = (0..app.threads().items().len()).collect::<Vec<_>>();
-    if let Some(order) = order {
+    if let Some(order) = view.order.as_deref() {
         indices.sort_by_key(|index| {
             let thread = &app.threads().items()[*index];
             order
                 .iter()
                 .position(|key| key == &ThreadKey::from(thread))
                 .unwrap_or(usize::MAX)
+        });
+    } else {
+        indices.sort_by_key(|index| {
+            app.conversation()
+                .thread_state(&app.threads().items()[*index])
         });
     }
     for index in indices {
@@ -272,17 +312,70 @@ fn thread_groups(app: &App, order: Option<&[ThreadKey]>) -> Vec<(Option<PathBuf>
             groups.push((directory, vec![index]));
         }
     }
+
+    let limit = app.config().threads_per_directory;
     groups
+        .into_iter()
+        .map(|(directory, indices)| {
+            let mut threads = Vec::new();
+            let mut overflow = 0;
+            let mut shown = 0;
+            for index in indices {
+                if always_shown(app, &app.threads().items()[index]) {
+                    threads.push(index);
+                } else if limit == 0 || shown < limit {
+                    shown += 1;
+                    threads.push(index);
+                } else {
+                    overflow += 1;
+                    if view.show_all {
+                        threads.push(index);
+                    }
+                }
+            }
+            ThreadGroup {
+                directory,
+                threads,
+                overflow,
+            }
+        })
+        .collect()
+}
+
+/// Threads that need attention or are focused never collapse.
+fn always_shown(app: &App, thread: &HarnessThread) -> bool {
+    let conversations = app.conversation();
+    conversations.thread_is_running(thread)
+        || conversations.thread_has_unread_completion(thread)
+        || conversations
+            .focused_session()
+            .and_then(|session| session.current_thread.as_ref())
+            .is_some_and(|current| current.same_thread(thread))
 }
 
 fn displayed_threads<'a>(
     app: &'a App,
-    order: Option<&[ThreadKey]>,
-) -> impl Iterator<Item = &'a HarnessThread> {
-    thread_groups(app, order)
+    view: &ThreadListView,
+) -> impl Iterator<Item = &'a HarnessThread> + use<'a> {
+    thread_groups(app, view)
         .into_iter()
-        .flat_map(|(_, indices)| indices)
+        .flat_map(|group| group.threads)
         .map(|index| &app.threads().items()[index])
+}
+
+fn overflow_line(overflow: usize, show_all: bool) -> Line<'static> {
+    let muted = Style::default().fg(Color::DarkGray);
+    let label = if show_all {
+        "Show fewer".to_owned()
+    } else {
+        let noun = if overflow == 1 { "thread" } else { "threads" };
+        format!("+ {overflow} more {noun}")
+    };
+    Line::from(vec![
+        Span::styled(format!("    {label} ["), muted),
+        Span::styled("a", muted.add_modifier(Modifier::BOLD)),
+        Span::styled("]", muted),
+    ])
 }
 
 fn draw_delete_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread: &HarnessThread) {
@@ -348,12 +441,9 @@ mod tests {
     use crossterm::event::{Event, KeyEvent, KeyModifiers};
     use futures_util::stream;
     use ratatui::{Terminal, backend::TestBackend};
-    use t2code_app::{
-        test_support::{focused_session_mut, git_repository, threads_mut},
-        threads::ThreadStatus,
-    };
+    use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        RunHandle,
+        SessionHandle,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -466,10 +556,8 @@ mod tests {
         );
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::Unavailable);
-        assert_eq!(
-            ui.app.threads().status().unwrap().kind,
-            t2code_app::threads::StatusKind::Error
-        );
+        assert_eq!(ui.toasts.items().len(), 1);
+        assert_eq!(ui.toasts.items()[0].kind, crate::toast::ToastKind::Error);
         let repository = git_repository();
         let mut ui = Tui::new(
             repository.path().to_owned(),
@@ -480,10 +568,8 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         ui.run_thread_action(ThreadAction::Create, &harness).await;
         assert_eq!(ui.screen, Screen::Threads);
-        assert_eq!(
-            ui.app.threads().status().unwrap().kind,
-            t2code_app::threads::StatusKind::Error
-        );
+        assert_eq!(ui.toasts.items().len(), 1);
+        assert_eq!(ui.toasts.items()[0].kind, crate::toast::ToastKind::Error);
         assert!(harness.created_working_dirs.lock().unwrap().is_empty());
     }
 
@@ -668,6 +754,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thread_list_orders_by_status_priority_and_keeps_order_until_reopened() {
+        use t2code_harness::{ApprovalRequest, RunEvent, RunOutcome};
+
+        let repository = git_repository();
+        let source = repository.path().canonicalize().unwrap();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(
+            source.clone(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.app.toggle_worktrees().unwrap();
+
+        let source_idle = HarnessThread {
+            id: "source-idle".to_owned(),
+            name: Some("Source idle".to_owned()),
+            working_dir: Some(source.clone()),
+            ..test_thread()
+        };
+        let worktree_unread = HarnessThread {
+            id: "worktree-unread".to_owned(),
+            name: Some("Worktree unread".to_owned()),
+            ..ui.app.prepare_thread_creation(&harness).await.unwrap()
+        };
+        let running_dir = source.join("running-dir");
+        let running_thread = HarnessThread {
+            id: "running-thread".to_owned(),
+            name: Some("Running thread".to_owned()),
+            working_dir: Some(running_dir.clone()),
+            ..test_thread()
+        };
+        let running_dir_idle = HarnessThread {
+            id: "running-dir-idle".to_owned(),
+            name: Some("Running dir idle".to_owned()),
+            working_dir: Some(running_dir),
+            ..test_thread()
+        };
+        let approval_dir = source.join("approval-dir");
+        let approval_thread = HarnessThread {
+            id: "approval-thread".to_owned(),
+            name: Some("Approval thread".to_owned()),
+            working_dir: Some(approval_dir),
+            ..test_thread()
+        };
+        let idle_dir = source.join("idle-dir");
+        let idle_thread = HarnessThread {
+            id: "idle-thread".to_owned(),
+            name: Some("Idle thread".to_owned()),
+            working_dir: Some(idle_dir),
+            ..test_thread()
+        };
+
+        ui.app
+            .open_loaded_thread(worktree_unread.clone(), Vec::new());
+        assert!(
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+                .unwrap()
+                .entry_id()
+                .is_some()
+        );
+        ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Succeeded)));
+
+        ui.app
+            .open_loaded_thread(running_thread.clone(), Vec::new());
+        assert!(
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+                .unwrap()
+                .entry_id()
+                .is_some()
+        );
+        let running_session = ui.app.conversation().focused_id().unwrap();
+
+        ui.app
+            .open_loaded_thread(approval_thread.clone(), Vec::new());
+        assert!(
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+                .unwrap()
+                .entry_id()
+                .is_some()
+        );
+        ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval-1".to_owned(),
+            description: "Run command".to_owned(),
+        })));
+
+        let listed = vec![
+            idle_thread.clone(),
+            running_dir_idle.clone(),
+            running_thread.clone(),
+            source_idle.clone(),
+            worktree_unread.clone(),
+            approval_thread.clone(),
+        ];
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed.clone())));
+
+        let displayed = |ui: &Tui| {
+            displayed_threads(&ui.app, &ui.threads)
+                .map(|thread| thread.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            displayed(&ui),
+            [
+                "approval-thread",
+                "worktree-unread",
+                "source-idle",
+                "running-thread",
+                "running-dir-idle",
+                "idle-thread",
+            ]
+        );
+
+        // Status changes and refreshes while the menu stays open keep the frozen order.
+        ui.apply_session_run_update(t2code_app::conversation::RunUpdate {
+            session_id: running_session,
+            event: Some(RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-2".to_owned(),
+                description: "Approve running thread".to_owned(),
+            })),
+        });
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed.clone())));
+        assert_eq!(
+            displayed(&ui),
+            [
+                "approval-thread",
+                "worktree-unread",
+                "source-idle",
+                "running-thread",
+                "running-dir-idle",
+                "idle-thread",
+            ]
+        );
+
+        // Reopening the menu reorders using the latest statuses.
+        ui.show_threads();
+        ui.apply_thread_refresh_results(test_refresh_results(Ok(listed)));
+        assert_eq!(
+            displayed(&ui),
+            [
+                "running-thread",
+                "running-dir-idle",
+                "approval-thread",
+                "worktree-unread",
+                "source-idle",
+                "idle-thread",
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn deleting_a_thread_requires_confirmation_and_can_be_cancelled() {
         let thread = test_thread();
         let thread_id = thread.id.clone();
@@ -677,6 +919,7 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
+        threads_mut(&mut ui.app).active_operation = None;
         threads_mut(&mut ui.app).items.push(thread.clone());
         threads_mut(&mut ui.app).items.push(HarnessThread {
             id: "thread-2".to_owned(),
@@ -688,7 +931,7 @@ mod tests {
         let action = ui.thread_action_for_event(&request).unwrap();
         ui.run_thread_action(action, &harness).await;
         assert!(ui.threads.pending_delete.is_some());
-        assert!(ui.app.threads().status.is_none());
+        assert!(ui.app.threads().active_operation.is_none());
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let row_text = |row| {
             (0..80)
@@ -729,7 +972,7 @@ mod tests {
         .await;
         assert!(ui.threads.pending_delete.as_ref() == Some(&thread));
         assert_eq!(ui.threads.selected, 0);
-        assert!(ui.app.threads().status.is_none());
+        assert!(ui.app.threads().active_operation.is_none());
         let quit = Event::Key(crossterm::event::KeyEvent::new(
             KeyCode::Char('c'),
             KeyModifiers::CONTROL,
@@ -751,7 +994,7 @@ mod tests {
                 },
             ]
         );
-        assert!(ui.app.threads().status.is_none());
+        assert!(ui.app.threads().active_operation.is_none());
 
         let request = key(KeyCode::Char('d'));
         let action = ui.thread_action_for_event(&request).unwrap();
@@ -783,6 +1026,7 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
+        threads_mut(&mut ui.app).active_operation = None;
         threads_mut(&mut ui.app).items.push(thread.clone());
         ui.app.open_loaded_thread(thread.clone(), Vec::new());
 
@@ -828,6 +1072,116 @@ mod tests {
         assert!(!text.contains("shift+enter"));
     }
 
+    fn numbered_threads(count: usize, working_dir: &std::path::Path) -> Vec<HarnessThread> {
+        (0..count)
+            .map(|index| HarnessThread {
+                id: format!("thread-{index}"),
+                name: Some(format!("Thread {index}")),
+                working_dir: Some(working_dir.to_owned()),
+                ..test_thread()
+            })
+            .collect()
+    }
+
+    fn screen_text(ui: &mut Tui, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn threads_beyond_the_directory_limit_collapse_until_a_is_pressed() {
+        let harness = TestHarness::default();
+        let first = std::path::PathBuf::from("work/first");
+        let second = std::path::PathBuf::from("work/second");
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        let mut threads = numbered_threads(8, &first);
+        threads.push(HarnessThread {
+            id: "other".to_owned(),
+            name: Some("Other".to_owned()),
+            working_dir: Some(second),
+            ..test_thread()
+        });
+        threads_mut(&mut ui.app).items = threads.clone();
+        // The focused thread stays visible even beyond the limit.
+        ui.app.open_loaded_thread(threads[7].clone(), Vec::new());
+
+        let text = screen_text(&mut ui, 60, 20);
+        assert!(text.iter().any(|line| line.ends_with("Thread 4")));
+        assert!(!text.iter().any(|line| line.ends_with("Thread 5")));
+        assert!(!text.iter().any(|line| line.ends_with("Thread 6")));
+        assert!(text.iter().any(|line| line.ends_with("Thread 7")));
+        assert!(text.contains(&"    + 2 more threads [a]".to_owned()));
+        assert!(text.iter().any(|line| line.ends_with("Other")));
+
+        for _ in 0..10 {
+            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        }
+        assert_eq!(ui.selected_thread().unwrap().id, "other");
+        assert_eq!(ui.threads.selected, 6);
+        for _ in 0..2 {
+            dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        }
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-4");
+
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-4");
+        let text = screen_text(&mut ui, 60, 20);
+        assert!(text.iter().any(|line| line.ends_with("Thread 5")));
+        assert!(text.iter().any(|line| line.ends_with("Thread 6")));
+        assert!(text.contains(&"    Show fewer [a]".to_owned()));
+        assert!(!text.iter().any(|line| line.contains("more threads")));
+        for _ in 0..10 {
+            dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        }
+        assert_eq!(ui.selected_thread().unwrap().id, "other");
+
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "other");
+        assert!(screen_text(&mut ui, 60, 20).contains(&"    + 2 more threads [a]".to_owned()));
+    }
+
+    #[test]
+    fn a_zero_directory_limit_shows_every_thread() {
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config {
+                threads_per_directory: 0,
+                ..t2code_app::Config::default()
+            },
+        );
+        threads_mut(&mut ui.app).items = numbered_threads(8, &std::env::temp_dir());
+        let text = screen_text(&mut ui, 60, 16);
+        assert!(text.iter().any(|line| line.ends_with("Thread 7")));
+        assert!(!text.iter().any(|line| line.contains("[a]")));
+    }
+
+    #[test]
+    fn a_single_hidden_thread_uses_the_singular_label() {
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        threads_mut(&mut ui.app).items = numbered_threads(6, &std::env::temp_dir());
+        let text = screen_text(&mut ui, 60, 16);
+        assert!(text.contains(&"    + 1 more thread [a]".to_owned()));
+    }
+
     #[test]
     fn thread_status_labels_are_parenthesized_colored_and_right_aligned() {
         use t2code_harness::{AgentStatus, ApprovalRequest, RunEvent, RunOutcome};
@@ -838,20 +1192,20 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
+        threads_mut(&mut ui.app).active_operation = None;
         threads_mut(&mut ui.app).items.push(thread.clone());
         ui.app.open_loaded_thread(thread, Vec::new());
 
         let (_event_tx, events) = mpsc::channel(1);
-        let (approvals, _) = mpsc::channel(1);
-        let (follow_ups, _) = mpsc::channel(1);
-        focused_session_mut(&mut ui.app)
-            .expect("thread is open")
-            .active_run = Some(RunHandle::new(
-            events,
-            CancellationToken::new(),
-            approvals,
-            follow_ups,
-        ));
+        let (cmd_tx, _commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                events,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
 
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         for (event, label, color) in [
@@ -902,7 +1256,7 @@ mod tests {
             }
             terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
             let buffer = terminal.backend().buffer();
-            let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+            let row = (0..60).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
 
             assert_eq!(
                 row,
@@ -912,8 +1266,8 @@ mod tests {
                 )
             );
             for x in 60 - label.len() as u16..60 {
-                assert_eq!(buffer[(x, 2)].fg, color);
-                assert!(buffer[(x, 2)].modifier.contains(Modifier::BOLD));
+                assert_eq!(buffer[(x, 3)].fg, color);
+                assert!(buffer[(x, 3)].modifier.contains(Modifier::BOLD));
             }
         }
     }
@@ -936,7 +1290,8 @@ mod tests {
         ui.open_conversation();
         ui.app
             .submit_prompt("work".to_owned(), Vec::new(), &harness)
-            .await;
+            .await
+            .unwrap();
         ui.show_threads();
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
@@ -1011,7 +1366,8 @@ mod tests {
         assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
         ui.app
             .submit_prompt("work".to_owned(), Vec::new(), &harness)
-            .await;
+            .await
+            .unwrap();
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
         )));
@@ -1022,13 +1378,13 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
-        let row = (0..60).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
+        let row = (0..60).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
         assert_eq!(
             row,
             format!("  › Test thread{}(Unread)", " ".repeat(60 - 4 - 11 - 8))
         );
         for x in 52..60 {
-            assert_eq!(buffer[(x, 2)].fg, Color::Blue);
+            assert_eq!(buffer[(x, 3)].fg, Color::Blue);
         }
 
         ui.run_thread_action(ThreadAction::Open(thread.clone()), &harness)
@@ -1062,7 +1418,8 @@ mod tests {
             ui.open_conversation();
             ui.app
                 .submit_prompt("work".to_owned(), Vec::new(), &harness)
-                .await;
+                .await
+                .unwrap();
             let session_id = ui.app.conversation().focused_id().unwrap();
             if !viewing_completed_thread {
                 let other = HarnessThread {
@@ -1086,7 +1443,8 @@ mod tests {
                 ui.app.focus_thread(&thread);
                 ui.app
                     .submit_prompt("more work".to_owned(), Vec::new(), &harness)
-                    .await;
+                    .await
+                    .unwrap();
                 assert!(ui.app.conversation().thread_is_running(&thread));
                 assert!(!ui.app.conversation().thread_has_unread_completion(&thread));
             }
@@ -1217,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_status_is_separate_from_the_list_and_errors_are_red() {
+    fn thread_errors_render_as_a_red_toast_separate_from_the_list() {
         use ratatui::style::Color;
 
         let mut ui = Tui::new(
@@ -1225,38 +1583,40 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
-        threads_mut(&mut ui.app).status = Some(ThreadStatus::error("Could not load threads"));
+        threads_mut(&mut ui.app).active_operation = None;
+        ui.toasts.error("Could not load threads");
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_y = 6;
-        let status_text = (0..80)
-            .map(|x| buffer[(x, status_y)].symbol())
-            .collect::<String>();
-        assert!(status_text.starts_with("Could not load threads"));
-        assert_eq!(buffer[(0, status_y)].fg, Color::Red);
-        let list_text = (0..80).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
-        assert!(list_text.starts_with("No threads"));
-        assert!(!list_text.contains("Could not load threads"));
+        let full_text = (0..8)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full_text.contains("Could not load threads 🮈"));
+        assert!(full_text.contains("No threads"));
+        assert_eq!(buffer[(79, 0)].symbol(), "🮈");
+        assert_eq!(buffer[(79, 0)].fg, Color::Red);
+        let header_prefix = (0..8).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
+        assert_eq!(header_prefix, "Threads ");
+        let list_prefix = (0..20).map(|x| buffer[(x, 1)].symbol()).collect::<String>();
+        assert!(list_prefix.starts_with("No threads"));
 
-        threads_mut(&mut ui.app).status = Some(ThreadStatus::error(
-            t2code_harness::HarnessError::ThreadInUse.to_string(),
-        ));
+        ui.toasts.clear();
+        ui.toasts
+            .error(t2code_harness::HarnessError::ThreadInUse.to_string());
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let buffer = terminal.backend().buffer();
-        let status_text = (0..80)
-            .map(|x| buffer[(x, status_y)].symbol())
-            .collect::<String>();
-        assert_eq!(
-            status_text.trim_end(),
-            "This conversation is already open in another session."
-        );
-        assert_eq!(buffer[(0, status_y)].fg, Color::Red);
+        let full_text = (0..8)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full_text.contains("This conversation is already open in another"));
+        assert!(full_text.contains("session."));
     }
 
     #[test]
-    fn thread_loading_status_uses_the_conversation_spinner() {
+    fn thread_loading_renders_inline_in_the_header_with_spinner() {
         use ratatui::style::Color;
 
         let mut ui = Tui::new(
@@ -1264,14 +1624,23 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
-        threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
+        threads_mut(&mut ui.app).active_operation =
+            Some(t2code_app::threads::ThreadOperation::Opening {
+                title: "Test thread".to_owned(),
+            });
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_text = (0..80).map(|x| buffer[(x, 6)].symbol()).collect::<String>();
-        assert!(status_text.starts_with("⠋ Opening Test thread"));
-        assert_eq!(buffer[(0, 6)].fg, Color::Cyan);
+        let header_text = (0..80).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
+        assert_eq!(
+            header_text,
+            format!(
+                "Threads{}Opening Test thread ⠋",
+                " ".repeat(80 - "Threads".len() - "Opening Test thread ".len() - 1)
+            )
+        );
+        assert_eq!(buffer[(79, 0)].fg, Color::Cyan);
     }
 
     #[tokio::test]
@@ -1283,7 +1652,10 @@ mod tests {
             t2code_app::Config::default(),
         );
         threads_mut(&mut ui.app).items.push(test_thread());
-        threads_mut(&mut ui.app).status = Some(ThreadStatus::info("Opening Test thread"));
+        threads_mut(&mut ui.app).active_operation =
+            Some(t2code_app::threads::ThreadOperation::Opening {
+                title: "Test thread".to_owned(),
+            });
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
         let (input_tx, mut input_rx) = mpsc::channel(4);
         let mut input_events = stream::poll_fn(|cx| input_rx.poll_recv(cx));
@@ -1307,9 +1679,10 @@ mod tests {
         .unwrap();
 
         let buffer = terminal.backend().buffer();
-        let status_text = (0..80).map(|x| buffer[(x, 6)].symbol()).collect::<String>();
+        let header_text = (0..80).map(|x| buffer[(x, 0)].symbol()).collect::<String>();
         assert!(
-            status_text.contains("Opening Test thread") || status_text.contains("Press Ctrl+C")
+            header_text.contains("Opening Test thread")
+                || header_text.contains("Press Ctrl+C again to quit")
         );
         assert!(ui.spinner_frame > 0);
         let list_text = (0..80).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
