@@ -322,6 +322,7 @@ impl ThreadSession {
                     }
                 }
             }
+            RunEvent::QuotaUpdated(_) => {}
             RunEvent::Finished(outcome) => {
                 for pending in &mut self.pending_follow_ups {
                     if pending.error.is_none() {

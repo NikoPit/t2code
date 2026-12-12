@@ -6,8 +6,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Harness, HarnessId, HarnessModel, HarnessThread, ModelCatalog, ModelSettings, ReasoningEffort,
-    SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
+    Harness, HarnessId, HarnessModel, HarnessThread, ModelCatalog, ModelSettings, QuotaSnapshot,
+    ReasoningEffort, SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Default)]
@@ -26,6 +26,9 @@ pub struct TestHarness {
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
+    pub quota_status: Option<QuotaSnapshot>,
+    pub quota_error: Option<String>,
+    pub quota_calls: Mutex<usize>,
 }
 
 impl TestHarness {
@@ -158,6 +161,14 @@ impl Harness for TestHarness {
                 images: Vec::new(),
             },
         }])
+    }
+
+    async fn quota_status(&self) -> Result<Option<QuotaSnapshot>> {
+        *self.quota_calls.lock().unwrap() += 1;
+        if let Some(error) = &self.quota_error {
+            anyhow::bail!("{error}");
+        }
+        Ok(self.quota_status.clone())
     }
 
     async fn open_session(

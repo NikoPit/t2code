@@ -1,5 +1,7 @@
 use futures_util::{StreamExt, future::pending, stream::FuturesUnordered};
-use t2code_harness::{AgentStatus, ApprovalDecision, HarnessSet, PromptImage, RunEvent};
+use t2code_harness::{
+    AgentStatus, ApprovalDecision, HarnessError, HarnessSet, PromptImage, RunEvent, RunOutcome,
+};
 
 use super::{PromptSubmission, RunUpdate, SessionId};
 use crate::App;
@@ -50,6 +52,38 @@ impl App {
     }
 
     pub fn apply_session_run_update(&mut self, session_id: SessionId, event: Option<RunEvent>) {
+        let harness_id = self
+            .conversation
+            .session(session_id)
+            .and_then(|session| session.current_thread.as_ref())
+            .map(|thread| &thread.harness_id)
+            .filter(|id| !id.is_empty());
+        let event = match event {
+            Some(RunEvent::QuotaUpdated(snapshot)) => {
+                if let Some(harness_id) = harness_id {
+                    self.quotas.record_snapshot(harness_id.clone(), snapshot);
+                }
+                return;
+            }
+            Some(RunEvent::Finished(RunOutcome::Failed(HarnessError::QuotaExceeded {
+                message,
+                pool_id,
+                meter_id,
+                resets_at,
+            }))) => {
+                let message = self.quotas.format_exceeded_error(
+                    harness_id,
+                    &message,
+                    pool_id.as_deref(),
+                    meter_id.as_deref(),
+                    resets_at.as_deref(),
+                );
+                Some(RunEvent::Finished(RunOutcome::Failed(HarnessError::Other(
+                    message,
+                ))))
+            }
+            event => event,
+        };
         let Some(session) = self.conversation.session_mut(session_id) else {
             return;
         };

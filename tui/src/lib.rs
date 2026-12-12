@@ -1,6 +1,7 @@
 mod conversation;
 mod footer;
 mod markdown;
+mod quota;
 mod selection;
 mod threads;
 mod toast;
@@ -27,7 +28,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use conversation::{ConversationLocation, ConversationView};
-use t2code_app::{App, Config, threads::HarnessThreadListResult};
+use t2code_app::{App, Config, quota::HarnessQuotaResult, threads::HarnessThreadListResult};
 use t2code_harness::{HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
 
@@ -68,6 +69,7 @@ struct Tui {
     harnesses: Vec<HarnessDescriptor>,
     threads: ThreadListView,
     conversation: ConversationView,
+    quota: quota::QuotaView,
     toasts: toast::Toasts,
     image_picker: Option<Picker>,
     spinner_frame: usize,
@@ -82,6 +84,7 @@ impl Tui {
             harnesses,
             threads: ThreadListView::default(),
             conversation: ConversationView::default(),
+            quota: quota::QuotaView::default(),
             toasts: toast::Toasts::default(),
             image_picker: None,
             spinner_frame: 0,
@@ -97,6 +100,9 @@ impl Tui {
     }
 
     fn spinner_active(&self) -> bool {
+        if self.quota.is_open() && self.app.quotas().any_loading() {
+            return true;
+        }
         match self.screen {
             Screen::Threads => self.app.threads().active_operation().is_some(),
             Screen::Conversation => matches!(
@@ -184,6 +190,7 @@ impl Tui {
             }
             if self.screen == Screen::Threads
                 && !self.threads.models.is_open()
+                && !self.quota.is_open()
                 && key.code == KeyCode::Char('q')
                 && key.modifiers.is_empty()
             {
@@ -191,6 +198,10 @@ impl Tui {
             }
         }
 
+        if self.quota.is_open() {
+            self.quota.handle_event(event);
+            return ControlFlow::Continue(());
+        }
         match self.screen {
             Screen::Threads => self.handle_threads_event(event, harnesses).await,
             Screen::Conversation => self.handle_conversation_event(event, harnesses).await,
@@ -367,11 +378,17 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
                 harness_name,
                 ui.app.focused_model_settings(),
                 model_display_name,
+                quota::footer_badge(
+                    &ui.app,
+                    harness_id.or_else(|| ui.harnesses.first().map(|descriptor| &descriptor.id)),
+                ),
             );
             ui.threads.models.draw(frame);
             0
         }
     };
+    ui.quota
+        .draw(frame, &ui.app, &ui.harnesses, ui.spinner_frame);
     ui.toasts.draw(frame, quit_pending, reserved_top_left_width);
 }
 
@@ -379,6 +396,7 @@ enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
     ThreadsLoaded(Vec<HarnessThreadListResult>),
     ModelsLoaded(Vec<HarnessCatalogResult>),
+    QuotasLoaded(Vec<HarnessQuotaResult>),
     ThreadActionFinished(threads::actions::ThreadActionOutcome),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
@@ -433,6 +451,7 @@ async fn run_terminal(
         .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
     ui.app.load_state(&harnesses)?;
     ui.threads.models.request_refresh();
+    ui.quota.request_load();
     terminal.draw(|frame| draw(frame, &mut ui))?;
     let mut input_events = EventStream::new();
     let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
@@ -457,6 +476,7 @@ where
         .then(|| Box::pin(load_threads(ui.app.working_dir().to_path_buf(), harnesses)));
     let mut initial_thread_load_pending = load_initial_threads;
     let mut model_load = None;
+    let mut quota_load = None;
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -466,6 +486,15 @@ where
             model_load = Some(Box::pin(load_models(
                 ui.app.working_dir().to_path_buf(),
                 harnesses,
+            )));
+        }
+        if ui.quota.load_requested && quota_load.is_none() {
+            ui.quota.load_requested = false;
+            ui.app
+                .mark_quotas_loading(ui.harnesses.iter().map(|descriptor| descriptor.id.clone()));
+            quota_load = Some(Box::pin(t2code_app::quota::fetch_harness_quotas(
+                harnesses,
+                Some(THREAD_LOAD_TIMEOUT),
             )));
         }
         if let Some(error) = ui.app.take_unread_thread_store_error() {
@@ -499,6 +528,8 @@ where
             },
             result = async { model_load.as_mut().expect("model load is pending").await },
                 if model_load.is_some() => RuntimeInput::ModelsLoaded(result),
+            result = async { quota_load.as_mut().expect("quota load is pending").await },
+                if quota_load.is_some() => RuntimeInput::QuotasLoaded(result),
             outcome = async { pending_action.as_mut().expect("thread action is pending").await },
                 if pending_action.is_some() => RuntimeInput::ThreadActionFinished(outcome),
             event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
@@ -506,6 +537,10 @@ where
         };
 
         match event {
+            RuntimeInput::QuotasLoaded(results) => {
+                quota_load = None;
+                ui.app.apply_quota_results(results);
+            }
             RuntimeInput::ModelsLoaded(results) => {
                 model_load = None;
                 ui.threads.models.apply_catalogs(results, &mut ui.app);

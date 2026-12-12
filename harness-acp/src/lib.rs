@@ -5,6 +5,7 @@ mod connection;
 mod error;
 mod macros;
 mod models;
+mod quota;
 mod run;
 mod transcript;
 
@@ -37,8 +38,8 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle,
-    ThreadMessage,
+    Harness, HarnessError, HarnessId, HarnessThread, ModelCatalog, ModelSettings, QuotaSnapshot,
+    SessionHandle, ThreadMessage,
 };
 use tokio::time::timeout;
 
@@ -771,6 +772,19 @@ impl Harness for AcpHarness {
         result.map_err(|error| error::normalize(error).into())
     }
 
+    async fn quota_status(&self) -> Result<Option<QuotaSnapshot>> {
+        if !self.is_installed() {
+            return Err(HarnessError::NotInstalled.into());
+        }
+        let display_name = self.display_name;
+        self.with_connection(move |connection, initialize| async move {
+            quota::fetch_quota_if_supported(&connection, &initialize, display_name, REQUEST_TIMEOUT)
+                .await
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
+    }
+
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle> {
         if !self.is_installed() {
             return Err(HarnessError::NotInstalled.into());
@@ -804,7 +818,10 @@ mod tests {
             CloseSessionResponse, ContentBlock, ContentChunk, DeleteSessionResponse, Diff,
             InitializeRequest, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
             PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
-            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+            PromptResponse, QuotaCapabilities, QuotaMeter as AcpQuotaMeter,
+            QuotaMeterStatus as AcpQuotaMeterStatus, QuotaPool as AcpQuotaPool,
+            QuotaPoolState as AcpQuotaPoolState, QuotaStatusRequest, QuotaStatusResponse,
+            QuotaStatusUpdateNotification, RequestPermissionOutcome, RequestPermissionRequest,
             ResumeSessionRequest, ResumeSessionResponse, SessionArchiveCapabilities,
             SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
             SessionConfigOptionCategory, SessionConfigSelectOption, SessionDeleteCapabilities,
@@ -866,6 +883,9 @@ mod tests {
         supports_resume: bool,
         supports_close: bool,
         supports_images: bool,
+        supports_quota: bool,
+        push_quota_update_on_prompt: bool,
+        fail_prompt_quota_exceeded: bool,
         repeat_list_cursor: bool,
         resume_not_found: bool,
         resume_internal_no_rollout: bool,
@@ -960,12 +980,15 @@ mod tests {
                         if init_state.supports_close {
                             session_caps = session_caps.close(SessionCloseCapabilities::new());
                         }
-                        let caps = AgentCapabilities::new()
+                        let mut caps = AgentCapabilities::new()
                             .load_session(init_state.supports_load)
                             .prompt_capabilities(
                                 PromptCapabilities::new().image(init_state.supports_images),
                             )
                             .session_capabilities(session_caps);
+                        if init_state.supports_quota {
+                            caps = caps.quota(QuotaCapabilities::new());
+                        }
                         responder.respond(
                             InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps),
                         )
@@ -1139,12 +1162,51 @@ mod tests {
                     agent_client_protocol::on_receive_notification!(),
                 )
                 .on_receive_request(
+                    async move |_req: QuotaStatusRequest, responder, _cx| {
+                        let meter = AcpQuotaMeter::new("five_hour")
+                            .label("5-hour limit".to_owned())
+                            .used_percent(42.0)
+                            .window("PT5H".to_owned())
+                            .resets_at("2026-12-11T18:00:00Z".to_owned())
+                            .status(AcpQuotaMeterStatus::Ok);
+                        let pool = AcpQuotaPool::new("plan", vec![meter])
+                            .label("Plan usage".to_owned())
+                            .state(AcpQuotaPoolState::Available);
+                        responder.respond(QuotaStatusResponse::new(vec![pool]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
                     async move |req: PromptRequest, responder, cx| {
                         prompt_state.prompt_count.fetch_add(1, Ordering::SeqCst);
                         let state = prompt_state.clone();
                         let cancel_notify = Arc::clone(&prompt_cancel);
                         let connection = cx.clone();
                         cx.spawn(async move {
+                            if state.push_quota_update_on_prompt {
+                                let meter = AcpQuotaMeter::new("five_hour")
+                                    .label("5-hour limit".to_owned())
+                                    .used_percent(95.0)
+                                    .window("PT5H".to_owned())
+                                    .status(AcpQuotaMeterStatus::Warning);
+                                let pool = AcpQuotaPool::new("plan", vec![meter])
+                                    .label("Plan usage".to_owned())
+                                    .state(AcpQuotaPoolState::Available);
+                                connection.send_notification(
+                                    QuotaStatusUpdateNotification::new(vec![pool]),
+                                )?;
+                            }
+                            if state.fail_prompt_quota_exceeded {
+                                responder.respond_with_error(
+                                    Error::new(ErrorCode::QUOTA_EXCEEDED, "5-hour limit reached")
+                                        .data(json!({
+                                            "poolId": "plan",
+                                            "meterId": "five_hour",
+                                            "resetsAt": "2026-12-11T18:00:00Z"
+                                        })),
+                                )?;
+                                return Ok(());
+                            }
                             let mut chunk = ContentChunk::new(ContentBlock::Text(
                                 TextContent::new("Working on it."),
                             ));
@@ -2077,6 +2139,69 @@ mod tests {
         assert_eq!(
             state.closed_sessions.lock().unwrap().as_slice(),
             &["sess-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_status_respects_agent_capability() {
+        let unsupported = MockAgentState::full().harness();
+        assert_eq!(unsupported.quota_status().await.unwrap(), None);
+
+        let mut state = MockAgentState::full();
+        state.supports_quota = true;
+        let supported = state.harness();
+        let snapshot = supported
+            .quota_status()
+            .await
+            .unwrap()
+            .expect("quota snapshot should be returned");
+        assert_eq!(snapshot.pools.len(), 1);
+        assert_eq!(snapshot.pools[0].pool_id, "plan");
+        assert_eq!(snapshot.pools[0].meters[0].used_percent, Some(42.0));
+    }
+
+    #[tokio::test]
+    async fn live_run_forwards_quota_updates_and_quota_exceeded_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = MockAgentState::full();
+        state.supports_quota = true;
+        state.push_quota_update_on_prompt = true;
+        state.fail_prompt_quota_exceeded = true;
+        let harness = state.harness();
+
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            "sess-1",
+            "hi",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
+
+        let mut saw_update = None;
+        let mut outcome = None;
+        while let Some(event) = handle.next_event().await {
+            match event {
+                RunEvent::QuotaUpdated(snapshot) => saw_update = Some(snapshot),
+                RunEvent::Finished(run_outcome) => {
+                    outcome = Some(run_outcome);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let snapshot = saw_update.expect("should receive quota update notification");
+        assert_eq!(snapshot.pools[0].meters[0].used_percent, Some(95.0));
+        assert_eq!(
+            outcome,
+            Some(RunOutcome::Failed(HarnessError::QuotaExceeded {
+                message: "5-hour limit reached".to_owned(),
+                pool_id: Some("plan".to_owned()),
+                meter_id: Some("five_hour".to_owned()),
+                resets_at: Some("2026-12-11T18:00:00Z".to_owned()),
+            }))
         );
     }
 }

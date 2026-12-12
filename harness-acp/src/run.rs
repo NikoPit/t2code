@@ -13,18 +13,18 @@ use agent_client_protocol::{
         ConnectionTo, Responder,
         schema::{
             CancelNotification, ContentBlock, ImageContent, InitializeResponse, LoadSessionRequest,
-            NewSessionRequest, PermissionOption, PromptRequest, RequestPermissionOutcome,
-            RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-            SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason,
-            TextContent,
+            NewSessionRequest, PermissionOption, PromptRequest, QuotaStatusUpdateNotification,
+            RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+            ResumeSessionRequest, SessionConfigOption, SessionId, SessionNotification,
+            SessionUpdate, StopReason, TextContent,
         },
     },
 };
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, HarnessError, PromptImage, PromptInput, RunEvent, RunOutcome,
-    SessionCommand, SessionHandle,
+    AgentStatus, ApprovalRequest, HarnessError, PromptImage, PromptInput, QuotaSnapshot, RunEvent,
+    RunOutcome, SessionCommand, SessionHandle,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +38,7 @@ use crate::{
     },
     error::{self, is_fatal_session_error, is_not_found},
     models::{apply_model_settings, apply_session_config_overrides},
+    quota::{fetch_quota_if_supported, snapshot_from_notification},
     transcript::UpdateReducer,
 };
 
@@ -51,6 +52,7 @@ pub(crate) struct SessionContext {
 
 struct ConnectionStreams {
     target: Arc<SessionTarget>,
+    quota_updates: mpsc::UnboundedReceiver<QuotaSnapshot>,
     updates: mpsc::UnboundedReceiver<SessionUpdate>,
     permissions: mpsc::UnboundedReceiver<(
         RequestPermissionRequest,
@@ -169,6 +171,7 @@ async fn run_session(
         Responder<RequestPermissionResponse>,
     )>();
     let target = Arc::new(SessionTarget::new());
+    let (quota_tx, quota_rx) = mpsc::unbounded_channel();
 
     let notification_target = Arc::clone(&target);
     let notification_tx = update_tx.clone();
@@ -186,6 +189,13 @@ async fn run_session(
                 if notification_target.matches(&notification.session_id) {
                     let _ = notification_tx.send(notification.update);
                 }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            async move |notification: QuotaStatusUpdateNotification, _cx| {
+                let _ = quota_tx.send(snapshot_from_notification(notification));
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -219,6 +229,7 @@ async fn run_session(
                 ConnectionStreams {
                     target,
                     updates: update_rx,
+                    quota_updates: quota_rx,
                     permissions: permission_rx,
                 },
                 commands,
@@ -293,6 +304,7 @@ async fn drive_session(
         target,
         mut updates,
         mut permissions,
+        mut quota_updates,
     } = streams;
 
     let initialize = tokio::select! {
@@ -397,6 +409,7 @@ async fn drive_session(
         &mut pending_approvals,
         &mut updates,
         &mut permissions,
+        &mut quota_updates,
         &mut commands,
         events,
         turn_active,
@@ -437,6 +450,7 @@ async fn drive_session(
                         &mut pending_approvals,
                         &mut updates,
                         &mut permissions,
+        &mut quota_updates,
                         &mut commands,
                         events,
                         turn_active,
@@ -474,6 +488,11 @@ async fn drive_session(
                 }
                 None => break,
             },
+            Some(snapshot) = quota_updates.recv() => {
+                if events.send(RunEvent::QuotaUpdated(snapshot)).await.is_err() {
+                    break;
+                }
+            }
             update = updates.recv() => {
                 let Some(update) = update else {
                     break;
@@ -531,6 +550,7 @@ async fn run_turn(
         RequestPermissionRequest,
         Responder<RequestPermissionResponse>,
     )>,
+    quota_updates: &mut mpsc::UnboundedReceiver<QuotaSnapshot>,
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
     events: &mpsc::Sender<RunEvent>,
     turn_active: &Arc<AtomicBool>,
@@ -633,6 +653,7 @@ async fn run_turn(
 
     let mut exit = TurnExit::KeepAlive;
 
+    let mut received_quota_update = false;
     let run_result = loop {
         tokio::select! {
             biased;
@@ -686,6 +707,13 @@ async fn run_turn(
                     break Ok(RunOutcome::Cancelled);
                 }
             },
+            Some(snapshot) = quota_updates.recv() => {
+                received_quota_update = true;
+                if events.send(RunEvent::QuotaUpdated(snapshot)).await.is_err() {
+                    exit = TurnExit::Shutdown(None);
+                    break Err(anyhow!("Run closed"));
+                }
+            }
             update = updates.recv() => {
                 let Some(update) = update else {
                     exit = TurnExit::Shutdown(None);
@@ -721,6 +749,10 @@ async fn run_turn(
             }
             response = &mut prompt_future => {
                 // Flush any updates queued before the prompt response arrived.
+                while let Ok(snapshot) = quota_updates.try_recv() {
+                    received_quota_update = true;
+                    let _ = events.send(RunEvent::QuotaUpdated(snapshot)).await;
+                }
                 while let Ok(update) = updates.try_recv() {
                     for event in reducer.apply_live(update) {
                         if events.send(event).await.is_err() {
@@ -750,6 +782,19 @@ async fn run_turn(
     };
 
     cancel_pending_approvals(pending_approvals, events).await;
+    if !received_quota_update
+        && matches!(exit, TurnExit::KeepAlive)
+        && !matches!(&run_result, Ok(RunOutcome::Cancelled))
+        && let Ok(Some(snapshot)) = fetch_quota_if_supported(
+            connection,
+            initialize,
+            context.display_name,
+            SHUTDOWN_TIMEOUT,
+        )
+        .await
+    {
+        let _ = events.send(RunEvent::QuotaUpdated(snapshot)).await;
+    }
     reducer.finish_run();
 
     let outcome = match run_result {

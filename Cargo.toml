@@ -36,7 +36,7 @@ t2code-app = { path = "app", version = "0.1.0" }
 t2code-config = { path = "config", version = "0.1.0" }
 t2code-tui = { path = "tui", version = "0.1.0" }
 
-agent-client-protocol = { version = "5.7.0", features = ["process", "unstable_session_archive", "unstable_session_options"] }
+agent-client-protocol = { version = "5.7.0", features = ["process", "unstable_quota", "unstable_session_archive", "unstable_session_options"] }
 anyhow = "1"
 arboard = { version = "3", features = ["image-data"] }
 base64 = "0.23"
