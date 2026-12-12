@@ -194,18 +194,23 @@ impl App {
         Ok(())
     }
 
+    /// Requests cancellation of work in the focused session. Returns whether a request was sent.
     pub fn cancel_run(&mut self) -> bool {
         let Some(session) = self.conversation.focused_session_mut() else {
             return false;
         };
-        if !session.has_active_turn() {
+        if !session.has_active_turn() && (session.status.is_none() || !session.is_running()) {
             return false;
         }
         let Some(handle) = session.session.handle() else {
             return false;
         };
-        handle.cancel_turn();
-        session.status = Some(AgentStatus::Cancelling);
+        if !handle.cancel_turn() {
+            return false;
+        }
+        if session.has_active_turn() {
+            session.status = Some(AgentStatus::Cancelling);
+        }
         true
     }
 }
