@@ -6,3 +6,8 @@ A PR should contain:
 
 - Short description
 - Tests you have ran
+
+# Misc
+
+- Do not assume a single harness (E.g. `codex`, `claudecode`) in code / documentation
+- Keep documentation / code comments short

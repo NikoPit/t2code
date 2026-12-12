@@ -137,6 +137,51 @@ pub(crate) fn tool_call_activities(
         )];
     }
 
+    // Handle specific tool types
+    if let Some(tool_name) = tool_call.name.as_deref() {
+        let tool_name_lower = tool_name.to_lowercase();
+
+        // ReadFile tool
+        if tool_name_lower.contains("read") && tool_name_lower.contains("file") {
+            if let Some(path) = extract_file_path(&input) {
+                return vec![(
+                    tool_call.tool_call_id.to_string().into(),
+                    AgentActivity {
+                        status,
+                        kind: AgentActivityKind::ReadFile { path, content: output },
+                    },
+                )];
+            }
+        }
+
+        // WriteFile tool
+        if tool_name_lower.contains("write") && tool_name_lower.contains("file") {
+            if let Some(path) = extract_file_path(&input) {
+                return vec![(
+                    tool_call.tool_call_id.to_string().into(),
+                    AgentActivity {
+                        status,
+                        kind: AgentActivityKind::WriteFile { path, content: output },
+                    },
+                )];
+            }
+        }
+
+        // ListDirectory tool
+        if (tool_name_lower.contains("list") || tool_name_lower.contains("ls"))
+            && (tool_name_lower.contains("dir") || tool_name_lower.contains("directory")) {
+            if let Some(path) = extract_file_path(&input) {
+                return vec![(
+                    tool_call.tool_call_id.to_string().into(),
+                    AgentActivity {
+                        status,
+                        kind: AgentActivityKind::ListDirectory { path, entries: output },
+                    },
+                )];
+            }
+        }
+    }
+
     let title = (!tool_call.title.trim().is_empty()).then(|| tool_call.title.clone());
     let tool_name = tool_call
         .name
@@ -418,6 +463,25 @@ fn parse_mcp_tool_name(name: &str) -> Option<(String, String)> {
     Some((server.to_owned(), tool.to_owned()))
 }
 
+fn extract_file_path(input: &Value) -> Option<String> {
+    if let Some(path) = input.get("path").and_then(Value::as_str) {
+        if !path.is_empty() {
+            return Some(path.to_owned());
+        }
+    }
+    if let Some(path) = input.get("file_path").and_then(Value::as_str) {
+        if !path.is_empty() {
+            return Some(path.to_owned());
+        }
+    }
+    if let Some(path) = input.get("filepath").and_then(Value::as_str) {
+        if !path.is_empty() {
+            return Some(path.to_owned());
+        }
+    }
+    None
+}
+
 fn format_diff(diff: &Diff) -> String {
     let old_text = diff.old_text.as_deref().unwrap_or("");
     if diff.old_text.is_some() && old_text == diff.new_text {
@@ -628,10 +692,9 @@ mod tests {
             tool_call_activities(&generic, &empty_meta)[0].1,
             AgentActivity {
                 status: Some(ActivityStatus::Running),
-                kind: AgentActivityKind::ToolCall {
-                    name: "read_file".to_owned(),
-                    input: json!({"path": "Cargo.toml"}),
-                    output: None,
+                kind: AgentActivityKind::ReadFile {
+                    path: "Cargo.toml".to_owned(),
+                    content: None,
                 },
             }
         );
@@ -651,6 +714,62 @@ mod tests {
                     name: "Read file '/tmp/note.txt'".to_owned(),
                     input: Value::Null,
                     output: Some("alpha\nbeta\n".to_owned()),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn maps_file_operation_tools() {
+        let empty_meta = ToolCallTerminalMeta::default();
+
+        let read_file = ToolCall::new("rf-1", "Read file")
+            .name("read_file")
+            .kind(ToolKind::Read)
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({"path": "src/main.rs"}))
+            .raw_output(json!("fn main() {}"));
+        assert_eq!(
+            tool_call_activities(&read_file, &empty_meta)[0].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::ReadFile {
+                    path: "src/main.rs".to_owned(),
+                    content: Some("fn main() {}".to_owned()),
+                },
+            }
+        );
+
+        let write_file = ToolCall::new("wf-1", "Write file")
+            .name("write_file")
+            .kind(ToolKind::Edit)
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({"file_path": "config.json"}))
+            .raw_output(json!("written"));
+        assert_eq!(
+            tool_call_activities(&write_file, &empty_meta)[0].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::WriteFile {
+                    path: "config.json".to_owned(),
+                    content: Some("written".to_owned()),
+                },
+            }
+        );
+
+        let list_dir = ToolCall::new("ld-1", "List directory")
+            .name("list_directory")
+            .kind(ToolKind::Read)
+            .status(ToolCallStatus::Completed)
+            .raw_input(json!({"path": "/tmp"}))
+            .raw_output(json!("file1.txt\nfile2.txt"));
+        assert_eq!(
+            tool_call_activities(&list_dir, &empty_meta)[0].1,
+            AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::ListDirectory {
+                    path: "/tmp".to_owned(),
+                    entries: Some("file1.txt\nfile2.txt".to_owned()),
                 },
             }
         );

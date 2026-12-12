@@ -165,6 +165,18 @@ pub enum AgentActivityKind {
     FileChange {
         change: FileChange,
     },
+    ReadFile {
+        path: String,
+        content: Option<String>,
+    },
+    WriteFile {
+        path: String,
+        content: Option<String>,
+    },
+    ListDirectory {
+        path: String,
+        entries: Option<String>,
+    },
     // Named calls represent built-in tools such as Claude Code's Edit or Pi's read.
     #[allow(dead_code)]
     ToolCall {

@@ -71,6 +71,66 @@ pub(super) fn render_activity(
             }
             return lines;
         }
+        AgentActivityKind::ReadFile { path, content } => {
+            let heading = format!("{action} {}", display_path(Path::new(path)));
+            let mut lines = if show_full {
+                render_full_input(&heading, action, width)
+            } else {
+                render_compact_input(&heading, action, width)
+            };
+            if let Some(content) = content {
+                push_activity_body(
+                    &mut lines,
+                    content.lines(),
+                    width,
+                    show_full,
+                    |_| Style::default(),
+                    Style::default(),
+                    Style::default().fg(Color::DarkGray),
+                );
+            }
+            return lines;
+        }
+        AgentActivityKind::WriteFile { path, content } => {
+            let heading = format!("{action} {}", display_path(Path::new(path)));
+            let mut lines = if show_full {
+                render_full_input(&heading, action, width)
+            } else {
+                render_compact_input(&heading, action, width)
+            };
+            if let Some(content) = content {
+                push_activity_body(
+                    &mut lines,
+                    content.lines(),
+                    width,
+                    show_full,
+                    |_| Style::default(),
+                    Style::default(),
+                    Style::default().fg(Color::DarkGray),
+                );
+            }
+            return lines;
+        }
+        AgentActivityKind::ListDirectory { path, entries } => {
+            let heading = format!("{action} {}", display_path(Path::new(path)));
+            let mut lines = if show_full {
+                render_full_input(&heading, action, width)
+            } else {
+                render_compact_input(&heading, action, width)
+            };
+            if let Some(entries) = entries {
+                push_activity_body(
+                    &mut lines,
+                    entries.lines(),
+                    width,
+                    show_full,
+                    |_| Style::default(),
+                    Style::default(),
+                    Style::default().fg(Color::DarkGray),
+                );
+            }
+            return lines;
+        }
         AgentActivityKind::ToolCall {
             name,
             input,
@@ -198,6 +258,27 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             },
             Some(ActivityStatus::Failed) => "Failed to edit",
             Some(ActivityStatus::Denied) => "Denied request to edit",
+        },
+        AgentActivityKind::ReadFile { .. } => match activity.status {
+            None => "Read",
+            Some(ActivityStatus::Running) => "Reading",
+            Some(ActivityStatus::Completed) => "Read",
+            Some(ActivityStatus::Failed) => "Failed to read",
+            Some(ActivityStatus::Denied) => "Denied request to read",
+        },
+        AgentActivityKind::WriteFile { .. } => match activity.status {
+            None => "Write",
+            Some(ActivityStatus::Running) => "Writing",
+            Some(ActivityStatus::Completed) => "Wrote",
+            Some(ActivityStatus::Failed) => "Failed to write",
+            Some(ActivityStatus::Denied) => "Denied request to write",
+        },
+        AgentActivityKind::ListDirectory { .. } => match activity.status {
+            None => "List",
+            Some(ActivityStatus::Running) => "Listing",
+            Some(ActivityStatus::Completed) => "Listed",
+            Some(ActivityStatus::Failed) => "Failed to list",
+            Some(ActivityStatus::Denied) => "Denied request to list",
         },
         AgentActivityKind::ToolCall { .. } | AgentActivityKind::McpCall { .. } => {
             match activity.status {
