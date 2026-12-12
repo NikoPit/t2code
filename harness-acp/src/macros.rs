@@ -4,7 +4,8 @@
 /// The generated type implements [`Default`], [`t2code_harness::Harness`], and provides `new`,
 /// `with_command`, `from_acp`, and `acp` constructors/accessors.
 ///
-/// The optional `configure` function configures the underlying ACP harness for this adapter.
+/// The optional `elicitation_hooks` expression supplies an [`ElicitationHooks`](crate::ElicitationHooks)
+/// struct for this adapter.
 ///
 /// The optional `delete_fallback` names an `async fn(&AcpHarness, &str) -> anyhow::Result<()>`
 /// that receives the thread id when the agent supports neither session deletion nor archiving.
@@ -17,7 +18,7 @@ macro_rules! define_acp_harness {
             display_name: $display_name:expr,
             default_command: $default_command:expr,
             default_args: [$($default_arg:expr),* $(,)?]
-            $(, configure: $configure:path)? $(, delete_fallback: $delete_fallback:path)? $(,)?
+            $(, elicitation_hooks: $elicitation_hooks:expr)? $(, delete_fallback: $delete_fallback:path)? $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -53,7 +54,7 @@ macro_rules! define_acp_harness {
             /// Wraps a preconfigured [`AcpHarness`]($crate::AcpHarness) with this harness identity.
             #[must_use]
             pub fn from_acp(harness: $crate::AcpHarness) -> Self {
-                $(let harness = $configure(harness);)?
+                $(let harness = harness.with_elicitation_hooks($elicitation_hooks);)?
                 Self {
                     inner: harness.identity($id, $display_name),
                 }

@@ -5,16 +5,8 @@ use t2code_harness::{
     ElicitationAction, ElicitationCustomAnswer, ElicitationFieldKind, ElicitationMode,
     ElicitationRequest, ElicitationValue,
 };
-use t2code_harness_acp::{AcpHarness, ElicitationHooks};
 
-pub(super) fn configure(harness: AcpHarness) -> AcpHarness {
-    harness.with_elicitation_hooks(ElicitationHooks {
-        on_request,
-        on_reply,
-    })
-}
-
-fn on_request(raw: &CreateElicitationRequest, request: &mut ElicitationRequest) {
+pub(super) fn on_request(raw: &CreateElicitationRequest, request: &mut ElicitationRequest) {
     request.blocks_turn = raw
         .meta
         .as_ref()
@@ -59,7 +51,7 @@ fn on_request(raw: &CreateElicitationRequest, request: &mut ElicitationRequest) 
 }
 
 /// Mirrors the quoted question and answer that codex-acp includes in history replay.
-fn on_reply(request: &ElicitationRequest, action: &ElicitationAction) -> Option<String> {
+pub(super) fn on_reply(request: &ElicitationRequest, action: &ElicitationAction) -> Option<String> {
     if request.blocks_turn {
         return None;
     }
