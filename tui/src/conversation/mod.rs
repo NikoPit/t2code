@@ -17,6 +17,7 @@ mod approval;
 mod commands;
 mod elicitation;
 mod input;
+pub(crate) use input::image_preview;
 
 use self::activity::render_activity;
 use self::approval::ApprovalPrompt;
@@ -2523,13 +2524,17 @@ mod tests {
     #[test]
     fn rejected_follow_up_returns_to_an_empty_composer() {
         let mut ui = conversation_ui();
+        let image = PromptImage {
+            mime_type: "image/png".to_owned(),
+            data: vec![1, 2, 3].into(),
+        };
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .pending_follow_ups
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please check this".to_owned(),
-                images: Vec::new(),
+                images: vec![image.clone()],
                 error: None,
             });
 
@@ -2542,6 +2547,8 @@ mod tests {
         );
 
         assert_eq!(ui.conversation.input.lines(), &["please check this"]);
+        assert_eq!(ui.conversation.pending_images.len(), 1);
+        assert_eq!(ui.conversation.pending_images[0].image, image);
         assert!(
             ui.app
                 .conversation()
