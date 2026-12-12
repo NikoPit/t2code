@@ -19,7 +19,6 @@ pub struct App {
     working_dir: PathBuf,
     threads: threads::Threads,
     conversation: conversation::Conversation,
-    quotas: quota::Quotas,
     worktree_settings: worktrees::WorktreeSettings,
     new_thread_model: new_thread_model::NewThreadModelStore,
     config: Config,
