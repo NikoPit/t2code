@@ -33,6 +33,7 @@ enum ElicitationModeState {
 
 struct FormState {
     answered: Vec<bool>,
+    skipped: Vec<bool>,
     focused_question: usize,
     questions: Vec<usize>,
     editing_custom_answer: bool,
@@ -151,6 +152,7 @@ impl FormState {
     fn new(form: &ElicitationForm) -> Self {
         Self {
             answered: vec![false; form.fields.len()],
+            skipped: vec![false; form.fields.len()],
             focused_question: 0,
             questions: form
                 .fields
@@ -214,6 +216,10 @@ impl FormState {
             _ => None,
         };
         if let Some(index) = navigation {
+            let current = self.questions[self.focused_question];
+            if index != self.focused_question && !self.answered[current] {
+                self.skipped[current] = true;
+            }
             self.focused_question = index;
             self.editing_custom_answer = false;
             self.error = None;
@@ -221,6 +227,23 @@ impl FormState {
         }
 
         let field = self.questions[self.focused_question];
+        if key.code == KeyCode::Enter && self.skipped[field] && !self.answered[field] {
+            if let (
+                ElicitationFieldKind::SingleSelect { options, .. },
+                FieldState::SingleSelect { cursor, selected },
+            ) = (&form.fields[field].kind, &mut self.fields[field])
+                && options
+                    .get(*cursor)
+                    .is_some_and(|option| option.value == "None of the above")
+                && Self::custom_field(form, field).is_some()
+            {
+                *selected = Some(*cursor);
+                self.editing_custom_answer = true;
+                return None;
+            }
+            self.error = Some("Choose or enter an answer".to_owned());
+            return None;
+        }
         if self.editing_custom_answer {
             if key.code == KeyCode::Enter {
                 self.editing_custom_answer = false;
@@ -1212,6 +1235,11 @@ mod tests {
         state.handle_paste(&request, "Preview");
         assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
         assert!(prompt(&state).contains("2 of 2"));
+        assert!(
+            state
+                .handle_key(&request, key(KeyCode::Char('2')))
+                .is_none()
+        );
         let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
             state.handle_key(&request, key(KeyCode::Enter))
         else {
@@ -1245,10 +1273,47 @@ mod tests {
             let prompt = ElicitationPrompt::new(&request, &state, 60);
             assert_eq!(prompt.lines[1].to_string(), format!("{expected} of 4"));
         }
+        assert!(state.handle_key(&request, key(KeyCode::Down)).is_none());
         assert!(matches!(
             state.handle_key(&request, key(KeyCode::Enter)),
             Some(ElicitationCommand::Respond(ElicitationAction::Accept(_)))
         ));
+    }
+
+    #[test]
+    fn skipped_choice_needs_an_explicit_answer_after_returning() {
+        let mut request = sample_form_request();
+        let ElicitationMode::Form(form) = &mut request.mode else {
+            unreachable!()
+        };
+        form.fields = vec![form.fields[0].clone(); 3];
+        for (index, field) in form.fields.iter_mut().enumerate() {
+            field.name = format!("question_{index}");
+        }
+        let mut state = ElicitationState::for_request(&request);
+        for code in [
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Enter,
+        ] {
+            assert!(state.handle_key(&request, key(code)).is_none());
+        }
+        let prompt = ElicitationPrompt::new(&request, &state, 60);
+        assert_eq!(prompt.lines[1].to_string(), "1 of 3");
+        assert!(
+            state
+                .handle_key(&request, key(KeyCode::Char(' ')))
+                .is_none()
+        );
+        let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
+            state.handle_key(&request, key(KeyCode::Enter))
+        else {
+            panic!("expected all three answers");
+        };
+        assert_eq!(values.len(), 3);
     }
 
     fn sample_text_field() -> ElicitationField {
