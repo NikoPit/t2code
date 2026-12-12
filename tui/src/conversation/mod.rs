@@ -980,7 +980,7 @@ fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let marker = if text_width == 1 { "›" } else { "› " };
+        let marker = if text_width == 1 { "▎" } else { "▎ " };
         let marker_width = UnicodeWidthStr::width(marker) as u16;
         let text = truncate_with_ellipsis(&preview, text_width.saturating_sub(marker_width));
         let style = if follow_up.error.is_some() {
@@ -2453,7 +2453,7 @@ mod tests {
         );
         assert_eq!(lines.len(), 1);
         let row = lines[0].to_string();
-        assert!(row.starts_with("› please check this"));
+        assert!(row.starts_with("▎ please check this"));
         assert!(row.ends_with("(Follow-up)"));
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
         apply_run_event(
@@ -2516,7 +2516,7 @@ mod tests {
         );
         assert_eq!(lines.len(), 2);
         let row = lines[0].to_string();
-        assert!(row.starts_with("› please check this"));
+        assert!(row.starts_with("▎ please check this"));
         assert!(row.ends_with("(Send failed)"));
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
         assert_eq!(lines[1].to_string(), "  turn already completed");
