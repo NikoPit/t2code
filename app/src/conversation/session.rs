@@ -324,8 +324,7 @@ impl ThreadSession {
                 self.approvals.push_back(request);
             }
             RunEvent::ApprovalResolved { id } => {
-                self.approvals.retain(|request| request.id != id);
-                self.sync_waiting_status();
+                self.resolve_approval(&id);
             }
             RunEvent::ElicitationRequired(request) => {
                 self.elicitations.push_back(request);
@@ -403,9 +402,16 @@ impl ThreadSession {
             return Ok(());
         }
         session.respond(id.clone(), decision).await?;
-        self.approvals.retain(|approval| approval.id != id);
-        self.sync_waiting_status();
+        self.resolve_approval(&id);
         Ok(())
+    }
+
+    fn resolve_approval(&mut self, id: &str) {
+        let previous_count = self.approvals.len();
+        self.approvals.retain(|approval| approval.id != id);
+        if self.approvals.len() != previous_count {
+            self.sync_waiting_status();
+        }
     }
 
     fn sync_waiting_status(&mut self) {
