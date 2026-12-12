@@ -275,10 +275,8 @@ pub enum RunEvent {
         item_id: TranscriptMessageId,
         text: String,
     },
-    /// A user reply submitted through a form during the current turn.
-    UserElicitationReply {
-        text: String,
-    },
+    /// Questions and answers submitted together through an elicitation form.
+    ElicitationAnswered(Vec<ElicitationAnswer>),
     Activity {
         item_id: TranscriptMessageId,
         activity: AgentActivity,
@@ -307,6 +305,12 @@ pub enum RunEvent {
         id: String,
     },
     Finished(RunOutcome),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationAnswer {
+    pub question: String,
+    pub answer: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

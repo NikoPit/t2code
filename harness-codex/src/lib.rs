@@ -11,7 +11,7 @@ t2code_harness_acp::define_acp_harness! {
         default_args: [],
         elicitation_hooks: t2code_harness_acp::ElicitationHooks {
             request_options: elicitation::request_options,
-            reply_text: elicitation::reply_text,
+            transcript_answers: elicitation::transcript_answers,
         },
     }
 }

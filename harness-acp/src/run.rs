@@ -126,14 +126,12 @@ impl Elicitations {
 
     async fn respond(&mut self, response: ElicitationResponse, events: &mpsc::Sender<RunEvent>) {
         if let Some(pending) = self.pending.remove(&response.id) {
-            let text = self
-                .hooks
-                .and_then(|hooks| (hooks.reply_text)(&pending.request, &response.action));
+            let answers = self.hooks.map_or_else(Vec::new, |hooks| {
+                (hooks.transcript_answers)(&pending.request, &response.action)
+            });
             let reply = to_acp_response(response.action, pending.url_id.is_some());
-            if pending.responder.respond(reply).is_ok()
-                && let Some(text) = text
-            {
-                let _ = events.send(RunEvent::UserElicitationReply { text }).await;
+            if pending.responder.respond(reply).is_ok() && !answers.is_empty() {
+                let _ = events.send(RunEvent::ElicitationAnswered(answers)).await;
             }
             let _ = events
                 .send(RunEvent::ElicitationResolved { id: response.id })

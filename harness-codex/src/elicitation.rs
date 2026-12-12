@@ -2,8 +2,8 @@ use agent_client_protocol::v1::schema::{
     CreateElicitationRequest, ElicitationMode as AcpElicitationMode, ElicitationPropertySchema,
 };
 use t2code_harness::{
-    ElicitationAction, ElicitationCustomAnswer, ElicitationFieldKind, ElicitationMode,
-    ElicitationRequest, ElicitationValue,
+    ElicitationAction, ElicitationAnswer, ElicitationCustomAnswer, ElicitationFieldKind,
+    ElicitationMode, ElicitationRequest, ElicitationValue,
 };
 use t2code_harness_acp::ElicitationOptions;
 
@@ -61,17 +61,16 @@ pub(super) fn request_options(
     }
 }
 
-/// Mirrors the quoted question and answer that codex-acp includes in history replay.
-pub(super) fn reply_text(
+pub(super) fn transcript_answers(
     request: &ElicitationRequest,
     action: &ElicitationAction,
-) -> Option<String> {
+) -> Vec<ElicitationAnswer> {
     if request.blocks_turn {
-        return None;
+        return Vec::new();
     }
     let (ElicitationMode::Form(form), ElicitationAction::Accept(answers)) = (&request.mode, action)
     else {
-        return None;
+        return Vec::new();
     };
     let mut replies = Vec::new();
     for field in &form.fields {
@@ -103,16 +102,13 @@ pub(super) fn reply_text(
         }
         parts.retain(|part| !part.trim().is_empty());
         if !parts.is_empty() {
-            let question = field
-                .label()
-                .chars()
-                .take(512)
-                .collect::<String>()
-                .replace(['\r', '\n'], " ");
-            replies.push(format!("> {question}\n\n{}", parts.join("\n\n")));
+            replies.push(ElicitationAnswer {
+                question: field.label().to_owned(),
+                answer: parts.join("\n\n"),
+            });
         }
     }
-    (!replies.is_empty()).then(|| replies.join("\n\n"))
+    replies
 }
 
 #[cfg(test)]
@@ -179,8 +175,11 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            reply_text(&request, &choice).as_deref(),
-            Some("> Which editor do you use?\n\nVS Code")
+            transcript_answers(&request, &choice),
+            [ElicitationAnswer {
+                question: "Which editor do you use?".to_owned(),
+                answer: "VS Code".to_owned(),
+            }]
         );
         let custom = ElicitationAction::Accept(
             [
@@ -196,15 +195,18 @@ mod tests {
             .into(),
         );
         assert_eq!(
-            reply_text(&request, &custom).as_deref(),
-            Some("> Which editor do you use?\n\nZed")
+            transcript_answers(&request, &custom),
+            [ElicitationAnswer {
+                question: "Which editor do you use?".to_owned(),
+                answer: "Zed".to_owned(),
+            }]
         );
-        assert_eq!(reply_text(&request, &ElicitationAction::Decline), None);
+        assert!(transcript_answers(&request, &ElicitationAction::Decline).is_empty());
 
         raw.meta = None;
         let options = request_options(&raw, &request);
         assert!(options.blocks_turn);
         request.blocks_turn = options.blocks_turn;
-        assert_eq!(reply_text(&request, &choice), None);
+        assert!(transcript_answers(&request, &choice).is_empty());
     }
 }

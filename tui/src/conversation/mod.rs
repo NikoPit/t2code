@@ -527,7 +527,8 @@ impl ConversationView {
             let entry_end = entry_start + rendered.lines.len();
             if (entry_start..entry_end).contains(&line_index) {
                 let text = match &rendered.entry.content {
-                    TranscriptContent::Assistant { text } => text.as_str(),
+                    TranscriptContent::Assistant { text }
+                    | TranscriptContent::ElicitationQuestion { text } => text.as_str(),
                     TranscriptContent::User { text, .. } => text.as_str(),
                     TranscriptContent::System { text } => text.as_str(),
                     TranscriptContent::Error { text } => text.as_str(),
@@ -805,6 +806,15 @@ fn render_transcript(
                 index += 1;
                 continue;
             }
+            TranscriptContent::ElicitationQuestion { text } => (
+                text.as_str(),
+                (
+                    "• ",
+                    Style::default().fg(elicitation::ELICITATION_MARKER_COLOR),
+                ),
+                false,
+                Style::default().fg(elicitation::ELICITATION_MARKER_COLOR),
+            ),
             TranscriptContent::System { text } => (
                 text.as_str(),
                 ("• ", Style::default().fg(Color::DarkGray)),
@@ -1735,6 +1745,32 @@ mod tests {
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
         assert_eq!(terminal.backend().buffer(), &without_status);
+    }
+
+    #[test]
+    fn elicitation_question_and_answer_render_as_adjacent_entries() {
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::ElicitationAnswered(vec![t2code_harness::ElicitationAnswer {
+                question: "Which editor do you use?".to_owned(),
+                answer: "VS Code".to_owned(),
+            }]),
+        );
+        let rendered = render_transcript(
+            ui.app.conversation().focused_session().unwrap(),
+            80,
+            false,
+            false,
+            &HashMap::new(),
+            &[],
+        );
+        let [question, answer] = &rendered.entries[rendered.entries.len() - 2..] else {
+            unreachable!();
+        };
+        assert_eq!(question.lines[0].to_string(), "• Which editor do you use?");
+        assert_eq!(question.lines[0].spans[0].style.fg, Some(Color::Blue));
+        assert_eq!(answer.lines[0].to_string(), "▎ VS Code");
     }
 
     #[test]
