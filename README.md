@@ -34,4 +34,6 @@ The configuration file for t2code is stored at:
 
 For all of the configuration options, see [the configuration reference](docs/configuration.md).
 
+For all keyboard and mouse controls, see [the controls reference](docs/control.md).
+
 <!--TODO: mentioning how it needs you to have the harness already installed on your system depending on which harness your using in t2code-->
