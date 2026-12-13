@@ -15,6 +15,7 @@ similar.workspace = true
 t2code-harness.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+which.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

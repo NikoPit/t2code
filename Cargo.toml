@@ -48,6 +48,7 @@ derive_more = { version = "2", features = ["as_ref", "display", "from"] }
 directories = "6"
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = "0.3"
+nucleo-matcher = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "unstable-rendered-line-info"] }
 strip-ansi-escapes = "0.2"
@@ -70,3 +71,4 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 open = "5"
 tempfile = "3"
+which = "8"

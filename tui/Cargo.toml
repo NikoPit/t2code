@@ -10,6 +10,7 @@ base64.workspace = true
 clipboard-rs.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
+nucleo-matcher.workspace = true
 image.workspace = true
 ratatui.workspace = true
 ratatui-textarea.workspace = true
