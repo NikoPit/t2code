@@ -35,6 +35,9 @@ pub(super) struct PendingImage {
 
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
+    pub(super) prompt_history: Vec<String>,
+    pub(super) prompt_history_index: Option<usize>,
+    prompt_history_draft: Option<String>,
     input_area: Option<Rect>,
     pub(super) pending_images: Vec<PendingImage>,
     pub(super) sent_image_previews: HashMap<SessionId, HashMap<TranscriptMessageId, Vec<Protocol>>>,
@@ -83,6 +86,9 @@ impl Default for ConversationView {
     fn default() -> Self {
         Self {
             input: prompt_editor(),
+            prompt_history: Vec::new(),
+            prompt_history_index: None,
+            prompt_history_draft: None,
             input_area: None,
             pending_images: Vec::new(),
             sent_image_previews: HashMap::new(),
@@ -1471,6 +1477,37 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &["unfinished draft"]);
         assert_eq!(ui.conversation.history_scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn up_and_down_navigate_submitted_prompts_and_restore_the_draft() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+
+        ui.conversation.input.insert_str("first prompt");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        apply_run_event(&mut ui, RunEvent::Finished(RunOutcome::Succeeded));
+
+        ui.conversation.input.insert_str("second prompt");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        ui.conversation.input.insert_str("unfinished draft");
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["first prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["unfinished draft"]);
+        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(
+            &*harness.started_prompts.lock().unwrap(),
+            &["first prompt", "second prompt"]
+        );
     }
 
     #[tokio::test]

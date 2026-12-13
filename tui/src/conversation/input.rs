@@ -176,6 +176,7 @@ impl Tui {
                 if text.is_empty() {
                     self.paste_image(true);
                 } else {
+                    self.conversation.reset_prompt_history_navigation();
                     self.conversation.input.insert_str(text);
                     self.paste_image(false);
                 }
@@ -268,6 +269,7 @@ impl Tui {
                         .min(suggestions.len() - 1);
                     self.conversation
                         .set_input_text(suggestions[index].0.name());
+                    self.conversation.reset_prompt_history_navigation();
                     self.conversation.command_suggestion_selected = 0;
                     return;
                 }
@@ -277,6 +279,7 @@ impl Tui {
 
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
             if let Some(completed) = super::commands::complete(&input) {
+                self.conversation.reset_prompt_history_navigation();
                 self.conversation.set_input_text(completed);
                 return;
             }
@@ -284,8 +287,10 @@ impl Tui {
 
         if key.code == KeyCode::Enter {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.conversation.reset_prompt_history_navigation();
                 self.conversation.input.insert_newline();
             } else {
+                self.conversation.reset_prompt_history_navigation();
                 self.submit_prompt(harnesses).await;
             }
             return;
@@ -304,13 +309,24 @@ impl Tui {
         }
 
         if is_image_paste_key(key.code, key.modifiers) {
+            self.conversation.reset_prompt_history_navigation();
             self.paste_image(true);
+            return;
+        }
+
+        if self.conversation.handle_prompt_history_key(key) {
             return;
         }
 
         if !self.handle_history_scroll_key(key.code)
             && !self.handle_vertical_history_scroll_key(key.code)
         {
+            if matches!(
+                key.code,
+                KeyCode::Backspace | KeyCode::Delete | KeyCode::Enter | KeyCode::Char(_)
+            ) {
+                self.conversation.reset_prompt_history_navigation();
+            }
             self.conversation.input.input(key);
         }
     }
@@ -402,6 +418,7 @@ impl Tui {
                             current_model,
                         },
                     );
+                    self.conversation.record_prompt_history(&prompt);
                     self.conversation.clear_prompt();
                 }
             }
@@ -417,9 +434,14 @@ impl Tui {
             .conversation()
             .focused_id()
             .expect("thread is open");
+        let history_prompt = prompt.clone();
         match self.app.submit_prompt(prompt, images, harnesses).await {
             Ok(submission) => {
+                let record_history = submission.entry_id().is_some();
                 if let Some(image_entry_id) = submission.into_entry_id() {
+                    if record_history {
+                        self.conversation.record_prompt_history(&history_prompt);
+                    }
                     let previews = pending_images
                         .into_iter()
                         .filter_map(|item| item.preview)
@@ -466,6 +488,7 @@ impl ConversationView {
         self.input_area = None;
         self.pending_images.clear();
         self.history_scroll = 0;
+        self.reset_prompt_history_navigation();
     }
 
     pub(crate) fn add_pasted_image(&mut self, image: PromptImage, preview: Option<Protocol>) {
@@ -505,6 +528,66 @@ impl ConversationView {
     pub(super) fn set_input_text(&mut self, text: &str) {
         self.input = prompt_editor();
         self.input.insert_str(text);
+    }
+
+    pub(super) fn record_prompt_history(&mut self, prompt: &str) {
+        if !prompt.trim().is_empty() {
+            self.prompt_history.push(prompt.to_owned());
+        }
+    }
+
+    pub(super) fn reset_prompt_history_navigation(&mut self) {
+        self.prompt_history_index = None;
+        self.prompt_history_draft = None;
+    }
+
+    fn handle_prompt_history_key(&mut self, key: KeyEvent) -> bool {
+        if !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            return false;
+        }
+
+        let lines = self.input.lines();
+        let input_is_empty = lines.iter().all(String::is_empty);
+        let single_line_draft = lines.len() == 1 && self.input.cursor().0 == 0;
+        if self.prompt_history_index.is_none() && !input_is_empty && !single_line_draft {
+            return false;
+        }
+
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+
+        match key.code {
+            KeyCode::Up => {
+                let index = match self.prompt_history_index {
+                    Some(index) => index.saturating_sub(1),
+                    None => {
+                        self.prompt_history_draft = Some(self.input.lines().join("\n"));
+                        self.prompt_history.len() - 1
+                    }
+                };
+                self.prompt_history_index = Some(index);
+                let prompt = self.prompt_history[index].clone();
+                self.set_input_text(&prompt);
+            }
+            KeyCode::Down => {
+                let Some(index) = self.prompt_history_index else {
+                    return false;
+                };
+                if index + 1 < self.prompt_history.len() {
+                    let next_index = index + 1;
+                    self.prompt_history_index = Some(next_index);
+                    let prompt = self.prompt_history[next_index].clone();
+                    self.set_input_text(&prompt);
+                } else {
+                    let draft = self.prompt_history_draft.take().unwrap_or_default();
+                    self.prompt_history_index = None;
+                    self.set_input_text(&draft);
+                }
+            }
+            _ => unreachable!(),
+        }
+        true
     }
 
     pub(super) fn scroll_history_lines(&mut self, lines: i16) {
