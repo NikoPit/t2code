@@ -147,7 +147,7 @@ impl UpdateReducer {
                 events.extend(self.upsert_tool_call_update(update).live_events());
             }
             SessionUpdate::UsageUpdate(usage) => {
-                events.push(RunEvent::ContextUsage(ContextUsage {
+                events.push(RunEvent::ContextUsageUpdate(ContextUsage {
                     used: usage.used,
                     size: usage.size,
                     cost: usage.cost.map(|cost| ContextCost {

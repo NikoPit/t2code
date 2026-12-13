@@ -269,7 +269,7 @@ impl AgentStatus {
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(AgentStatus),
-    ContextUsage(ContextUsage),
+    ContextUsageUpdate(ContextUsage),
     ThreadIdChanged(String),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {

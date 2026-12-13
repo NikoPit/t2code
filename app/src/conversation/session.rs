@@ -238,7 +238,7 @@ impl ThreadSession {
             RunEvent::Status(status) => {
                 self.status = Some(status);
             }
-            RunEvent::ContextUsage(usage) => {
+            RunEvent::ContextUsageUpdate(usage) => {
                 self.context_usage = Some(usage);
             }
             RunEvent::ThreadIdChanged(id) => {
