@@ -13,8 +13,9 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest, Implementation,
-            InitializeRequest, InitializeResponse, NoticeCapabilities, SessionId,
+            ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest,
+            ElicitationCapabilities, ElicitationFormCapabilities, ElicitationUrlCapabilities,
+            Implementation, InitializeRequest, InitializeResponse, NoticeCapabilities, SessionId,
         },
     },
 };
@@ -89,7 +90,12 @@ pub(crate) fn initialize_request() -> InitializeRequest {
         .client_info(Implementation::new("t2code", env!("CARGO_PKG_VERSION")).title("t2code"))
         .client_capabilities(
             ClientCapabilities::new()
-                .session(ClientSessionCapabilities::new().notices(NoticeCapabilities::new())),
+                .session(ClientSessionCapabilities::new().notices(NoticeCapabilities::new()))
+                .elicitation(
+                    ElicitationCapabilities::new()
+                        .form(ElicitationFormCapabilities::new())
+                        .url(ElicitationUrlCapabilities::new()),
+                ),
         )
 }
 

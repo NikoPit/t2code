@@ -95,7 +95,10 @@ impl TranscriptEntry {
             TranscriptContent::Activity(activity) => match &activity.kind {
                 AgentActivityKind::CommandExecution { command, .. } => command,
                 AgentActivityKind::FileChange { change } => &change.path,
-                AgentActivityKind::ToolCall { name, .. } => name,
+                AgentActivityKind::Search { name, .. }
+                | AgentActivityKind::Read { name, .. }
+                | AgentActivityKind::Fetch { name, .. }
+                | AgentActivityKind::ToolCall { name, .. } => name,
                 AgentActivityKind::McpCall { tool, .. } => tool,
             },
         }
@@ -105,6 +108,7 @@ impl TranscriptEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadState {
     WaitingForApproval,
+    WaitingForInput,
     Unread,
     Running,
     Idle,
@@ -182,6 +186,14 @@ impl Conversation {
         })
     }
 
+    pub fn thread_is_waiting_for_input(&self, thread: &HarnessThread) -> bool {
+        self.sessions.values().any(|session| {
+            session.session.is_connected()
+                && session.has_blocking_elicitation()
+                && session.matches_thread(thread)
+        })
+    }
+
     /// Whether an ended run has an unviewed result and should display `(Unread)`.
     /// An ended run may have succeeded, failed, been cancelled, or disconnected.
     pub fn thread_has_unread_completion(&self, thread: &HarnessThread) -> bool {
@@ -191,6 +203,8 @@ impl Conversation {
     pub fn thread_state(&self, thread: &HarnessThread) -> ThreadState {
         if self.thread_is_waiting_for_approval(thread) {
             ThreadState::WaitingForApproval
+        } else if self.thread_is_waiting_for_input(thread) {
+            ThreadState::WaitingForInput
         } else if self.thread_has_unread_completion(thread) {
             ThreadState::Unread
         } else if self.thread_is_running(thread) {
@@ -296,6 +310,26 @@ mod tests {
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation.open(test_thread(), Vec::new());
         app
+    }
+
+    #[tokio::test]
+    async fn resolving_background_approval_clears_waiting_status() {
+        let mut app = conversation_app();
+        let harness = TestHarness::default();
+        app.submit_prompt("Start".to_owned(), Vec::new(), &harness)
+            .await
+            .unwrap();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "background".to_owned(),
+            description: "Approve background work".to_owned(),
+        }));
+        app.apply_run_event(RunEvent::ApprovalResolved {
+            id: "background".to_owned(),
+        });
+        let session = app.conversation().focused_session().unwrap();
+        assert!(session.approvals.is_empty());
+        assert_eq!(session.status, None);
     }
 
     #[test]
@@ -1472,6 +1506,101 @@ mod tests {
             TranscriptContent::Error {
                 text: "start failed".to_owned(),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn elicitation_lifecycle_tracks_waiting_status_and_responses() {
+        use t2code_harness::{
+            ElicitationAction, ElicitationForm, ElicitationMode, ElicitationRequest,
+        };
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        let mut app = conversation_app();
+        let (_events, events) = mpsc::channel(1);
+        let (commands, mut responses) = mpsc::unbounded_channel();
+        app.conversation.focused_session_mut().unwrap().session = SessionState::InTurn(
+            SessionHandle::new(events, commands, CancellationToken::new()),
+        );
+
+        let request = ElicitationRequest {
+            blocks_turn: true,
+            id: "elicit-1".to_owned(),
+            message: "Pick a branch".to_owned(),
+            mode: ElicitationMode::Form(ElicitationForm {
+                custom_answers: Default::default(),
+                title: None,
+                description: None,
+                fields: Vec::new(),
+            }),
+        };
+        app.apply_run_event(RunEvent::ElicitationRequired(ElicitationRequest {
+            blocks_turn: false,
+            id: "async-question".to_owned(),
+            ..request.clone()
+        }));
+        let session = app.conversation.focused_session().unwrap();
+        assert_eq!(session.status, Some(AgentStatus::Working));
+        assert!(session.status.as_ref().unwrap().show_spinner());
+        assert_eq!(session.elicitations.len(), 1);
+        assert!(
+            !app.conversation
+                .thread_is_waiting_for_input(session.current_thread.as_ref().unwrap())
+        );
+
+        app.apply_run_event(RunEvent::ElicitationResolved {
+            id: "async-question".to_owned(),
+        });
+        let text = "VS Code".to_owned();
+        app.apply_run_event(RunEvent::UserMessage { text: text.clone() });
+        let entry = app
+            .conversation
+            .focused_session()
+            .unwrap()
+            .transcript
+            .last()
+            .unwrap();
+        assert_eq!(
+            entry.content,
+            TranscriptContent::User {
+                text,
+                images: Vec::new()
+            }
+        );
+        app.apply_run_event(RunEvent::ElicitationRequired(request));
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .as_ref(),
+            Some(&AgentStatus::WaitingForInput)
+        );
+        assert!(!AgentStatus::WaitingForInput.show_spinner());
+
+        app.respond_to_elicitation("elicit-1".to_owned(), ElicitationAction::Decline)
+            .await
+            .unwrap();
+        let Ok(SessionCommand::Elicitation(response)) = responses.try_recv() else {
+            panic!("expected an elicitation response");
+        };
+        assert_eq!(response.id, "elicit-1");
+        assert_eq!(response.action, ElicitationAction::Decline);
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .elicitations
+                .is_empty()
+        );
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .status
+                .as_ref(),
+            Some(&AgentStatus::Working)
         );
     }
 }

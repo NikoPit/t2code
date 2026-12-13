@@ -118,7 +118,7 @@ impl Tui {
             }
             ThreadAction::Delete(thread) => {
                 self.threads.pending_delete = None;
-                self.app.prepare_thread_deletion(&thread).await;
+                let thread = self.app.prepare_thread_deletion(&thread).await;
                 let working_dir = thread
                     .working_dir
                     .clone()

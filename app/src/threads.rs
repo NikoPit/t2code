@@ -392,7 +392,7 @@ impl crate::App {
         thread: &HarnessThread,
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> Result<()> {
-        self.prepare_thread_deletion(thread).await;
+        let thread = self.prepare_thread_deletion(thread).await;
         let working_dir = thread
             .working_dir
             .clone()
@@ -401,17 +401,14 @@ impl crate::App {
             Ok(harness) => harness.delete_thread(&working_dir, &thread.id).await,
             Err(error) => Err(error),
         };
-        self.apply_thread_deletion_result(thread, result)
+        self.apply_thread_deletion_result(&thread, result)
     }
 
-    pub async fn prepare_thread_deletion(&mut self, thread: &HarnessThread) {
+    /// Stops the open session and returns the current thread record for deletion.
+    pub async fn prepare_thread_deletion(&mut self, thread: &HarnessThread) -> HarnessThread {
         self.threads.active_operation = Some(ThreadOperation::Deleting);
-        self.shutdown_thread_session(thread).await;
-    }
-
-    pub(crate) async fn shutdown_thread_session(&mut self, thread: &HarnessThread) {
         let Some(session_id) = self.conversation.session_id_for_thread(thread) else {
-            return;
+            return thread.clone();
         };
         if let Some(session) = self.conversation.session_mut(session_id)
             && session.has_active_turn()
@@ -433,10 +430,14 @@ impl crate::App {
             }
         })
         .await;
-        if let Some(session) = self.conversation.session_mut(session_id) {
+        let current_thread = if let Some(session) = self.conversation.session_mut(session_id) {
             session.close_session().await;
-        }
+            session.current_thread.clone()
+        } else {
+            None
+        };
         self.conversation.remove_session(session_id);
+        current_thread.unwrap_or_else(|| thread.clone())
     }
 
     /// Applies a harness deletion result to the thread list and active operation.
