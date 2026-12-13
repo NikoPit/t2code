@@ -267,9 +267,9 @@ impl Tui {
                         .conversation
                         .command_suggestion_selected
                         .min(suggestions.len() - 1);
+                    self.conversation.reset_prompt_history_navigation();
                     self.conversation
                         .set_input_text(suggestions[index].0.name());
-                    self.conversation.reset_prompt_history_navigation();
                     self.conversation.command_suggestion_selected = 0;
                     return;
                 }
@@ -286,11 +286,10 @@ impl Tui {
         }
 
         if key.code == KeyCode::Enter {
+            self.conversation.reset_prompt_history_navigation();
             if key.modifiers.contains(KeyModifiers::SHIFT) {
-                self.conversation.reset_prompt_history_navigation();
                 self.conversation.input.insert_newline();
             } else {
-                self.conversation.reset_prompt_history_navigation();
                 self.submit_prompt(harnesses).await;
             }
             return;
@@ -309,26 +308,68 @@ impl Tui {
         }
 
         if is_image_paste_key(key.code, key.modifiers) {
-            self.conversation.reset_prompt_history_navigation();
             self.paste_image(true);
             return;
         }
 
-        if self.conversation.handle_prompt_history_key(key) {
-            return;
-        }
-
-        if !self.handle_history_scroll_key(key.code)
+        if !self.handle_prompt_history_key(key)
+            && !self.handle_history_scroll_key(key.code)
             && !self.handle_vertical_history_scroll_key(key.code)
+            && self.conversation.input.input(key)
         {
-            if matches!(
-                key.code,
-                KeyCode::Backspace | KeyCode::Delete | KeyCode::Enter | KeyCode::Char(_)
-            ) {
-                self.conversation.reset_prompt_history_navigation();
-            }
-            self.conversation.input.input(key);
+            self.conversation.reset_prompt_history_navigation();
         }
+    }
+
+    fn handle_prompt_history_key(&mut self, key: KeyEvent) -> bool {
+        if !key.modifiers.is_empty() {
+            return false;
+        }
+        let view = &mut self.conversation;
+        let row = view.input.cursor().0;
+        let index = match key.code {
+            KeyCode::Up if row == 0 => match view.prompt_history_index {
+                Some(index) => index.saturating_sub(1),
+                None => {
+                    view.prompt_history = self
+                        .app
+                        .conversation()
+                        .focused_session()
+                        .expect("thread is open")
+                        .transcript
+                        .iter()
+                        .filter_map(|entry| match &entry.content {
+                            TranscriptContent::User { text, .. } if !text.is_empty() => {
+                                Some(text.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let Some(index) = view.prompt_history.len().checked_sub(1) else {
+                        return false;
+                    };
+                    view.prompt_history_draft = Some(view.input.lines().join("\n"));
+                    index
+                }
+            },
+            KeyCode::Down if row + 1 == view.input.lines().len() => {
+                let Some(index) = view.prompt_history_index else {
+                    return false;
+                };
+                if index + 1 == view.prompt_history.len() {
+                    let draft = view.prompt_history_draft.take().unwrap_or_default();
+                    view.reset_prompt_history_navigation();
+                    view.set_input_text(&draft);
+                    return true;
+                }
+                index + 1
+            }
+            _ => return false,
+        };
+        view.prompt_history_index = Some(index);
+        let prompt = view.prompt_history[index].clone();
+        view.set_input_text(&prompt);
+        true
     }
 
     fn handle_vertical_history_scroll_key(&mut self, key: KeyCode) -> bool {
@@ -418,7 +459,6 @@ impl Tui {
                             current_model,
                         },
                     );
-                    self.conversation.record_prompt_history(&prompt);
                     self.conversation.clear_prompt();
                 }
             }
@@ -434,14 +474,9 @@ impl Tui {
             .conversation()
             .focused_id()
             .expect("thread is open");
-        let history_prompt = prompt.clone();
         match self.app.submit_prompt(prompt, images, harnesses).await {
             Ok(submission) => {
-                let record_history = submission.entry_id().is_some();
                 if let Some(image_entry_id) = submission.into_entry_id() {
-                    if record_history {
-                        self.conversation.record_prompt_history(&history_prompt);
-                    }
                     let previews = pending_images
                         .into_iter()
                         .filter_map(|item| item.preview)
@@ -530,64 +565,10 @@ impl ConversationView {
         self.input.insert_str(text);
     }
 
-    pub(super) fn record_prompt_history(&mut self, prompt: &str) {
-        if !prompt.trim().is_empty() {
-            self.prompt_history.push(prompt.to_owned());
-        }
-    }
-
-    pub(super) fn reset_prompt_history_navigation(&mut self) {
+    fn reset_prompt_history_navigation(&mut self) {
+        self.prompt_history.clear();
         self.prompt_history_index = None;
         self.prompt_history_draft = None;
-    }
-
-    fn handle_prompt_history_key(&mut self, key: KeyEvent) -> bool {
-        if !key.modifiers.is_empty() || !matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            return false;
-        }
-
-        let lines = self.input.lines();
-        let input_is_empty = lines.iter().all(String::is_empty);
-        let single_line_draft = lines.len() == 1 && self.input.cursor().0 == 0;
-        if self.prompt_history_index.is_none() && !input_is_empty && !single_line_draft {
-            return false;
-        }
-
-        if self.prompt_history.is_empty() {
-            return false;
-        }
-
-        match key.code {
-            KeyCode::Up => {
-                let index = match self.prompt_history_index {
-                    Some(index) => index.saturating_sub(1),
-                    None => {
-                        self.prompt_history_draft = Some(self.input.lines().join("\n"));
-                        self.prompt_history.len() - 1
-                    }
-                };
-                self.prompt_history_index = Some(index);
-                let prompt = self.prompt_history[index].clone();
-                self.set_input_text(&prompt);
-            }
-            KeyCode::Down => {
-                let Some(index) = self.prompt_history_index else {
-                    return false;
-                };
-                if index + 1 < self.prompt_history.len() {
-                    let next_index = index + 1;
-                    self.prompt_history_index = Some(next_index);
-                    let prompt = self.prompt_history[next_index].clone();
-                    self.set_input_text(&prompt);
-                } else {
-                    let draft = self.prompt_history_draft.take().unwrap_or_default();
-                    self.prompt_history_index = None;
-                    self.set_input_text(&draft);
-                }
-            }
-            _ => unreachable!(),
-        }
-        true
     }
 
     pub(super) fn scroll_history_lines(&mut self, lines: i16) {
