@@ -12,7 +12,10 @@ use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage};
 use super::super::{Screen, Tui};
 use super::{ConversationView, ElicitationCommand, PendingImage};
 
-pub(super) fn load_clipboard_image(
+pub(crate) type ClipboardImageLoader =
+    fn(Option<Picker>) -> std::result::Result<(PromptImage, Option<Protocol>), String>;
+
+pub(crate) fn load_clipboard_image(
     picker: Option<Picker>,
 ) -> std::result::Result<(PromptImage, Option<Protocol>), String> {
     let arboard_error = match (|| {
@@ -42,7 +45,7 @@ pub(super) fn load_clipboard_image(
     })
 }
 
-fn prepare_image(
+pub(super) fn prepare_image(
     rgba: image::RgbaImage,
     picker: Option<&Picker>,
 ) -> Option<(PromptImage, Option<Protocol>)> {
@@ -363,7 +366,7 @@ impl Tui {
     }
 
     fn paste_image(&mut self, report_error: bool) {
-        match load_clipboard_image(self.image_picker.clone()) {
+        match (self.clipboard_image_loader)(self.image_picker.clone()) {
             Ok((image, preview)) => self.conversation.add_pasted_image(image, preview),
             Err(error) if report_error => self.toasts.error(format!("Image paste failed: {error}")),
             Err(_) => {}
@@ -577,4 +580,53 @@ pub(super) fn prompt_editor() -> TextArea<'static> {
     input.set_cursor_line_style(Style::default());
     input.set_block(ratatui::widgets::Block::default());
     input
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepares_png_and_optional_terminal_preview() {
+        let rgba = image::RgbaImage::from_pixel(2, 1, image::Rgba([12, 34, 56, 255]));
+
+        let (image, preview) = prepare_image(rgba.clone(), None).unwrap();
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(
+            image::load_from_memory(&image.data).unwrap().to_rgba8(),
+            rgba
+        );
+        assert!(preview.is_none());
+
+        let picker = Picker::halfblocks();
+        let (_, preview) = prepare_image(rgba, Some(&picker)).unwrap();
+        assert!(preview.is_some());
+    }
+
+    #[test]
+    fn image_paste_shortcut_matches_platform_modifiers() {
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_image_paste_key(KeyCode::Char('v'), KeyModifiers::SUPER));
+            assert!(is_image_paste_key(
+                KeyCode::Char('V'),
+                KeyModifiers::CONTROL
+            ));
+            assert!(!is_image_paste_key(KeyCode::Char('x'), KeyModifiers::SUPER));
+            assert!(!is_image_paste_key(KeyCode::Char('v'), KeyModifiers::ALT));
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(is_image_paste_key(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL
+            ));
+            assert!(!is_image_paste_key(KeyCode::Char('v'), KeyModifiers::SUPER));
+            assert!(!is_image_paste_key(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ));
+        }
+    }
 }

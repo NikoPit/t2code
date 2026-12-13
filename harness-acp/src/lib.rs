@@ -909,6 +909,19 @@ mod tests {
         ]
     }
 
+    #[derive(Default)]
+    struct StartupGate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl StartupGate {
+        async fn wait(&self) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+    }
+
     #[derive(Clone, Default)]
     struct MockAgentState {
         reject_first_model_update: bool,
@@ -943,6 +956,8 @@ mod tests {
         prompt_count: Arc<AtomicUsize>,
         connection_count: Arc<AtomicUsize>,
         post_turn_update_trigger: Option<Arc<tokio::sync::Notify>>,
+        initialize_gate: Option<Arc<StartupGate>>,
+        resume_gate: Option<Arc<StartupGate>>,
     }
 
     impl MockAgentState {
@@ -1004,6 +1019,9 @@ mod tests {
                     async move |req: InitializeRequest, responder, _cx| {
                         *init_state.client_elicitation_caps.lock().unwrap() =
                             req.client_capabilities.elicitation.clone();
+                        if let Some(gate) = &init_state.initialize_gate {
+                            gate.wait().await;
+                        }
                         let mut session_caps = SessionCapabilities::new();
                         if init_state.supports_list {
                             session_caps = session_caps.list(SessionListCapabilities::new());
@@ -1155,6 +1173,9 @@ mod tests {
                 )
                 .on_receive_request(
                     async move |req: ResumeSessionRequest, responder, _cx| {
+                        if let Some(gate) = &resume_state.resume_gate {
+                            gate.wait().await;
+                        }
                         if resume_state.resume_not_found {
                             return responder.respond_with_error(Error::new(
                                 ErrorCode::RESOURCE_NOT_FOUND,
@@ -2054,6 +2075,93 @@ mod tests {
         let responses = state.elicitation_responses.lock().unwrap();
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].action, AcpElicitationAction::Cancel);
+    }
+
+    #[tokio::test]
+    async fn cancels_prompt_during_initialization_and_session_resume() {
+        for initializing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = Arc::new(StartupGate::default());
+            let state = MockAgentState {
+                initialize_gate: initializing.then(|| Arc::clone(&gate)),
+                resume_gate: (!initializing).then(|| Arc::clone(&gate)),
+                ..MockAgentState::full()
+            };
+            let harness = state.harness();
+
+            timeout(std::time::Duration::from_secs(5), async {
+                let mut handle = open_and_send(
+                    &harness,
+                    dir.path(),
+                    "sess-1",
+                    "Cancel during startup",
+                    Vec::new(),
+                    ModelSettings::default(),
+                )
+                .await;
+                gate.started.notified().await;
+
+                let error = handle
+                    .send_prompt(PromptInput {
+                        prompt: "Overlapping prompt".to_owned(),
+                        images: Vec::new(),
+                        model_settings: ModelSettings::default(),
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<HarnessError>(),
+                    Some(&HarnessError::ThreadBusy)
+                );
+                assert!(handle.cancel_turn());
+
+                let mut outcomes = Vec::new();
+                while let Some(event) = handle.next_event().await {
+                    if let RunEvent::Finished(outcome) = event {
+                        outcomes.push(outcome);
+                    }
+                }
+                assert_eq!(outcomes, [RunOutcome::Cancelled]);
+                assert_eq!(state.prompt_count.load(Ordering::SeqCst), 0);
+            })
+            .await
+            .expect("startup cancellation must finish and close the event stream");
+            gate.release.notify_one();
+        }
+    }
+
+    #[tokio::test]
+    async fn closes_session_during_initialization_and_session_resume() {
+        for initializing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = Arc::new(StartupGate::default());
+            let state = MockAgentState {
+                initialize_gate: initializing.then(|| Arc::clone(&gate)),
+                resume_gate: (!initializing).then(|| Arc::clone(&gate)),
+                ..MockAgentState::full()
+            };
+            let harness = state.harness();
+
+            timeout(std::time::Duration::from_secs(5), async {
+                let handle = open_and_send(
+                    &harness,
+                    dir.path(),
+                    "sess-1",
+                    "Close during startup",
+                    Vec::new(),
+                    ModelSettings::default(),
+                )
+                .await;
+                gate.started.notified().await;
+                timeout(std::time::Duration::from_secs(1), handle.close())
+                    .await
+                    .expect("startup close must acknowledge before the two-second fallback");
+                assert_eq!(state.prompt_count.load(Ordering::SeqCst), 0);
+            })
+            .await
+            .expect("startup close must finish");
+            gate.release.notify_one();
+        }
     }
 
     #[tokio::test]

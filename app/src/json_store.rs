@@ -46,3 +46,44 @@ where
     file.persist(path)?;
     Ok(state)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, sync::Barrier};
+
+    use super::*;
+
+    #[test]
+    fn concurrent_updates_merge_under_the_file_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.json");
+        let start = Barrier::new(3);
+
+        std::thread::scope(|scope| {
+            for value in ["first", "second"] {
+                let path = &path;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    update_json::<HashSet<String>>(path, "test state", |entries| {
+                        let lock = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(path.with_extension("lock"))
+                            .unwrap();
+                        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                        entries.insert(value.to_owned());
+                    })
+                    .unwrap();
+                });
+            }
+            start.wait();
+        });
+
+        let entries: HashSet<String> = read_json(&path, "test state").unwrap();
+        assert_eq!(
+            entries,
+            HashSet::from(["first".to_owned(), "second".to_owned()])
+        );
+    }
+}
