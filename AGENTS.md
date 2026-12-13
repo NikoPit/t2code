@@ -16,5 +16,5 @@ A PR should contain:
 
 # TUI design
 
-- Do not show hints for obvious controls, such as using the up and down keys to move through a list or pressing Esc to edit.
+- Do not show hints for obvious controls, such as using the up and down keys to move through a list or pressing Esc to exit.
 - Do not add a title to a window when its purpose is clear from its content.
