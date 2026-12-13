@@ -31,7 +31,9 @@ use ratatui::{DefaultTerminal, Terminal, backend::Backend};
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use conversation::{ConversationLocation, ConversationView};
+use conversation::{
+    ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
+};
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
 use t2code_harness::{HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
@@ -75,6 +77,7 @@ struct Tui {
     conversation: ConversationView,
     toasts: toast::Toasts,
     image_picker: Option<Picker>,
+    clipboard_image_loader: ClipboardImageLoader,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
 }
@@ -107,6 +110,7 @@ impl Tui {
             conversation: ConversationView::default(),
             toasts: toast::Toasts::default(),
             image_picker: None,
+            clipboard_image_loader: load_clipboard_image,
             spinner_frame: 0,
             quit_deadline: None,
         }

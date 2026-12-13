@@ -25,6 +25,7 @@ use self::elicitation::{
     ELICITATION_MARKER_COLOR, ElicitationCommand, ElicitationPrompt, ElicitationState,
 };
 use self::input::prompt_editor;
+pub(super) use self::input::{ClipboardImageLoader, load_clipboard_image};
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
 pub(super) struct ConversationLocation<'a> {
@@ -1157,6 +1158,96 @@ mod tests {
             + 2;
         assert_eq!(message_y - image_y, image_height - 1);
         assert_eq!(buffer[(0, image_y)].symbol(), "▎");
+    }
+
+    #[tokio::test]
+    async fn text_paste_preserves_multiline_text_without_reading_the_clipboard() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.clipboard_image_loader = |_| panic!("text paste must not read the image clipboard");
+        ui.conversation.input.insert_str("draft ");
+
+        dispatch(&mut ui, Event::Paste("first\nsecond".to_owned()), &harness).await;
+
+        assert_eq!(ui.conversation.input.lines(), &["draft first", "second"]);
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_paste_and_image_shortcut_report_missing_images_without_changing_the_draft() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.conversation.input.insert_str("draft");
+
+        for event in [
+            Event::Paste(String::new()),
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        ] {
+            dispatch(&mut ui, event, &harness).await;
+
+            assert_eq!(ui.conversation.input.lines(), &["draft"]);
+            assert!(ui.conversation.pending_images.is_empty());
+            assert_eq!(ui.toasts.items().len(), 1);
+            assert_eq!(
+                ui.toasts.items()[0].message,
+                "Image paste failed: test clipboard has no image"
+            );
+            ui.toasts.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn paste_events_and_shortcuts_add_images_with_previews() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.image_picker = Some(ratatui_image::picker::Picker::halfblocks());
+        ui.clipboard_image_loader = |picker| {
+            let rgba = image::RgbaImage::from_pixel(10, 10, image::Rgba([255, 0, 0, 255]));
+            Ok(input::prepare_image(rgba, picker.as_ref()).unwrap())
+        };
+
+        ui.conversation.input.insert_str("describe this");
+        for (index, event) in [
+            Event::Paste(String::new()),
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            dispatch(&mut ui, event, &harness).await;
+
+            assert_eq!(ui.conversation.input.lines(), &["describe this"]);
+            assert_eq!(ui.conversation.pending_images.len(), index + 1);
+            let pending = ui.conversation.pending_images.last().unwrap();
+            assert_eq!(pending.image.mime_type, "image/png");
+            assert!(pending.preview.is_some());
+            assert!(ui.toasts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn approvals_block_clipboard_access_for_paste_events_and_shortcuts() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.clipboard_image_loader = |_| panic!("approval must block clipboard access");
+        ui.conversation.input.insert_str("draft");
+        ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval".to_owned(),
+            description: "cargo test".to_owned(),
+        })));
+
+        for event in [
+            Event::Paste("ignored".to_owned()),
+            Event::Paste(String::new()),
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        ] {
+            dispatch(&mut ui, event, &harness).await;
+        }
+
+        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
     }
 
     #[tokio::test]
