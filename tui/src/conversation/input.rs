@@ -10,28 +10,12 @@ use t2code_app::conversation::TranscriptContent;
 use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage};
 
 use super::super::{Screen, Tui};
-use super::{ConversationView, PendingImage};
+use super::{ConversationView, ElicitationCommand, PendingImage};
 
 pub(super) fn load_clipboard_image(
     picker: Option<Picker>,
 ) -> std::result::Result<(PromptImage, Option<Protocol>), String> {
-    let clipboard_rs_error = match ClipboardContext::new() {
-        Ok(clipboard) => match clipboard.get_image() {
-            Ok(image) => match image.to_rgba8() {
-                Ok(rgba) => {
-                    if let Some(image) = prepare_image(rgba, picker.as_ref()) {
-                        return Ok(image);
-                    }
-                    "clipboard-rs could not prepare the image".to_owned()
-                }
-                Err(error) => format!("clipboard-rs could not decode the image: {error}"),
-            },
-            Err(error) => format!("clipboard-rs found no image: {error}"),
-        },
-        Err(error) => format!("clipboard-rs could not open the clipboard: {error}"),
-    };
-
-    let arboard_result = (|| {
+    let arboard_error = match (|| {
         let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
         let image = clipboard.get_image().map_err(|error| error.to_string())?;
         let width = u32::try_from(image.width).map_err(|error| error.to_string())?;
@@ -39,10 +23,22 @@ pub(super) fn load_clipboard_image(
         let rgba = image::RgbaImage::from_raw(width, height, image.bytes.into_owned())
             .ok_or_else(|| "invalid RGBA image data".to_owned())?;
         prepare_image(rgba, picker.as_ref()).ok_or_else(|| "could not prepare image".to_owned())
+    })() {
+        Ok(image) => return Ok(image),
+        Err(error) => error,
+    };
+
+    let clipboard_rs_result = (|| {
+        let clipboard = ClipboardContext::new().map_err(|error| error.to_string())?;
+        let image = clipboard.get_image().map_err(|error| error.to_string())?;
+        let rgba = image.to_rgba8().map_err(|error| error.to_string())?;
+        prepare_image(rgba, picker.as_ref()).ok_or_else(|| "could not prepare image".to_owned())
     })();
 
-    arboard_result.map_err(|arboard_error| {
-        format!("{clipboard_rs_error}. arboard fallback failed: {arboard_error}")
+    clipboard_rs_result.map_err(|clipboard_rs_error| {
+        format!(
+            "arboard failed: {arboard_error}. clipboard-rs fallback failed: {clipboard_rs_error}"
+        )
     })
 }
 
@@ -52,9 +48,13 @@ fn prepare_image(
 ) -> Option<(PromptImage, Option<Protocol>)> {
     let (width, height) = (rgba.width(), rgba.height());
     let mut encoded = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut encoded)
-        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
-        .ok()?;
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut encoded,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    )
+    .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
+    .ok()?;
     let preview = picker.and_then(|picker| {
         picker
             .new_protocol(
@@ -73,12 +73,20 @@ fn prepare_image(
     ))
 }
 
+pub(crate) fn image_preview(picker: &Picker, image: &PromptImage) -> Option<Protocol> {
+    let decoded = image::load_from_memory(&image.data).ok()?;
+    picker
+        .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
+        .ok()
+}
+
 impl Tui {
     pub(crate) fn open_conversation(&mut self) {
         self.app.mark_focused_completion_seen();
         let sent_image_previews = std::mem::take(&mut self.conversation.sent_image_previews);
         self.conversation = ConversationView::default();
         self.conversation.sent_image_previews = sent_image_previews;
+        self.load_current_draft();
         let session_id = self
             .app
             .conversation()
@@ -110,12 +118,7 @@ impl Tui {
                 }
                 let protocols = images
                     .iter()
-                    .filter_map(|image| {
-                        let decoded = image::load_from_memory(&image.data).ok()?;
-                        picker
-                            .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
-                            .ok()
-                    })
+                    .filter_map(|image| image_preview(picker, image))
                     .collect::<Vec<_>>();
                 if !protocols.is_empty() {
                     previews.insert(entry_id, protocols);
@@ -164,20 +167,25 @@ impl Tui {
                 }
                 _ => self.conversation.selection.mouse(mouse),
             },
-            Event::Paste(text)
-                if self
+            Event::Paste(text) => {
+                let session = self
                     .app
                     .conversation()
                     .focused_session()
-                    .expect("thread is open")
-                    .approvals
-                    .is_empty() =>
-            {
+                    .expect("thread is open");
+                if !session.approvals.is_empty() {
+                    return;
+                }
+                if let Some(request) = session.elicitations.front().cloned() {
+                    if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
+                        state.handle_paste(&request, &text);
+                    }
+                    return;
+                }
                 if text.is_empty() {
                     self.paste_image(true);
                 } else {
                     self.conversation.input.insert_str(text);
-                    self.paste_image(false);
                 }
             }
             _ => {}
@@ -193,7 +201,18 @@ impl Tui {
             self.conversation.selection.clear();
             return;
         }
+        let session = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open");
+        let has_approval = !session.approvals.is_empty();
+        let has_elicitation = !session.elicitations.is_empty();
         if key.code == KeyCode::Esc {
+            if !has_approval && has_elicitation {
+                self.handle_elicitation_key(key).await;
+                return;
+            }
             if !self.app.cancel_run() && !self.toasts.clear() {
                 self.show_threads();
             }
@@ -219,7 +238,8 @@ impl Tui {
             return;
         }
 
-        if key.code == KeyCode::Left
+        if !has_elicitation
+            && key.code == KeyCode::Left
             && key.modifiers.is_empty()
             && self
                 .conversation
@@ -232,15 +252,13 @@ impl Tui {
             return;
         }
 
-        if !self
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open")
-            .approvals
-            .is_empty()
-        {
+        if has_approval {
             self.handle_approval_key(key).await;
+            return;
+        }
+
+        if has_elicitation {
+            self.handle_elicitation_key(key).await;
             return;
         }
 
@@ -374,6 +392,41 @@ impl Tui {
             if let Err(error) = self.app.respond_to_approval(id, decision).await {
                 self.toasts.error(error.to_string());
             }
+        }
+    }
+
+    async fn handle_elicitation_key(&mut self, key: KeyEvent) {
+        if self.handle_history_scroll_key(key.code) {
+            return;
+        }
+        let Some(request) = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open")
+            .elicitations
+            .front()
+            .cloned()
+        else {
+            return;
+        };
+        let command = self
+            .conversation
+            .sync_elicitation(Some(&request))
+            .and_then(|state| state.handle_key(&request, key));
+        match command {
+            Some(ElicitationCommand::Respond(action)) => {
+                if let Err(error) = self.app.respond_to_elicitation(request.id, action).await {
+                    self.toasts.error(error.to_string());
+                }
+            }
+            Some(ElicitationCommand::OpenUrl(url)) => {
+                let result = open::that(&url).map_err(|error| error.to_string());
+                if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
+                    state.mark_url_opened(result);
+                }
+            }
+            None => {}
         }
     }
 

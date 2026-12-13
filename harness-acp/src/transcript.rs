@@ -85,6 +85,7 @@ impl ToolCallState {
 pub(crate) struct UpdateReducer {
     run_id: Option<u64>,
     tool_calls: HashMap<ToolCallId, ToolCallState>,
+    hidden_tool_call_id_prefixes: Vec<String>,
     next_user_id: u64,
     next_assistant_id: u64,
     open_user_id: Option<TranscriptMessageId>,
@@ -93,6 +94,16 @@ pub(crate) struct UpdateReducer {
 }
 
 impl UpdateReducer {
+    pub(crate) fn hide_tool_call_id_prefix(&mut self, prefix: String) {
+        self.hidden_tool_call_id_prefixes.push(prefix);
+    }
+
+    fn is_tool_call_hidden(&self, id: &ToolCallId) -> bool {
+        self.hidden_tool_call_id_prefixes
+            .iter()
+            .any(|prefix| id.0.starts_with(prefix))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_live_run(run_id: u64) -> Self {
         Self {
@@ -139,12 +150,16 @@ impl UpdateReducer {
             SessionUpdate::ToolCall(tool_call) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                events.extend(self.insert_tool_call(tool_call).live_events());
+                if !self.is_tool_call_hidden(&tool_call.tool_call_id) {
+                    events.extend(self.insert_tool_call(tool_call).live_events());
+                }
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                events.extend(self.upsert_tool_call_update(update).live_events());
+                if !self.is_tool_call_hidden(&update.tool_call_id) {
+                    events.extend(self.upsert_tool_call_update(update).live_events());
+                }
             }
             SessionUpdate::Notice(notice) => {
                 let text = format_notice(&notice);
@@ -189,13 +204,17 @@ impl UpdateReducer {
             SessionUpdate::ToolCall(tool_call) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                self.insert_tool_call(tool_call).replay_messages(messages);
+                if !self.is_tool_call_hidden(&tool_call.tool_call_id) {
+                    self.insert_tool_call(tool_call).replay_messages(messages);
+                }
             }
             SessionUpdate::ToolCallUpdate(update) => {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
-                self.upsert_tool_call_update(update)
-                    .replay_messages(messages);
+                if !self.is_tool_call_hidden(&update.tool_call_id) {
+                    self.upsert_tool_call_update(update)
+                        .replay_messages(messages);
+                }
             }
             _ => {}
         }
@@ -418,6 +437,31 @@ mod tests {
                 if id.as_str() == "edit-1:file:src/lib.rs"
                     && activity.status == Some(ActivityStatus::Completed)
         ));
+    }
+
+    #[test]
+    fn hides_codex_guardian_review_tool_calls_from_live_and_replayed_transcripts() {
+        let started = SessionUpdate::ToolCall(
+            ToolCall::new("guardian_assessment:review-1", "Guardian Review")
+                .kind(ToolKind::Think)
+                .status(ToolCallStatus::InProgress),
+        );
+        let completed = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "guardian_assessment:review-1",
+            ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+        ));
+
+        let mut live = UpdateReducer::for_live_run(1);
+        live.hide_tool_call_id_prefix("guardian_assessment:".to_owned());
+        assert!(live.apply_live(started.clone()).is_empty());
+        assert!(live.apply_live(completed.clone()).is_empty());
+
+        let mut replay = UpdateReducer::default();
+        replay.hide_tool_call_id_prefix("guardian_assessment:".to_owned());
+        let mut messages = Vec::new();
+        replay.apply_replay(started, &mut messages);
+        replay.apply_replay(completed, &mut messages);
+        assert!(messages.is_empty());
     }
 
     #[test]

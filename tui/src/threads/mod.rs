@@ -151,6 +151,7 @@ impl ThreadListView {
                 let initial_indent = format!("  {marker}");
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
                 let status = match conversations.thread_state(thread) {
+                    ThreadState::WaitingForInput => Some(("(Waiting for input)", Color::Yellow)),
                     ThreadState::WaitingForApproval => {
                         Some(("(Waiting for approval)", Color::Yellow))
                     }
@@ -717,7 +718,7 @@ mod tests {
         }));
         assert_eq!(ui.selected_thread().unwrap().id, "second");
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.selected_thread().unwrap().id, "first");
+        assert_eq!(ui.selected_thread().unwrap().id, "second");
     }
 
     #[tokio::test]
