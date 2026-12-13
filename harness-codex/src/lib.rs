@@ -9,6 +9,7 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Codex",
         default_command: "codex-acp",
         default_args: [],
+        hidden_tool_call_id_prefixes: ["guardian_assessment:"],
         elicitation_hooks: t2code_harness_acp::ElicitationHooks {
             request_options: elicitation::request_options,
             reply_text: elicitation::reply_text,

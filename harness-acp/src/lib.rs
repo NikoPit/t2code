@@ -155,6 +155,7 @@ pub struct AcpHarness {
     display_name: &'static str,
     config: AcpAgentConfig,
     session_configs: Vec<(String, String)>,
+    hidden_tool_call_id_prefixes: Vec<String>,
     elicitation_hooks: Option<ElicitationHooks>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
@@ -170,6 +171,11 @@ impl fmt::Debug for AcpHarness {
             .field("display_name", &self.display_name)
             .field("config", &self.config)
             .field("session_configs", &self.session_configs)
+            .field(
+                "hidden_tool_call_id_prefixes",
+                &self.hidden_tool_call_id_prefixes,
+            )
+            .field("elicitation_hooks", &self.elicitation_hooks.is_some())
             .finish()
     }
 }
@@ -189,6 +195,7 @@ impl AcpHarness {
             display_name: "ACP",
             config,
             session_configs: Vec::new(),
+            hidden_tool_call_id_prefixes: Vec::new(),
             elicitation_hooks: None,
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
@@ -224,6 +231,13 @@ impl AcpHarness {
     pub fn identity(mut self, id: &'static str, display_name: &'static str) -> Self {
         self.id = id;
         self.display_name = display_name;
+        self
+    }
+
+    /// Hides activities whose ACP tool call IDs start with the supplied prefix.
+    #[must_use]
+    pub fn hide_tool_call_id_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.hidden_tool_call_id_prefixes.push(prefix.into());
         self
     }
 
@@ -697,6 +711,7 @@ impl Harness for AcpHarness {
             .expect("pending_first_turn lock poisoned")
             .contains(thread_id);
         let model_cache = Arc::clone(&self.model_cache);
+        let hidden_tool_call_id_prefixes = self.hidden_tool_call_id_prefixes.clone();
         let transport = self.transport();
 
         let replayed = Arc::new(Mutex::new(Vec::<SessionUpdate>::new()));
@@ -773,6 +788,9 @@ impl Harness for AcpHarness {
                     let updates =
                         std::mem::take(&mut *replayed.lock().expect("replay lock poisoned"));
                     let mut reducer = UpdateReducer::default();
+                    for prefix in &hidden_tool_call_id_prefixes {
+                        reducer.hide_tool_call_id_prefix(prefix.clone());
+                    }
                     let mut messages = Vec::new();
                     for update in updates {
                         reducer.apply_replay(update, &mut messages);
@@ -812,6 +830,7 @@ impl Harness for AcpHarness {
             pending_first_turn: Arc::clone(&self.pending_first_turn),
             model_cache: Arc::clone(&self.model_cache),
             next_run_id: Arc::clone(&self.next_run_id),
+            hidden_tool_call_id_prefixes: self.hidden_tool_call_id_prefixes.clone(),
         };
         Ok(run::spawn_session(
             transport,
