@@ -8,6 +8,7 @@ use ratatui::{
 };
 use ratatui_image::{Image, protocol::Protocol};
 use ratatui_textarea::{CursorMove, TextArea};
+use rusty_money::{LocalFormat, Money, iso};
 use t2code_app::conversation::{SessionId, ThreadSession, TranscriptContent};
 use t2code_harness::{
     AgentStatus, ContextUsage, HarnessThread, ModelSettings, PromptImage, TranscriptMessageId,
@@ -617,11 +618,18 @@ fn format_token_count(tokens: u64) -> String {
 }
 
 fn format_cost(cost: &t2code_harness::ContextCost) -> String {
-    if cost.currency == "USD" {
-        format!("${:.2}", cost.amount)
-    } else {
-        format!("{:.2} {}", cost.amount, cost.currency)
-    }
+    let Some(currency) = iso::find(&cost.currency) else {
+        return format!("{:.2} {}", cost.amount, cost.currency);
+    };
+    let format = LocalFormat::from_locale(currency.locale);
+    let amount = cost
+        .amount
+        .to_string()
+        .replace('.', &format.exponent_separator.to_string());
+
+    Money::from_str(&amount, currency)
+        .map(|money| money.to_string())
+        .unwrap_or_else(|_| format!("{:.2} {}", cost.amount, cost.currency))
 }
 
 fn draw_image_previews<'a>(
