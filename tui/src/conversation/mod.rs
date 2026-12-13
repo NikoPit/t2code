@@ -4,12 +4,14 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
 };
 use ratatui_image::{Image, protocol::Protocol};
 use ratatui_textarea::{CursorMove, TextArea};
 use t2code_app::conversation::{SessionId, ThreadSession, TranscriptContent};
-use t2code_harness::{AgentStatus, HarnessThread, ModelSettings, PromptImage, TranscriptMessageId};
+use t2code_harness::{
+    AgentStatus, ContextUsage, HarnessThread, ModelSettings, PromptImage, TranscriptMessageId,
+};
 use unicode_width::UnicodeWidthStr;
 
 mod activity;
@@ -47,6 +49,7 @@ pub(super) struct ConversationView {
     hover_position: Option<(u16, u16)>,
     working_dir: std::path::PathBuf,
     pub(super) command_suggestion_selected: usize,
+    pub(super) context_open: bool,
 }
 
 #[derive(Clone)]
@@ -95,6 +98,7 @@ impl Default for ConversationView {
             hover_position: None,
             working_dir: std::path::PathBuf::from("."),
             command_suggestion_selected: 0,
+            context_open: false,
         }
     }
 }
@@ -299,6 +303,9 @@ impl ConversationView {
             .map(|_| Line::from(Span::styled("▎ ", marker_style)))
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(Text::from(marker_lines)), area);
+        if self.context_open {
+            draw_context_popup(frame, conversation.context_usage.as_ref());
+        }
     }
 
     fn draw_transcript(
@@ -500,6 +507,120 @@ impl ConversationView {
 
     pub(super) fn set_hover_position(&mut self, position: Option<(u16, u16)>) {
         self.hover_position = position;
+    }
+}
+
+fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsage>) {
+    let content_height = match usage {
+        Some(usage) => 2 + u16::from(usage.cost.is_some()),
+        None => 1,
+    };
+    let popup = centered_rect(42, content_height + 2, frame.area());
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::DarkGray)),
+        popup,
+    );
+
+    let content = popup.inner(Margin {
+        horizontal: 1,
+        vertical: 1,
+    });
+    let Some(usage) = usage else {
+        frame.render_widget(
+            Paragraph::new("Context usage unavailable").style(Style::default().fg(Color::Gray)),
+            content,
+        );
+        return;
+    };
+
+    let percent = if usage.size == 0 {
+        0.0
+    } else {
+        (usage.used as f64 / usage.size as f64).clamp(0.0, 1.0)
+    };
+    let percent_label = if usage.size == 0 {
+        "—".to_owned()
+    } else {
+        format!("{:.0}%", percent * 100.0)
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(u16::from(usage.cost.is_some())),
+        ])
+        .split(content);
+    let header = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(0), Constraint::Length(5)])
+        .split(rows[0]);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{} / {} tokens",
+            format_token_count(usage.used),
+            format_token_count(usage.size)
+        ))
+        .style(Style::default().fg(Color::White)),
+        header[0],
+    );
+    frame.render_widget(
+        Paragraph::new(percent_label)
+            .alignment(ratatui::layout::Alignment::Right)
+            .style(Style::default().fg(Color::Gray)),
+        header[1],
+    );
+    frame.render_widget(
+        Gauge::default()
+            .ratio(percent)
+            .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray)),
+        rows[1],
+    );
+    if let Some(cost) = &usage.cost {
+        let cost_row = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(0), Constraint::Length(12)])
+            .split(rows[2]);
+        frame.render_widget(
+            Paragraph::new("Session cost").style(Style::default().fg(Color::Gray)),
+            cost_row[0],
+        );
+        frame.render_widget(
+            Paragraph::new(format_cost(cost))
+                .alignment(ratatui::layout::Alignment::Right)
+                .style(Style::default().fg(Color::White)),
+            cost_row[1],
+        );
+    }
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
+fn format_token_count(tokens: u64) -> String {
+    match tokens {
+        0..=999 => tokens.to_string(),
+        1_000..=999_999 => format!("{:.1}k", tokens as f64 / 1_000.0),
+        _ => format!("{:.1}M", tokens as f64 / 1_000_000.0),
+    }
+}
+
+fn format_cost(cost: &t2code_harness::ContextCost) -> String {
+    if cost.currency == "USD" {
+        format!("${:.2}", cost.amount)
+    } else {
+        format!("{:.2} {}", cost.amount, cost.currency)
     }
 }
 

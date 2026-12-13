@@ -62,6 +62,19 @@ pub struct ModelCatalog {
     pub default_settings: ModelSettings,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub size: u64,
+    pub cost: Option<ContextCost>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
 /// Identifies a registered harness (for example, `"codex"` or `"antigravity"`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Display, AsRef, From, Serialize, Deserialize)]
 #[as_ref(str)]
@@ -256,6 +269,7 @@ impl AgentStatus {
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(AgentStatus),
+    ContextUsage(ContextUsage),
     ThreadIdChanged(String),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {

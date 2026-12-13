@@ -4,9 +4,9 @@ use std::{
 };
 
 use t2code_harness::{
-    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread,
-    ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessage,
-    ThreadMessageContent,
+    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ContextUsage, Harness,
+    HarnessThread, ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
+    ThreadMessage, ThreadMessageContent,
 };
 
 use super::{
@@ -77,6 +77,7 @@ pub struct ThreadSession {
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
     pub session: SessionState,
+    pub context_usage: Option<ContextUsage>,
     active_run_transcript_start: usize,
     running_activity_ids: HashSet<TranscriptMessageId>,
     pub status: Option<AgentStatus>,
@@ -95,6 +96,7 @@ impl ThreadSession {
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
             session: SessionState::Disconnected,
+            context_usage: None,
             active_run_transcript_start: 0,
             running_activity_ids: HashSet::new(),
             status: None,
@@ -129,6 +131,7 @@ impl ThreadSession {
             .collect();
         self.active_run_transcript_start = self.transcript.len();
         self.session = SessionState::Disconnected;
+        self.context_usage = None;
         self.running_activity_ids.clear();
         self.approvals.clear();
         self.pending_follow_ups.clear();
@@ -234,6 +237,9 @@ impl ThreadSession {
         match event {
             RunEvent::Status(status) => {
                 self.status = Some(status);
+            }
+            RunEvent::ContextUsage(usage) => {
+                self.context_usage = Some(usage);
             }
             RunEvent::ThreadIdChanged(id) => {
                 self.thread_id_aliases.insert(id.clone());

@@ -6,8 +6,8 @@ use agent_client_protocol::v1::schema::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentActivity, AgentStatus, PromptImage, RunEvent, ThreadMessage, ThreadMessageContent,
-    TranscriptMessageId,
+    AgentActivity, AgentStatus, ContextCost, ContextUsage, PromptImage, RunEvent, ThreadMessage,
+    ThreadMessageContent, TranscriptMessageId,
 };
 
 use crate::activity::{ToolCallTerminalMeta, tool_call_activities};
@@ -145,6 +145,16 @@ impl UpdateReducer {
                 self.open_user_id = None;
                 self.open_assistant_id = None;
                 events.extend(self.upsert_tool_call_update(update).live_events());
+            }
+            SessionUpdate::UsageUpdate(usage) => {
+                events.push(RunEvent::ContextUsage(ContextUsage {
+                    used: usage.used,
+                    size: usage.size,
+                    cost: usage.cost.map(|cost| ContextCost {
+                        amount: cost.amount,
+                        currency: cost.currency,
+                    }),
+                }));
             }
             SessionUpdate::Notice(notice) => {
                 let text = format_notice(&notice);
