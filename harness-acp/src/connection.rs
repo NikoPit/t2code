@@ -13,8 +13,9 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest, Implementation,
-            InitializeRequest, InitializeResponse, NoticeCapabilities, SessionId,
+            ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest,
+            CompactionCapabilities, Implementation, InitializeRequest, InitializeResponse,
+            NoticeCapabilities, SessionId,
         },
     },
 };
@@ -88,8 +89,11 @@ pub(crate) fn initialize_request() -> InitializeRequest {
     InitializeRequest::new(ProtocolVersion::V1)
         .client_info(Implementation::new("t2code", env!("CARGO_PKG_VERSION")).title("t2code"))
         .client_capabilities(
-            ClientCapabilities::new()
-                .session(ClientSessionCapabilities::new().notices(NoticeCapabilities::new())),
+            ClientCapabilities::new().session(
+                ClientSessionCapabilities::new()
+                    .notices(NoticeCapabilities::new())
+                    .compaction(CompactionCapabilities::new()),
+            ),
         )
 }
 

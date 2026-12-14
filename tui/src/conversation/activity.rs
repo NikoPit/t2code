@@ -90,6 +90,16 @@ pub(super) fn render_activity(
             format_activity_input(input, show_full),
             output.clone().unwrap_or_default(),
         ),
+        AgentActivityKind::ContextCompaction { summary, error } => {
+            let mut output = summary.clone();
+            if let Some(error) = error {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(error);
+            }
+            (action.to_owned(), String::new(), output)
+        }
     };
     let heading = if input.is_empty() {
         label.clone()
@@ -186,6 +196,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Completed) => "Ran",
             Some(ActivityStatus::Failed) => "Failed to run",
             Some(ActivityStatus::Denied) => "Denied request to run",
+            Some(ActivityStatus::Cancelled) => "Cancelled command",
         },
         AgentActivityKind::FileChange { change } => match activity.status {
             None => "Edit",
@@ -198,6 +209,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             },
             Some(ActivityStatus::Failed) => "Failed to edit",
             Some(ActivityStatus::Denied) => "Denied request to edit",
+            Some(ActivityStatus::Cancelled) => "Cancelled edit",
         },
         AgentActivityKind::ToolCall { .. } | AgentActivityKind::McpCall { .. } => {
             match activity.status {
@@ -206,8 +218,16 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
                 Some(ActivityStatus::Completed) => "Called",
                 Some(ActivityStatus::Failed) => "Failed to call",
                 Some(ActivityStatus::Denied) => "Denied request to call",
+                Some(ActivityStatus::Cancelled) => "Cancelled call",
             }
         }
+        AgentActivityKind::ContextCompaction { .. } => match activity.status {
+            None | Some(ActivityStatus::Completed) => "Context compacted.",
+            Some(ActivityStatus::Running) => "Compacting context...",
+            Some(ActivityStatus::Failed) => "Context compaction failed.",
+            Some(ActivityStatus::Denied) => "Context compaction denied.",
+            Some(ActivityStatus::Cancelled) => "Context compaction cancelled.",
+        },
     }
 }
 
