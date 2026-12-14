@@ -130,9 +130,7 @@ macro_rules! define_acp_harness {
                 &self,
                 working_dir: &::std::path::Path,
                 thread_id: &str,
-            ) -> $crate::__private::anyhow::Result<
-                Vec<$crate::__private::t2code_harness::ThreadMessage>,
-            > {
+            ) -> $crate::__private::anyhow::Result<$crate::__private::t2code_harness::LoadedThread> {
                 self.inner.load_thread(working_dir, thread_id).await
             }
 

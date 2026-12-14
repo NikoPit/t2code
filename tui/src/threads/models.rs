@@ -1009,8 +1009,10 @@ mod tests {
             .apply_thread_refresh_results(test_refresh_results(Ok(vec![
                 t2code_harness::test_support::test_thread(),
             ])));
-        ui.app
-            .open_loaded_thread(t2code_harness::test_support::test_thread(), Vec::new());
+        ui.app.open_loaded_thread(
+            t2code_harness::test_support::test_thread(),
+            t2code_harness::LoadedThread::default(),
+        );
         ui.screen = Screen::Conversation;
 
         for character in "/model".chars() {
@@ -1087,7 +1089,8 @@ mod tests {
                 display_name: "Antigravity".to_owned(),
                 result: Ok(vec![agy_thread.clone()]),
             }]);
-        ui.app.open_loaded_thread(agy_thread, Vec::new());
+        ui.app
+            .open_loaded_thread(agy_thread, t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
 
         // Open /model

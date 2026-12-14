@@ -1173,7 +1173,8 @@ mod tests {
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &[""]);
 
-        ui.app.open_loaded_thread(test_thread(), Vec::new());
+        ui.app
+            .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
         let (events, receiver) = mpsc::channel(1);
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
@@ -1330,7 +1331,8 @@ mod tests {
                 .is_break()
         );
 
-        ui.app.open_loaded_thread(test_thread(), Vec::new());
+        ui.app
+            .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
         assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
     }

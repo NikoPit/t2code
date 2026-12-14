@@ -287,7 +287,8 @@ impl crate::App {
     }
 
     pub fn open_created_thread(&mut self, thread: HarnessThread) {
-        self.conversation.open(thread, Vec::new());
+        self.conversation
+            .open(thread, t2code_harness::LoadedThread::default());
         let session = self
             .conversation
             .focused_session_mut()
@@ -375,12 +376,12 @@ impl crate::App {
     pub fn apply_thread_open_result(
         &mut self,
         thread: HarnessThread,
-        result: Result<Vec<t2code_harness::ThreadMessage>>,
+        result: Result<t2code_harness::LoadedThread>,
     ) -> Result<()> {
         self.threads.active_operation = None;
         match result {
-            Ok(messages) => {
-                self.open_loaded_thread(thread, messages);
+            Ok(loaded_thread) => {
+                self.open_loaded_thread(thread, loaded_thread);
                 Ok(())
             }
             Err(error) => Err(error),
@@ -540,7 +541,7 @@ mod tests {
             &self,
             working_dir: &Path,
             thread_id: &str,
-        ) -> Result<Vec<ThreadMessage>> {
+        ) -> Result<t2code_harness::LoadedThread> {
             if matches!(self.failure, Failure::Load) {
                 anyhow::bail!("load failed");
             }
@@ -790,7 +791,10 @@ mod tests {
         ])));
 
         // The event can arrive after the user focuses a different conversation.
-        app.conversation.open(other_directory.clone(), Vec::new());
+        app.conversation.open(
+            other_directory.clone(),
+            t2code_harness::LoadedThread::default(),
+        );
         let replacement = HarnessThread {
             id: "persisted-thread".to_owned(),
             ..original.clone()
@@ -869,13 +873,16 @@ mod tests {
         app.initialize(&TestHarness::default()).await;
         app.conversation.open(
             test_thread(),
-            vec![ThreadMessage {
-                id: "saved-message".into(),
-                content: t2code_harness::ThreadMessageContent::User {
-                    text: "keep this".to_owned(),
-                    images: Vec::new(),
-                },
-            }],
+            t2code_harness::LoadedThread {
+                messages: vec![ThreadMessage {
+                    id: "saved-message".into(),
+                    content: t2code_harness::ThreadMessageContent::User {
+                        text: "keep this".to_owned(),
+                        images: Vec::new(),
+                    },
+                }],
+                context_usage: None,
+            },
         );
 
         let create_harness = FailingHarness {
@@ -1248,7 +1255,7 @@ mod tests {
         let old = thread("old", "workspace");
         let listing = || test_refresh_result(Ok(vec![recent.clone(), old.clone()]));
         app.apply_thread_refresh_results(listing());
-        app.open_loaded_thread(old.clone(), Vec::new());
+        app.open_loaded_thread(old.clone(), t2code_harness::LoadedThread::default());
         assert_eq!(app.threads.items[0].id, "recent");
         app.submit_prompt("work".to_owned(), Vec::new(), &TestHarness::default())
             .await

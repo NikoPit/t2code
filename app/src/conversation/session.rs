@@ -5,8 +5,8 @@ use std::{
 
 use t2code_harness::{
     ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ContextUsage, Harness,
-    HarnessThread, ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
-    ThreadMessage, ThreadMessageContent,
+    HarnessThread, LoadedThread, ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome,
+    SessionHandle, ThreadMessageContent,
 };
 
 use super::{
@@ -106,10 +106,11 @@ impl ThreadSession {
         }
     }
 
-    pub fn open(&mut self, thread: HarnessThread, messages: Vec<ThreadMessage>) {
+    pub fn open(&mut self, thread: HarnessThread, loaded_thread: LoadedThread) {
         self.thread_id_aliases.insert(thread.id.clone());
         self.current_thread = Some(thread);
-        self.transcript = messages
+        self.transcript = loaded_thread
+            .messages
             .into_iter()
             .map(|message| {
                 let content = match message.content {
@@ -131,7 +132,7 @@ impl ThreadSession {
             .collect();
         self.active_run_transcript_start = self.transcript.len();
         self.session = SessionState::Disconnected;
-        self.context_usage = None;
+        self.context_usage = loaded_thread.context_usage;
         self.running_activity_ids.clear();
         self.approvals.clear();
         self.pending_follow_ups.clear();

@@ -2,7 +2,7 @@ use std::{future::Future, pin::Pin};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
 use t2code_app::threads::HarnessThreadListResult;
-use t2code_harness::{HarnessSet, HarnessThread, ThreadMessage};
+use t2code_harness::{HarnessSet, HarnessThread, LoadedThread};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
@@ -12,7 +12,7 @@ pub(crate) enum ThreadActionOutcome {
     Created(anyhow::Result<HarnessThread>),
     Opened {
         thread: HarnessThread,
-        result: anyhow::Result<Vec<ThreadMessage>>,
+        result: anyhow::Result<LoadedThread>,
     },
     Deleted {
         thread: HarnessThread,

@@ -133,7 +133,7 @@ mod tests {
             assert_ne!(turnless.reasoning_effort, "default");
             let empty_history = harness.load_thread(dir.path(), &turnless.id).await.unwrap();
             assert!(
-                empty_history.is_empty(),
+                empty_history.messages.is_empty(),
                 "expected empty history for turnless thread, got {empty_history:?}"
             );
             harness
@@ -306,15 +306,16 @@ mod tests {
             .load_thread(dir.path(), &active_thread_id)
             .await
             .unwrap();
-        eprintln!("load_thread OK: {} messages", history.len());
+        eprintln!("load_thread OK: {} messages", history.messages.len());
         assert!(
             history
+                .messages
                 .iter()
                 .any(|m| matches!(&m.content, ThreadMessageContent::User { text, .. } if text.contains("PONG"))),
             "history missing Turn 1 user message: {history:?}"
         );
         assert!(
-            history.iter().any(|m| matches!(
+            history.messages.iter().any(|m| matches!(
                 &m.content,
                 ThreadMessageContent::Activity(activity)
                     if matches!(
@@ -329,7 +330,7 @@ mod tests {
             "replayed history missing CommandExecution with output and exit_code=0: {history:?}"
         );
         assert!(
-            history.iter().any(|m| matches!(
+            history.messages.iter().any(|m| matches!(
                 &m.content,
                 ThreadMessageContent::Activity(activity)
                     if matches!(

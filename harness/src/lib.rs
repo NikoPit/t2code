@@ -69,6 +69,12 @@ pub struct ContextUsage {
     pub cost: Option<ContextCost>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadedThread {
+    pub messages: Vec<ThreadMessage>,
+    pub context_usage: Option<ContextUsage>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextCost {
     pub amount: f64,
@@ -458,7 +464,7 @@ pub trait Harness: Send + Sync {
 
     async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
 
-    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>>;
+    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread>;
 
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
@@ -600,12 +606,8 @@ mod tests {
             Ok(())
         }
 
-        async fn load_thread(
-            &self,
-            _working_dir: &Path,
-            _thread_id: &str,
-        ) -> Result<Vec<ThreadMessage>> {
-            Ok(Vec::new())
+        async fn load_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<LoadedThread> {
+            Ok(LoadedThread::default())
         }
 
         async fn open_session(

@@ -85,6 +85,7 @@ impl ToolCallState {
 pub(crate) struct UpdateReducer {
     run_id: Option<u64>,
     tool_calls: HashMap<ToolCallId, ToolCallState>,
+    pub(crate) context_usage: Option<ContextUsage>,
     next_user_id: u64,
     next_assistant_id: u64,
     open_user_id: Option<TranscriptMessageId>,
@@ -206,6 +207,16 @@ impl UpdateReducer {
                 self.open_assistant_id = None;
                 self.upsert_tool_call_update(update)
                     .replay_messages(messages);
+            }
+            SessionUpdate::UsageUpdate(usage) => {
+                self.context_usage = Some(ContextUsage {
+                    used: usage.used,
+                    size: usage.size,
+                    cost: usage.cost.map(|cost| ContextCost {
+                        amount: cost.amount,
+                        currency: cost.currency,
+                    }),
+                });
             }
             _ => {}
         }
