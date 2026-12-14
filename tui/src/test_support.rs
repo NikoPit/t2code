@@ -33,7 +33,7 @@ pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
             AgentActivityKind::FileChange { change } => &change.path,
             AgentActivityKind::ToolCall { name, .. } => name,
             AgentActivityKind::McpCall { tool, .. } => tool,
-            AgentActivityKind::ContextCompaction { .. } => "Context compacted.",
+            AgentActivityKind::ContextCompaction { .. } => "Context compacted",
         },
     }
 }
