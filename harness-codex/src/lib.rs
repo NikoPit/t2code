@@ -14,7 +14,7 @@ t2code_harness_acp::define_acp_harness! {
 mod tests {
     use std::path::Path;
 
-    use t2code_harness::{Harness, ModelSettings, PromptInput};
+    use t2code_harness::{Harness, HarnessError, ModelSettings, PromptInput};
     use t2code_harness_acp::AcpHarness;
 
     use super::*;
@@ -48,6 +48,22 @@ mod tests {
             std::iter::empty::<&str>(),
         );
         assert!(!missing.is_installed());
+    }
+
+    #[tokio::test]
+    async fn delegates_fork_thread_to_inner_acp_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = CodexHarness::with_command(
+            dir.path().join("missing-codex-acp"),
+            std::iter::empty::<&str>(),
+        );
+
+        let error = missing
+            .fork_thread(dir.path(), "session-1")
+            .await
+            .unwrap_err();
+
+        assert!(HarnessError::is_not_installed(&error));
     }
 
     #[test]
