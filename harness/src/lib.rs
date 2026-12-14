@@ -1,9 +1,15 @@
+mod elicitation;
 mod error;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
 
+pub use elicitation::{
+    ElicitationAction, ElicitationCustomAnswer, ElicitationField, ElicitationFieldKind,
+    ElicitationForm, ElicitationMode, ElicitationOption, ElicitationRequest, ElicitationResponse,
+    ElicitationStringFormat, ElicitationUrl, ElicitationValue,
+};
 pub use error::HarnessError;
 
 use std::{
@@ -167,7 +173,21 @@ pub enum AgentActivityKind {
     FileChange {
         change: FileChange,
     },
-    // Named calls represent built-in tools such as Claude Code's Edit or Pi's read.
+    Search {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+    Read {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+    Fetch {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
     #[allow(dead_code)]
     ToolCall {
         name: String,
@@ -233,6 +253,7 @@ pub enum AgentStatus {
     Working,
     RunningInBackground,
     WaitingForApproval,
+    WaitingForInput,
     Cancelling,
     Custom { text: String, show_spinner: bool },
 }
@@ -244,6 +265,7 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::RunningInBackground => "Running in background",
             Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForInput => "Waiting for input",
             Self::Cancelling => "Cancelling",
             Self::Custom { text, .. } => text,
         }
@@ -252,7 +274,7 @@ impl AgentStatus {
     pub fn show_spinner(&self) -> bool {
         match self {
             Self::Starting | Self::Working | Self::RunningInBackground | Self::Cancelling => true,
-            Self::WaitingForApproval => false,
+            Self::WaitingForApproval | Self::WaitingForInput => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
     }
@@ -270,6 +292,10 @@ pub enum RunEvent {
     /// Complete assistant text for an item, replacing any streamed text for that item.
     AssistantMessage {
         item_id: TranscriptMessageId,
+        text: String,
+    },
+    /// A user message to append without sending another prompt.
+    UserMessage {
         text: String,
     },
     Activity {
@@ -295,6 +321,10 @@ pub enum RunEvent {
     ApprovalResolved {
         id: String,
     },
+    ElicitationRequired(ElicitationRequest),
+    ElicitationResolved {
+        id: String,
+    },
     Finished(RunOutcome),
 }
 
@@ -315,6 +345,7 @@ pub enum SessionCommand {
     },
     FollowUp(FollowUpRequest),
     Approval(ApprovalResponse),
+    Elicitation(ElicitationResponse),
     CancelTurn,
     Close {
         done: oneshot::Sender<()>,
@@ -362,6 +393,13 @@ impl SessionHandle {
         self.events.recv().await
     }
 
+    pub fn poll_next_event(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<RunEvent>> {
+        self.events.poll_recv(context)
+    }
+
     /// Sends a prompt turn to this session and waits for the backend to accept it.
     pub async fn send_prompt(&self, input: PromptInput) -> Result<()> {
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -401,6 +439,16 @@ impl SessionHandle {
     pub async fn respond(&self, id: String, decision: ApprovalDecision) -> Result<()> {
         self.commands
             .send(SessionCommand::Approval(ApprovalResponse { id, decision }))
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))
+    }
+
+    /// Responds to a structured request from the backend.
+    pub async fn respond_elicitation(&self, id: String, action: ElicitationAction) -> Result<()> {
+        self.commands
+            .send(SessionCommand::Elicitation(ElicitationResponse {
+                id,
+                action,
+            }))
             .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 

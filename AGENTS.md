@@ -13,3 +13,8 @@ A PR should contain:
 | --- | --- |
 | [README.md](README.md) | Project overview, basic information, and getting started. Do not document specific feature behavior. |
 | [docs/configuration.md](docs/configuration.md) | Configuration options only. Do not document specific feature behavior. |
+
+# TUI design
+
+- Do not show hints for obvious controls, such as using the up and down keys to move through a list or pressing Esc to exit.
+- Do not add a title to a window when its purpose is clear from its content.

@@ -15,11 +15,17 @@ use unicode_width::UnicodeWidthStr;
 mod activity;
 mod approval;
 mod commands;
+mod elicitation;
 mod input;
+pub(crate) use input::image_preview;
 
 use self::activity::render_activity;
 use self::approval::ApprovalPrompt;
+use self::elicitation::{
+    ELICITATION_MARKER_COLOR, ElicitationCommand, ElicitationPrompt, ElicitationState,
+};
 use self::input::prompt_editor;
+pub(super) use self::input::{ClipboardImageLoader, load_clipboard_image};
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
 pub(super) struct ConversationLocation<'a> {
@@ -35,6 +41,9 @@ pub(super) struct PendingImage {
 
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
+    prompt_history: Vec<String>,
+    prompt_history_index: Option<usize>,
+    prompt_history_draft: Option<String>,
     input_area: Option<Rect>,
     pub(super) pending_images: Vec<PendingImage>,
     pub(super) sent_image_previews: HashMap<SessionId, HashMap<TranscriptMessageId, Vec<Protocol>>>,
@@ -47,6 +56,7 @@ pub(super) struct ConversationView {
     hover_position: Option<(u16, u16)>,
     working_dir: std::path::PathBuf,
     pub(super) command_suggestion_selected: usize,
+    elicitation: Option<ElicitationState>,
 }
 
 #[derive(Clone)]
@@ -83,6 +93,9 @@ impl Default for ConversationView {
     fn default() -> Self {
         Self {
             input: prompt_editor(),
+            prompt_history: Vec::new(),
+            prompt_history_index: None,
+            prompt_history_draft: None,
             input_area: None,
             pending_images: Vec::new(),
             sent_image_previews: HashMap::new(),
@@ -95,11 +108,38 @@ impl Default for ConversationView {
             hover_position: None,
             working_dir: std::path::PathBuf::from("."),
             command_suggestion_selected: 0,
+            elicitation: None,
         }
     }
 }
 
 impl ConversationView {
+    pub(super) fn restore_draft(&mut self, draft: &str) {
+        self.input = prompt_editor();
+        self.input.insert_str(draft);
+    }
+
+    fn sync_elicitation(
+        &mut self,
+        request: Option<&t2code_harness::ElicitationRequest>,
+    ) -> Option<&mut ElicitationState> {
+        match request {
+            Some(request) => {
+                if !self
+                    .elicitation
+                    .as_ref()
+                    .is_some_and(|state| state.matches(request))
+                {
+                    self.elicitation = Some(ElicitationState::for_request(request));
+                }
+                self.elicitation.as_mut()
+            }
+            None => {
+                self.elicitation = None;
+                None
+            }
+        }
+    }
     fn image_preview_height(&self) -> u16 {
         self.pending_images
             .iter()
@@ -130,6 +170,15 @@ impl ConversationView {
             .approvals
             .front()
             .map(|request| ApprovalPrompt::new(&request.description, frame.area().width));
+        let request = conversation.elicitations.front();
+        let frame_width = frame.area().width;
+        let state = self.sync_elicitation(request);
+        let elicitation = match (approval.as_ref(), request, state) {
+            (None, Some(request), Some(state)) => {
+                Some(ElicitationPrompt::new(request, state, frame_width))
+            }
+            _ => None,
+        };
         let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let command_input = self.input.lines().join("\n");
@@ -142,6 +191,8 @@ impl ConversationView {
             .saturating_sub(pending_height + footer_height + 1);
         let composer_height = if let Some(approval) = &approval {
             approval.height().min(max_composer_height)
+        } else if let Some(elicitation) = &elicitation {
+            elicitation.height().min(max_composer_height)
         } else {
             let input_width = frame.area().width.saturating_sub(2);
             let input_height = wrapped_input_line_count(self.input.lines(), input_width)
@@ -182,6 +233,18 @@ impl ConversationView {
                         .saturating_sub(areas[2].bottom().saturating_sub(1)),
                 ),
                 Color::Yellow,
+            );
+        } else if let Some(elicitation) = &elicitation {
+            elicitation.draw(frame, areas[2]);
+            let marker_y = areas[2].bottom().saturating_sub(1);
+            footer_marker = (
+                Rect::new(
+                    areas[2].x,
+                    marker_y,
+                    2.min(areas[2].width),
+                    areas[3].bottom().saturating_sub(marker_y),
+                ),
+                ELICITATION_MARKER_COLOR,
             );
         } else {
             let visible_suggestions = suggestion_height.min(areas[2].height.saturating_sub(2));
@@ -930,7 +993,7 @@ fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let marker = if text_width == 1 { "›" } else { "› " };
+        let marker = if text_width == 1 { "▎" } else { "▎ " };
         let marker_width = UnicodeWidthStr::width(marker) as u16;
         let text = truncate_with_ellipsis(&preview, text_width.saturating_sub(marker_width));
         let style = if follow_up.error.is_some() {
@@ -1030,6 +1093,18 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
+    #[tokio::test]
+    async fn deleting_after_confirmation_uses_replacement_thread_id() {
+        let mut ui = conversation_ui();
+        let harness = TestHarness::default();
+        ui.show_threads();
+        dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
+        apply_run_event(&mut ui, RunEvent::ThreadIdChanged("replacement".into()));
+        dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
+        assert_eq!(harness.deleted_threads.lock().unwrap()[0].1, "replacement");
+        assert!(ui.app.threads().items().is_empty());
+    }
+
     #[test]
     fn saved_user_images_render_above_their_message_after_reopening() {
         use ratatui_image::picker::{Picker, ProtocolType};
@@ -1089,6 +1164,96 @@ mod tests {
             + 2;
         assert_eq!(message_y - image_y, image_height - 1);
         assert_eq!(buffer[(0, image_y)].symbol(), "▎");
+    }
+
+    #[tokio::test]
+    async fn text_paste_preserves_multiline_text_without_reading_the_clipboard() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.clipboard_image_loader = |_| panic!("text paste must not read the image clipboard");
+        ui.conversation.input.insert_str("draft ");
+
+        dispatch(&mut ui, Event::Paste("first\nsecond".to_owned()), &harness).await;
+
+        assert_eq!(ui.conversation.input.lines(), &["draft first", "second"]);
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_paste_and_image_shortcut_report_missing_images_without_changing_the_draft() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.conversation.input.insert_str("draft");
+
+        for event in [
+            Event::Paste(String::new()),
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        ] {
+            dispatch(&mut ui, event, &harness).await;
+
+            assert_eq!(ui.conversation.input.lines(), &["draft"]);
+            assert!(ui.conversation.pending_images.is_empty());
+            assert_eq!(ui.toasts.items().len(), 1);
+            assert_eq!(
+                ui.toasts.items()[0].message,
+                "Image paste failed: test clipboard has no image"
+            );
+            ui.toasts.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn paste_events_and_shortcuts_add_images_with_previews() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.image_picker = Some(ratatui_image::picker::Picker::halfblocks());
+        ui.clipboard_image_loader = |picker| {
+            let rgba = image::RgbaImage::from_pixel(10, 10, image::Rgba([255, 0, 0, 255]));
+            Ok(input::prepare_image(rgba, picker.as_ref()).unwrap())
+        };
+
+        ui.conversation.input.insert_str("describe this");
+        for (index, event) in [
+            Event::Paste(String::new()),
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            dispatch(&mut ui, event, &harness).await;
+
+            assert_eq!(ui.conversation.input.lines(), &["describe this"]);
+            assert_eq!(ui.conversation.pending_images.len(), index + 1);
+            let pending = ui.conversation.pending_images.last().unwrap();
+            assert_eq!(pending.image.mime_type, "image/png");
+            assert!(pending.preview.is_some());
+            assert!(ui.toasts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn approvals_block_clipboard_access_for_paste_events_and_shortcuts() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.clipboard_image_loader = |_| panic!("approval must block clipboard access");
+        ui.conversation.input.insert_str("draft");
+        ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval".to_owned(),
+            description: "cargo test".to_owned(),
+        })));
+
+        for event in [
+            Event::Paste("ignored".to_owned()),
+            Event::Paste(String::new()),
+            Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        ] {
+            dispatch(&mut ui, event, &harness).await;
+        }
+
+        assert_eq!(ui.conversation.input.lines(), &["draft"]);
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
     }
 
     #[tokio::test]
@@ -1445,17 +1610,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn up_and_down_scroll_history_only_when_the_prompt_is_empty() {
+    async fn up_and_down_scroll_the_transcript_when_there_are_no_prompts_to_recall() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "user-1".into(),
-                content: TranscriptContent::User {
-                    text: "previous prompt".to_owned(),
-                    images: Vec::new(),
+                id: "system-1".into(),
+                content: TranscriptContent::System {
+                    text: "thread opened".to_owned(),
                 },
             });
 
@@ -1474,7 +1638,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn up_moves_within_a_multiline_draft_without_scrolling_history() {
+    async fn up_and_down_recall_prompts_after_reopening_and_restore_the_draft() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+
+        ui.conversation.input.insert_str("first prompt");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        apply_run_event(&mut ui, RunEvent::Finished(RunOutcome::Succeeded));
+
+        ui.conversation.input.insert_str("second prompt");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        ui.open_conversation();
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+
+        ui.conversation.input.insert_str("unfinished draft");
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["first prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["unfinished draft"]);
+        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(
+            &*harness.started_prompts.lock().unwrap(),
+            &["first prompt", "second prompt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn up_moves_to_the_top_of_a_multiline_draft_before_recalling_history() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app)
@@ -1498,6 +1699,15 @@ mod tests {
             &["draft line one", "draft line two"]
         );
         assert_eq!(ui.conversation.input.cursor().0, 0);
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["previous prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(
+            ui.conversation.input.lines(),
+            &["draft line one", "draft line two"]
+        );
         assert_eq!(ui.conversation.history_scroll, 0);
     }
 
@@ -1998,6 +2208,44 @@ mod tests {
     }
 
     #[test]
+    fn elicitation_marker_stays_blue_through_the_footer() {
+        use t2code_harness::{ElicitationForm, ElicitationMode, ElicitationRequest};
+
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::ElicitationRequired(ElicitationRequest {
+                id: "elicitation-1".to_owned(),
+                blocks_turn: true,
+                message: "Continue?".to_owned(),
+                mode: ElicitationMode::Form(ElicitationForm {
+                    custom_answers: Default::default(),
+                    title: None,
+                    description: None,
+                    fields: Vec::new(),
+                }),
+            }),
+        );
+        let height = 12;
+        let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        let prompt_y = (0..height)
+            .find(|&y| {
+                (0..40)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("Continue?")
+            })
+            .expect("elicitation prompt is visible");
+        for y in prompt_y..height {
+            assert_eq!(buffer[(0, y)].symbol(), "▎");
+            assert_eq!(buffer[(0, y)].fg, Color::Blue);
+        }
+    }
+
+    #[test]
     fn approval_details_wrap_and_grow_while_choices_remain_visible() {
         let mut ui = conversation_ui();
         apply_run_event(
@@ -2365,7 +2613,7 @@ mod tests {
         );
         assert_eq!(lines.len(), 1);
         let row = lines[0].to_string();
-        assert!(row.starts_with("› please check this"));
+        assert!(row.starts_with("▎ please check this"));
         assert!(row.ends_with("(Follow-up)"));
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
         apply_run_event(
@@ -2428,7 +2676,7 @@ mod tests {
         );
         assert_eq!(lines.len(), 2);
         let row = lines[0].to_string();
-        assert!(row.starts_with("› please check this"));
+        assert!(row.starts_with("▎ please check this"));
         assert!(row.ends_with("(Send failed)"));
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
         assert_eq!(lines[1].to_string(), "  turn already completed");
@@ -2437,13 +2685,17 @@ mod tests {
     #[test]
     fn rejected_follow_up_returns_to_an_empty_composer() {
         let mut ui = conversation_ui();
+        let image = PromptImage {
+            mime_type: "image/png".to_owned(),
+            data: vec![1, 2, 3].into(),
+        };
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .pending_follow_ups
             .push(PendingFollowUp {
                 id: "follow-up-1".to_owned(),
                 text: "please check this".to_owned(),
-                images: Vec::new(),
+                images: vec![image.clone()],
                 error: None,
             });
 
@@ -2456,6 +2708,8 @@ mod tests {
         );
 
         assert_eq!(ui.conversation.input.lines(), &["please check this"]);
+        assert_eq!(ui.conversation.pending_images.len(), 1);
+        assert_eq!(ui.conversation.pending_images[0].image, image);
         assert!(
             ui.app
                 .conversation()

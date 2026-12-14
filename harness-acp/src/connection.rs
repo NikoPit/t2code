@@ -14,7 +14,8 @@ use agent_client_protocol::{
         ConnectionTo,
         schema::{
             ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest,
-            CompactionCapabilities, Implementation, InitializeRequest, InitializeResponse,
+            CompactionCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
+            ElicitationUrlCapabilities, Implementation, InitializeRequest, InitializeResponse,
             NoticeCapabilities, SessionId,
         },
     },
@@ -46,34 +47,7 @@ pub(crate) fn is_command_installed(command: &Path) -> bool {
 }
 
 pub(crate) fn command_exists_in_path(command: &Path, path_var: Option<&OsStr>) -> bool {
-    if command.as_os_str().is_empty() {
-        return false;
-    }
-    if command.components().count() > 1 {
-        return is_executable_file(command);
-    }
-    let Some(path_var) = path_var else {
-        return false;
-    };
-    std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join(command)))
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    which::which_in(command, path_var, Path::new(".")).is_ok()
 }
 
 pub(crate) fn resolve_cwd(working_dir: &Path) -> Result<PathBuf> {
@@ -89,11 +63,17 @@ pub(crate) fn initialize_request() -> InitializeRequest {
     InitializeRequest::new(ProtocolVersion::V1)
         .client_info(Implementation::new("t2code", env!("CARGO_PKG_VERSION")).title("t2code"))
         .client_capabilities(
-            ClientCapabilities::new().session(
-                ClientSessionCapabilities::new()
-                    .notices(NoticeCapabilities::new())
-                    .compaction(CompactionCapabilities::new()),
-            ),
+            ClientCapabilities::new()
+                .session(
+                    ClientSessionCapabilities::new()
+                        .notices(NoticeCapabilities::new())
+                        .compaction(CompactionCapabilities::new()),
+                )
+                .elicitation(
+                    ElicitationCapabilities::new()
+                        .form(ElicitationFormCapabilities::new())
+                        .url(ElicitationUrlCapabilities::new()),
+                ),
         )
 }
 
@@ -179,7 +159,9 @@ mod tests {
     #[test]
     fn detects_commands_by_path_and_in_path_env() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("fake-agent");
+        let bin = dir
+            .path()
+            .join(format!("fake-agent{}", std::env::consts::EXE_SUFFIX));
         create_executable(&bin);
 
         let non_exec = dir.path().join("plain-file");
