@@ -795,20 +795,7 @@ impl ModelPickerView {
             );
         }
         if show_search {
-            let query = format!("/{}", self.search().query);
-            let offset = query
-                .width()
-                .saturating_sub(areas[2].width.saturating_sub(1) as usize)
-                .min(u16::MAX as usize) as u16;
-            frame.render_widget(Paragraph::new(query.as_str()).scroll((0, offset)), areas[2]);
-            if areas[2].width > 0 && areas[2].height > 0 {
-                let cursor = query
-                    .width()
-                    .saturating_sub(offset as usize)
-                    .min(areas[2].width.saturating_sub(1) as usize)
-                    as u16;
-                frame.set_cursor_position((areas[2].x + cursor, areas[2].y));
-            }
+            super::draw_search_prompt(frame, areas[2], &self.search().query);
         }
         if self.loading {
             frame.render_widget(Paragraph::new("Loading models..."), areas[0]);

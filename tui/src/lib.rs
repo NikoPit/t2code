@@ -167,6 +167,10 @@ impl Tui {
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> ControlFlow<()> {
         self.reset_quit_on_input(&event);
+        if self.screen == Screen::Threads && self.threads.is_searching() {
+            self.handle_threads_event(event, harnesses).await;
+            return ControlFlow::Continue(());
+        }
         if let Event::Key(key) = &event {
             let picker_navigation = self.threads.models.is_open()
                 && key.kind == KeyEventKind::Repeat
