@@ -1,5 +1,7 @@
 //! Hermes Agent harness implemented as a thin wrapper over `t2code-harness-acp`.
 
+use t2code_harness::{CompactContext, PromptInput, SessionHandle};
+
 t2code_harness_acp::define_acp_harness! {
     /// Hermes Agent exposed through its Agent Client Protocol (ACP) adapter (`hermes acp`).
     pub struct HermesHarness {
@@ -7,7 +9,21 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Hermes",
         default_command: "hermes",
         default_args: ["acp"],
+        compact_action: compact_hermes,
     }
+}
+
+async fn compact_hermes(
+    session: &SessionHandle,
+    context: CompactContext<'_>,
+) -> anyhow::Result<()> {
+    session
+        .send_prompt(PromptInput {
+            prompt: "/compress".to_owned(),
+            images: Vec::new(),
+            model_settings: context.model_settings.clone(),
+        })
+        .await
 }
 
 #[cfg(test)]

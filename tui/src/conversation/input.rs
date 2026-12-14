@@ -403,9 +403,24 @@ impl Tui {
                         },
                     );
                     self.conversation.clear_prompt();
+                    return;
+                }
+                super::commands::Command::Compact => {
+                    match self.app.compact_thread(harnesses).await {
+                        Ok(submission) => {
+                            if submission.entry_id().is_some() {
+                                self.conversation.invalidate_transcript_cache();
+                            }
+                            self.conversation.clear_prompt();
+                        }
+                        Err(error) => {
+                            self.toasts.error(format!("{error:#}"));
+                            self.conversation.clear_prompt();
+                        }
+                    }
+                    return;
                 }
             }
-            return;
         }
         let pending_images = std::mem::take(&mut self.conversation.pending_images);
         let images = pending_images

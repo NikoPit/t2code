@@ -160,6 +160,34 @@ impl App {
         Ok(submission)
     }
 
+    /// Runs the focused thread's harness-specific manual compaction action.
+    pub async fn compact_thread(
+        &mut self,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) -> anyhow::Result<PromptSubmission> {
+        let Some(session) = self.conversation.focused_session() else {
+            return Ok(PromptSubmission::Ignored);
+        };
+        let thread = session
+            .current_thread
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("The focused conversation has no active thread"))?;
+        let working_dir = thread
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| self.working_dir.clone());
+        let harness = harnesses.resolve_harness(Some(&thread.harness_id))?;
+        let session = self
+            .conversation
+            .focused_session_mut()
+            .expect("focused session remains available");
+        let submission = session.submit_compaction(working_dir, harness).await?;
+        if submission.entry_id().is_some() {
+            self.threads.record_activity(session);
+        }
+        Ok(submission)
+    }
+
     pub async fn respond_to_approval(
         &mut self,
         id: String,

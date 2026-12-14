@@ -1,27 +1,31 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Command {
     Model,
+    Compact,
 }
 
 impl Command {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Model => "/model",
+            Self::Compact => "/compact",
         }
     }
 
     fn description(self) -> &'static str {
         match self {
             Self::Model => "Select model and reasoning effort",
+            Self::Compact => "Compact the current conversation",
         }
     }
 }
 
-const COMMANDS: [Command; 1] = [Command::Model];
+const COMMANDS: [Command; 2] = [Command::Model, Command::Compact];
 
 pub(super) fn parse(input: &str) -> Option<Command> {
     match input.trim() {
         "/model" => Some(Command::Model),
+        "/compact" => Some(Command::Compact),
         _ => None,
     }
 }

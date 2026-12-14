@@ -15,6 +15,7 @@ macro_rules! define_acp_harness {
             display_name: $display_name:expr,
             default_command: $default_command:expr,
             default_args: [$($default_arg:expr),* $(,)?]
+            $(, compact_action: $compact_action:path)?
             $(, delete_fallback: $delete_fallback:path)? $(,)?
         }
     ) => {
@@ -65,6 +66,7 @@ macro_rules! define_acp_harness {
             pub fn acp(&self) -> &$crate::AcpHarness {
                 &self.inner
             }
+
         }
 
         #[$crate::__private::async_trait::async_trait]
@@ -75,6 +77,19 @@ macro_rules! define_acp_harness {
 
             fn display_name(&self) -> &'static str {
                 self.inner.display_name()
+            }
+
+            #[allow(unreachable_code)]
+            async fn compact(
+                &self,
+                session: &$crate::__private::t2code_harness::SessionHandle,
+                context: $crate::__private::t2code_harness::CompactContext<'_>,
+            ) -> $crate::__private::anyhow::Result<()> {
+                $(return $compact_action(session, context).await;)?
+                $crate::__private::anyhow::bail!(
+                    "{} does not support conversation compaction",
+                    self.display_name()
+                )
             }
 
             fn is_installed(&self) -> bool {

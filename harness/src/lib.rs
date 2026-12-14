@@ -22,6 +22,17 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Context available to a harness-specific manual compaction action.
+#[derive(Clone, Copy)]
+pub struct CompactContext<'a> {
+    /// Working directory associated with the thread.
+    pub working_dir: &'a Path,
+    /// Agent's thread identifier.
+    pub thread_id: &'a str,
+    /// Model settings selected for the thread.
+    pub model_settings: &'a ModelSettings,
+}
+
 #[derive(Debug, Clone)]
 pub struct PromptInput {
     pub prompt: String,
@@ -425,6 +436,14 @@ pub trait Harness: Send + Sync {
 
     fn display_name(&self) -> &'static str {
         self.id()
+    }
+
+    /// Runs this harness's manual compaction implementation for an open session.
+    async fn compact(&self, _session: &SessionHandle, _context: CompactContext<'_>) -> Result<()> {
+        anyhow::bail!(
+            "{} does not support conversation compaction",
+            self.display_name()
+        )
     }
 
     /// Returns whether the harness backend is installed and available on this machine.

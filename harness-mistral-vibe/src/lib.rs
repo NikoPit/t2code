@@ -1,5 +1,7 @@
 //! Mistral Vibe harness implemented as a thin wrapper over `t2code-harness-acp`.
 
+use t2code_harness::{CompactContext, PromptInput, SessionHandle};
+
 t2code_harness_acp::define_acp_harness! {
     /// Mistral Vibe exposed through its Agent Client Protocol (ACP) adapter (`vibe-acp`).
     pub struct MistralVibeHarness {
@@ -7,7 +9,21 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Mistral Vibe",
         default_command: "vibe-acp",
         default_args: [],
+        compact_action: compact_mistral_vibe,
     }
+}
+
+async fn compact_mistral_vibe(
+    session: &SessionHandle,
+    context: CompactContext<'_>,
+) -> anyhow::Result<()> {
+    session
+        .send_prompt(PromptInput {
+            prompt: "/compact".to_owned(),
+            images: Vec::new(),
+            model_settings: context.model_settings.clone(),
+        })
+        .await
 }
 
 #[cfg(test)]

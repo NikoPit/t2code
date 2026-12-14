@@ -2615,6 +2615,7 @@ dependencies = [
 name = "t2code-harness-claude-code"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "t2code-harness",
  "t2code-harness-acp",
  "tempfile",
@@ -2625,6 +2626,7 @@ dependencies = [
 name = "t2code-harness-codex"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "t2code-harness",
  "t2code-harness-acp",
  "tempfile",
@@ -2645,6 +2647,7 @@ dependencies = [
 name = "t2code-harness-hermes"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "t2code-harness",
  "t2code-harness-acp",
  "tempfile",
@@ -2655,6 +2658,7 @@ dependencies = [
 name = "t2code-harness-mistral-vibe"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "t2code-harness",
  "t2code-harness-acp",
  "tempfile",

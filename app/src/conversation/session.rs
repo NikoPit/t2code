@@ -4,9 +4,9 @@ use std::{
 };
 
 use t2code_harness::{
-    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread,
-    ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessage,
-    ThreadMessageContent,
+    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, CompactContext, Harness,
+    HarnessThread, ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
+    ThreadMessage, ThreadMessageContent,
 };
 
 use super::{
@@ -482,6 +482,81 @@ impl ThreadSession {
 
         let start_result = match harness.open_session(&working_dir, &thread_id).await {
             Ok(session) => match session.send_prompt(input).await {
+                Ok(()) => Ok(session),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+
+        match start_result {
+            Ok(session) => {
+                self.session = SessionState::InTurn(session);
+                Ok(PromptSubmission::Sent { entry_id })
+            }
+            Err(error) => {
+                self.status = None;
+                self.push_local_entry(
+                    "local-error",
+                    TranscriptContent::Error {
+                        text: error.to_string(),
+                    },
+                );
+                Ok(PromptSubmission::SendFailed { entry_id })
+            }
+        }
+    }
+
+    pub(super) async fn submit_compaction(
+        &mut self,
+        working_dir: PathBuf,
+        harness: &dyn Harness,
+    ) -> anyhow::Result<PromptSubmission> {
+        if self.current_thread.is_none() {
+            return Ok(PromptSubmission::Ignored);
+        }
+        if self.has_active_turn() {
+            anyhow::bail!("Finish the active turn before compacting the conversation");
+        }
+        if !self.approvals.is_empty() {
+            anyhow::bail!("Resolve the pending approval first");
+        }
+
+        let thread_id = self
+            .current_thread
+            .as_ref()
+            .expect("checked above")
+            .id
+            .clone();
+        let model_settings = self.model_settings.clone();
+        let context = CompactContext {
+            working_dir: &working_dir,
+            thread_id: &thread_id,
+            model_settings: &model_settings,
+        };
+
+        self.approvals.clear();
+        self.status = Some(AgentStatus::Starting);
+        let entry_id = self.push_local_entry(
+            "local-user",
+            TranscriptContent::User {
+                text: "Compact conversation".to_owned(),
+                images: Vec::new(),
+            },
+        );
+        self.active_run_transcript_start = self.transcript.len();
+
+        if let Some(session) = self.session.handle() {
+            match harness.compact(session, context).await {
+                Ok(()) => {
+                    self.session.enter_turn();
+                    return Ok(PromptSubmission::Sent { entry_id });
+                }
+                Err(_) => self.session_closed(),
+            }
+        }
+
+        let start_result = match harness.open_session(&working_dir, &thread_id).await {
+            Ok(session) => match harness.compact(&session, context).await {
                 Ok(()) => Ok(session),
                 Err(error) => Err(error),
             },

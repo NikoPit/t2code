@@ -1,5 +1,7 @@
 //! Codex harness implemented as a thin wrapper over `t2code-harness-acp`.
 
+use t2code_harness::{CompactContext, PromptInput, SessionHandle};
+
 t2code_harness_acp::define_acp_harness! {
     /// Codex exposed through its Agent Client Protocol (ACP) adapter (`codex-acp`).
     pub struct CodexHarness {
@@ -7,7 +9,18 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Codex",
         default_command: "codex-acp",
         default_args: [],
+        compact_action: compact_codex,
     }
+}
+
+async fn compact_codex(session: &SessionHandle, context: CompactContext<'_>) -> anyhow::Result<()> {
+    session
+        .send_prompt(PromptInput {
+            prompt: "/compact".to_owned(),
+            images: Vec::new(),
+            model_settings: context.model_settings.clone(),
+        })
+        .await
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 //! Claude Code harness implemented as a thin wrapper over `t2code-harness-acp`.
 
+use t2code_harness::{CompactContext, PromptInput, SessionHandle};
+
 t2code_harness_acp::define_acp_harness! {
     /// Claude Code exposed through its Agent Client Protocol (ACP) adapter (`claude-agent-acp`).
     pub struct ClaudeCodeHarness {
@@ -7,7 +9,21 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Claude Code",
         default_command: "claude-agent-acp",
         default_args: [],
+        compact_action: compact_claude_code,
     }
+}
+
+async fn compact_claude_code(
+    session: &SessionHandle,
+    context: CompactContext<'_>,
+) -> anyhow::Result<()> {
+    session
+        .send_prompt(PromptInput {
+            prompt: "/compact".to_owned(),
+            images: Vec::new(),
+            model_settings: context.model_settings.clone(),
+        })
+        .await
 }
 
 #[cfg(test)]
