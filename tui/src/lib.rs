@@ -42,6 +42,29 @@ const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 const THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[cfg(not(test))]
+fn notify_for_run_event(event: Option<&RunEvent>) {
+    let notification = match event {
+        Some(RunEvent::Finished(_)) => Some(("Thread completed", "An agent thread has finished.")),
+        Some(RunEvent::ApprovalRequired(_)) => {
+            Some(("Approval needed", "An agent is waiting for approval."))
+        }
+        Some(RunEvent::ElicitationRequired(_)) => {
+            Some(("Input needed", "An agent is waiting for your input."))
+        }
+        _ => None,
+    };
+    if let Some((title, message)) = notification {
+        tokio::task::spawn_blocking(move || {
+            let _ = notify_rust::Notification::new()
+                .appname("t2code")
+                .summary(title)
+                .body(message)
+                .show();
+        });
+    }
+}
+
 pub(crate) fn spinner_glyph(frame: usize) -> &'static str {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     SPINNER[frame % SPINNER.len()]
@@ -240,6 +263,8 @@ impl Tui {
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
+        #[cfg(not(test))]
+        notify_for_run_event(update.event.as_ref());
         let mut selected_thread = (self.screen == Screen::Threads)
             .then(|| self.selected_thread().cloned())
             .flatten();

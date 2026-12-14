@@ -12,6 +12,7 @@ crossterm.workspace = true
 futures-util.workspace = true
 nucleo-matcher.workspace = true
 image.workspace = true
+notify-rust.workspace = true
 ratatui.workspace = true
 ratatui-textarea.workspace = true
 ratatui-image.workspace = true
