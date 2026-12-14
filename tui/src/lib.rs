@@ -35,6 +35,17 @@ const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 const THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[cfg(not(test))]
+fn send_system_notification(title: &'static str, message: &'static str) {
+    tokio::task::spawn_blocking(move || {
+        let _ = notify_rust::Notification::new()
+            .appname("t2code")
+            .summary(title)
+            .body(message)
+            .show();
+    });
+}
+
 pub(crate) fn spinner_glyph(frame: usize) -> &'static str {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     SPINNER[frame % SPINNER.len()]
@@ -210,28 +221,17 @@ impl Tui {
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
         #[cfg(not(test))]
-        if let Some(event) = &update.event {
-            let notification = match event {
-                RunEvent::Finished(_) => {
-                    Some(("Thread completed", "An agent thread has finished."))
-                }
-                RunEvent::ApprovalRequired(_) => {
-                    Some(("Approval needed", "An agent is waiting for approval."))
-                }
-                RunEvent::Status(t2code_harness::AgentStatus::WaitingForInput) => {
-                    Some(("Input needed", "An agent is waiting for your input."))
-                }
-                _ => None,
-            };
-            if let Some((title, message)) = notification {
-                tokio::task::spawn_blocking(move || {
-                    let _ = notify_rust::Notification::new()
-                        .appname("t2code")
-                        .summary(title)
-                        .body(message)
-                        .show();
-                });
+        match &update.event {
+            Some(RunEvent::Finished(_)) => {
+                send_system_notification("Thread completed", "An agent thread has finished.");
             }
+            Some(RunEvent::ApprovalRequired(_)) => {
+                send_system_notification("Approval needed", "An agent is waiting for approval.");
+            }
+            Some(RunEvent::Status(t2code_harness::AgentStatus::WaitingForInput)) => {
+                send_system_notification("Input needed", "An agent is waiting for your input.");
+            }
+            _ => {}
         }
         let mut selected_thread = (self.screen == Screen::Threads)
             .then(|| self.selected_thread().cloned())
