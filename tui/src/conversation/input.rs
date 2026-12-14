@@ -137,6 +137,12 @@ impl Tui {
             }
             return;
         }
+        if self.conversation.mcp_info_open {
+            if let Event::Key(key) = event {
+                self.handle_mcp_info_key(key);
+            }
+            return;
+        }
         match event {
             Event::Key(key) => self.handle_conversation_key(key, harnesses).await,
             Event::Mouse(mouse) => match mouse.kind {
@@ -179,6 +185,29 @@ impl Tui {
                     self.conversation.input.insert_str(text);
                     self.paste_image(false);
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mcp_info_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.conversation.close_mcp_info(),
+            KeyCode::Up => {
+                self.conversation.mcp_info_scroll =
+                    self.conversation.mcp_info_scroll.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                self.conversation.mcp_info_scroll =
+                    self.conversation.mcp_info_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                self.conversation.mcp_info_scroll =
+                    self.conversation.mcp_info_scroll.saturating_sub(5);
+            }
+            KeyCode::PageDown => {
+                self.conversation.mcp_info_scroll =
+                    self.conversation.mcp_info_scroll.saturating_add(5);
             }
             _ => {}
         }
@@ -404,6 +433,10 @@ impl Tui {
                     );
                     self.conversation.clear_prompt();
                 }
+                super::commands::Command::Mcp => {
+                    self.conversation.open_mcp_info();
+                    self.conversation.clear_prompt();
+                }
             }
             return;
         }
@@ -466,6 +499,16 @@ impl ConversationView {
         self.input_area = None;
         self.pending_images.clear();
         self.history_scroll = 0;
+    }
+
+    pub(super) fn open_mcp_info(&mut self) {
+        self.mcp_info_open = true;
+        self.mcp_info_scroll = 0;
+    }
+
+    pub(super) fn close_mcp_info(&mut self) {
+        self.mcp_info_open = false;
+        self.mcp_info_scroll = 0;
     }
 
     pub(crate) fn add_pasted_image(&mut self, image: PromptImage, preview: Option<Protocol>) {
