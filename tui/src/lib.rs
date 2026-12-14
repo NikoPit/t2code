@@ -1,7 +1,6 @@
 mod conversation;
 mod footer;
 mod markdown;
-mod notification;
 mod selection;
 mod threads;
 mod toast;
@@ -210,6 +209,7 @@ impl Tui {
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
+        #[cfg(not(test))]
         if let Some(event) = &update.event {
             let notification = match event {
                 RunEvent::Finished(_) => {
@@ -224,7 +224,13 @@ impl Tui {
                 _ => None,
             };
             if let Some((title, message)) = notification {
-                notification::send(title, message);
+                tokio::task::spawn_blocking(move || {
+                    let _ = notify_rust::Notification::new()
+                        .appname("t2code")
+                        .summary(title)
+                        .body(message)
+                        .show();
+                });
             }
         }
         let mut selected_thread = (self.screen == Screen::Threads)
