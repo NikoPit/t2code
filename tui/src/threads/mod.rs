@@ -269,19 +269,11 @@ impl ThreadListView {
             frame,
             area,
             0,
-            [
-                self.models.footer(
-                    app.new_thread_harness_id(),
-                    app.new_thread_settings(),
-                    harnesses,
-                ),
-                Line::from(vec![
-                    Span::styled("Search", label),
-                    Span::styled(" [", shortcut),
-                    Span::styled("/", shortcut_key),
-                    Span::styled("]", shortcut),
-                ]),
-            ],
+            [self.models.footer(
+                app.new_thread_harness_id(),
+                app.new_thread_settings(),
+                harnesses,
+            )],
             [
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
@@ -1135,7 +1127,7 @@ mod tests {
         threads[7].working_dir = Some(directory.path().join("elsewhere"));
         threads_mut(&mut ui.app).items = threads;
         let text = screen_text(&mut ui, 80, 12);
-        assert!(text.last().unwrap().contains("Search [/]"));
+        assert!(!text.last().unwrap().contains("Search [/]"));
         assert!(!text.iter().any(|line| line.contains("compiler fix")));
 
         dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
