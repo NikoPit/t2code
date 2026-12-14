@@ -512,6 +512,8 @@ impl ConversationView {
 }
 
 fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsage>) {
+    let accent = Color::Rgb(137, 180, 250);
+    let muted = Style::default().fg(Color::Rgb(147, 153, 178));
     let content_height = match usage {
         Some(usage) => 2 + u16::from(usage.cost.is_some()),
         None => 1,
@@ -521,7 +523,7 @@ fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsag
     frame.render_widget(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray)),
+            .border_style(Style::default().fg(Color::Rgb(88, 91, 112))),
         popup,
     );
 
@@ -531,7 +533,7 @@ fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsag
     });
     let Some(usage) = usage else {
         frame.render_widget(
-            Paragraph::new("No context usage reported yet").style(Style::default().fg(Color::Gray)),
+            Paragraph::new("No context usage reported yet").style(muted),
             content,
         );
         return;
@@ -551,19 +553,20 @@ fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsag
         ])
         .split(content);
     frame.render_widget(
-        Paragraph::new(format!(
-            "{} / {} tokens",
-            format_token_count(usage.used),
-            format_token_count(usage.size)
-        ))
-        .alignment(ratatui::layout::Alignment::Center)
-        .style(Style::default().fg(Color::White)),
+        Paragraph::new(Line::from(vec![
+            Span::styled(format_token_count(usage.used), Style::default().fg(accent)),
+            Span::styled(
+                format!(" / {} tokens", format_token_count(usage.size)),
+                muted,
+            ),
+        ]))
+        .alignment(ratatui::layout::Alignment::Center),
         rows[0],
     );
     frame.render_widget(
         Gauge::default()
             .ratio(percent)
-            .gauge_style(Style::default().fg(Color::Cyan).bg(Color::DarkGray)),
+            .gauge_style(Style::default().fg(accent).bg(Color::Rgb(49, 50, 68))),
         rows[1],
     );
     if let Some(cost) = &usage.cost {
@@ -571,14 +574,11 @@ fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsag
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(0), Constraint::Length(12)])
             .split(rows[2]);
-        frame.render_widget(
-            Paragraph::new("Session cost").style(Style::default().fg(Color::Gray)),
-            cost_row[0],
-        );
+        frame.render_widget(Paragraph::new("Session cost").style(muted), cost_row[0]);
         frame.render_widget(
             Paragraph::new(format_cost(cost))
                 .alignment(ratatui::layout::Alignment::Right)
-                .style(Style::default().fg(Color::White)),
+                .style(Style::default().fg(Color::Rgb(205, 214, 244))),
             cost_row[1],
         );
     }
