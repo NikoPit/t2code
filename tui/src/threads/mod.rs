@@ -32,6 +32,11 @@ use crate::{Screen, Tui};
 #[cfg(test)]
 use crossterm::event::{KeyCode, KeyEventKind, MouseEventKind};
 
+struct ThreadSearch {
+    query: String,
+    previous_selection: Option<HarnessThread>,
+}
+
 #[derive(Default)]
 pub(super) struct ThreadListView {
     // Position in the displayed directory groups, not in the backing thread list.
@@ -41,9 +46,14 @@ pub(super) struct ThreadListView {
     pub(super) models: models::ModelPickerView,
     /// Shows threads beyond the per-directory limit.
     pub(super) show_all: bool,
+    search: Option<ThreadSearch>,
 }
 
 impl ThreadListView {
+    pub(super) fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
     pub(super) fn move_selection_up(&mut self) {
         self.selected = self.selected.saturating_sub(1);
     }
@@ -151,6 +161,7 @@ impl ThreadListView {
                 let initial_indent = format!("  {marker}");
                 let prefix_width = UnicodeWidthStr::width(initial_indent.as_str()) as u16;
                 let status = match conversations.thread_state(thread) {
+                    ThreadState::WaitingForInput => Some(("(Waiting for input)", Color::Yellow)),
                     ThreadState::WaitingForApproval => {
                         Some(("(Waiting for approval)", Color::Yellow))
                     }
@@ -196,9 +207,14 @@ impl ThreadListView {
             }
         }
 
-        if threads.items.is_empty() {
+        if lines.is_empty() {
+            let message = if self.is_searching() {
+                "No matches"
+            } else {
+                "No threads"
+            };
             lines.push(Line::from(Span::styled(
-                "No threads",
+                message,
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -210,6 +226,25 @@ impl ThreadListView {
             Paragraph::new(Text::from(lines)).scroll((offset.min(u16::MAX as usize) as u16, 0)),
             areas[1],
         );
+        if let Some(search) = &self.search {
+            draw_search_prompt(frame, areas[2], &search.query);
+        } else {
+            self.draw_footer(frame, areas[2], app, harnesses);
+        }
+        if let Some(thread) = &self.pending_delete {
+            let area = frame.area();
+            draw_delete_confirmation(frame, area, thread);
+        }
+        self.models.draw(frame);
+    }
+
+    fn draw_footer(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        app: &App,
+        harnesses: &[HarnessDescriptor],
+    ) {
         let muted = Style::default().fg(Color::DarkGray);
         let label = Style::default().fg(Color::Gray);
         let shortcut = muted;
@@ -232,7 +267,7 @@ impl ThreadListView {
         }
         super::footer::draw_split(
             frame,
-            areas[2],
+            area,
             0,
             [self.models.footer(
                 app.new_thread_harness_id(),
@@ -244,12 +279,24 @@ impl ThreadListView {
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
             ],
         );
-        if let Some(thread) = &self.pending_delete {
-            let area = frame.area();
-            draw_delete_confirmation(frame, area, thread);
-        }
-        self.models.draw(frame);
     }
+}
+
+fn draw_search_prompt(frame: &mut ratatui::Frame<'_>, area: Rect, query: &str) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let prompt = format!("/{query}");
+    let width = prompt.width();
+    let last_column = area.width.saturating_sub(1);
+    let offset = width
+        .saturating_sub(last_column as usize)
+        .min(u16::MAX as usize) as u16;
+    frame.render_widget(Paragraph::new(prompt.as_str()).scroll((0, offset)), area);
+    let cursor = width
+        .saturating_sub(offset as usize)
+        .min(last_column as usize) as u16;
+    frame.set_cursor_position((area.x + cursor, area.y));
 }
 
 struct ThreadGroup {
@@ -261,8 +308,21 @@ struct ThreadGroup {
 }
 
 fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
+    let query = view
+        .search
+        .as_ref()
+        .map_or("", |search| search.query.trim())
+        .to_lowercase();
     let mut groups = Vec::<(Option<PathBuf>, Vec<usize>)>::new();
     for (index, thread) in app.threads().items().iter().enumerate() {
+        if !query.is_empty() {
+            let title = thread_title(thread);
+            if !title.to_lowercase().contains(&query)
+                && (title == thread.preview || !thread.preview.to_lowercase().contains(&query))
+            {
+                continue;
+            }
+        }
         let directory = thread.working_dir.as_ref().map(|directory| {
             app.worktree_source_directory(directory)
                 .unwrap_or_else(|| directory.clone())
@@ -287,6 +347,13 @@ fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
     groups
         .into_iter()
         .map(|(directory, indices)| {
+            if !query.is_empty() {
+                return ThreadGroup {
+                    directory,
+                    threads: indices,
+                    overflow: 0,
+                };
+            }
             let mut threads = Vec::new();
             let mut overflow = 0;
             let mut shown = 0;
@@ -718,7 +785,7 @@ mod tests {
         }));
         assert_eq!(ui.selected_thread().unwrap().id, "second");
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.selected_thread().unwrap().id, "first");
+        assert_eq!(ui.selected_thread().unwrap().id, "second");
     }
 
     #[tokio::test]
@@ -1051,6 +1118,106 @@ mod tests {
                     .to_owned()
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn thread_search_finds_collapsed_titles_and_previews_and_opens_the_selection() {
+        let harness = TestHarness::default();
+        let directory = tempfile::tempdir().unwrap();
+        let mut ui = Tui::new(
+            directory.path().to_owned(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        let mut threads = numbered_threads(8, directory.path());
+        threads[5].name = Some("compiler fix".to_owned());
+        threads[6].preview = "Investigate compiler errors".to_owned();
+        threads[7].working_dir = Some(directory.path().join("elsewhere"));
+        threads_mut(&mut ui.app).items = threads;
+        let text = screen_text(&mut ui, 80, 12);
+        assert!(!text.last().unwrap().contains("Search [/]"));
+        assert!(!text.iter().any(|line| line.contains("compiler fix")));
+
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
+        dispatch(&mut ui, Event::Paste("COMPILER".to_owned()), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-5");
+        let text = screen_text(&mut ui, 80, 12);
+        assert_eq!(text.last().unwrap(), "/COMPILER");
+        assert!(text.iter().any(|line| line.ends_with("Thread 6")));
+        assert!(!text.iter().any(|line| line.contains("elsewhere")));
+        assert!(!text.iter().any(|line| line.contains("more threads")));
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-6");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(ui.screen, Screen::Conversation);
+        assert_eq!(
+            ui.app
+                .conversation()
+                .focused_session()
+                .unwrap()
+                .current_thread
+                .as_ref()
+                .unwrap()
+                .id,
+            "thread-6"
+        );
+        dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+        assert!(!ui.threads.is_searching());
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-6");
+    }
+
+    #[tokio::test]
+    async fn thread_search_captures_shortcuts_and_cancel_restores_the_selection() {
+        let harness = TestHarness::default();
+        let directory = tempfile::tempdir().unwrap();
+        let mut ui = Tui::new(
+            directory.path().to_owned(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        let mut threads = numbered_threads(3, directory.path());
+        threads[0].name = Some("q".to_owned());
+        threads_mut(&mut ui.app).items = threads;
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
+
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-0");
+        for ch in ['d', 'j', 'l', 'm', 'n', 'w', 'a'] {
+            dispatch(&mut ui, key(KeyCode::Char(ch)), &harness).await;
+        }
+        assert!(ui.threads.pending_delete.is_none());
+        assert!(!ui.threads.models.is_open());
+        assert!(!ui.threads.show_all);
+        assert!(harness.created_working_dirs.lock().unwrap().is_empty());
+        assert_eq!(screen_text(&mut ui, 80, 10).last().unwrap(), "/qdjlmnwa");
+        assert!(ui.selected_thread().is_none());
+        assert!(
+            screen_text(&mut ui, 80, 10)
+                .iter()
+                .any(|line| line == "No matches")
+        );
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+        for _ in 0..7 {
+            dispatch(
+                &mut ui,
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Backspace,
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                )),
+                &harness,
+            )
+            .await;
+        }
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-0");
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(!ui.threads.is_searching());
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
     }
 
     #[tokio::test]

@@ -71,7 +71,22 @@ pub(super) fn render_activity(
             }
             return lines;
         }
-        AgentActivityKind::ToolCall {
+        AgentActivityKind::Search {
+            name,
+            input,
+            output,
+        }
+        | AgentActivityKind::Read {
+            name,
+            input,
+            output,
+        }
+        | AgentActivityKind::Fetch {
+            name,
+            input,
+            output,
+        }
+        | AgentActivityKind::ToolCall {
             name,
             input,
             output,
@@ -198,6 +213,26 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             },
             Some(ActivityStatus::Failed) => "Failed to edit",
             Some(ActivityStatus::Denied) => "Denied request to edit",
+        },
+        AgentActivityKind::Search { .. } => match activity.status {
+            None => "Search",
+            Some(ActivityStatus::Running) => "Searching",
+            Some(ActivityStatus::Completed) => "Searched",
+            Some(ActivityStatus::Failed) => "Failed to search",
+            Some(ActivityStatus::Denied) => "Denied request to search",
+        },
+        AgentActivityKind::Read { .. } => match activity.status {
+            None | Some(ActivityStatus::Completed) => "Read",
+            Some(ActivityStatus::Running) => "Reading",
+            Some(ActivityStatus::Failed) => "Failed to read",
+            Some(ActivityStatus::Denied) => "Denied request to read",
+        },
+        AgentActivityKind::Fetch { .. } => match activity.status {
+            None => "Fetch",
+            Some(ActivityStatus::Running) => "Fetching",
+            Some(ActivityStatus::Completed) => "Fetched",
+            Some(ActivityStatus::Failed) => "Failed to fetch",
+            Some(ActivityStatus::Denied) => "Denied request to fetch",
         },
         AgentActivityKind::ToolCall { .. } | AgentActivityKind::McpCall { .. } => {
             match activity.status {
