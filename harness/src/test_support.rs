@@ -22,7 +22,7 @@ pub struct TestHarness {
     pub started_settings: Arc<Mutex<Vec<ModelSettings>>>,
     pub model_catalog: Option<ModelCatalog>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
-    pub deleted_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+    pub archived_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
@@ -66,7 +66,7 @@ impl Harness for TestHarness {
         if let Some(gate) = &self.list_gate {
             gate.acquire().await?.forget();
         }
-        let deleted = self.deleted_threads.lock().unwrap();
+        let archived = self.archived_threads.lock().unwrap();
         let default_thread = || HarnessThread {
             harness_id: HarnessId::from(self.id()),
             ..test_thread()
@@ -83,7 +83,7 @@ impl Harness for TestHarness {
                 thread
             })
             .filter(|thread| {
-                !deleted.iter().any(|(working_dir, thread_id)| {
+                !archived.iter().any(|(working_dir, thread_id)| {
                     thread.id == *thread_id && thread.working_dir.as_ref() == Some(working_dir)
                 })
             })
@@ -134,8 +134,8 @@ impl Harness for TestHarness {
         Ok(thread)
     }
 
-    async fn delete_thread(&self, working_dir: &std::path::Path, thread_id: &str) -> Result<()> {
-        self.deleted_threads
+    async fn archive_thread(&self, working_dir: &std::path::Path, thread_id: &str) -> Result<()> {
+        self.archived_threads
             .lock()
             .unwrap()
             .push((working_dir.to_owned(), thread_id.to_owned()));

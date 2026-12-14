@@ -1340,13 +1340,13 @@ mod tests {
         let mut ui = ui_with_models(&harness).await;
         let previous = ui.app.new_thread_settings().clone();
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
-        for code in ['n', 'd', 'w'] {
+        for code in ['n', 'a', 'w'] {
             let event = key(KeyCode::Char(code));
             assert!(ui.thread_action_for_event(&event).is_none());
             dispatch(&mut ui, event, &harness).await;
         }
         assert!(harness.created_settings.lock().unwrap().is_empty());
-        assert!(ui.threads.pending_delete.is_none());
+        assert!(ui.threads.pending_archive.is_none());
         dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollDown), &harness).await;
         assert_eq!(ui.threads.selected, 0);
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;

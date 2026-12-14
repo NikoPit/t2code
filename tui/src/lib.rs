@@ -654,7 +654,7 @@ where
                     {
                         continue;
                     }
-                    if matches!(action, threads::ThreadAction::Delete(_)) {
+                    if matches!(action, threads::ThreadAction::Archive(_)) {
                         thread_load = None;
                     }
                     pending_action = ui.start_thread_action(action, harnesses).await;
