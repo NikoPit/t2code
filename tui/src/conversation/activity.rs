@@ -224,7 +224,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
         }
         AgentActivityKind::ContextCompaction { .. } => match activity.status {
             None | Some(ActivityStatus::Completed) => "Context compacted",
-            Some(ActivityStatus::Running) => "Compacting context",
+            Some(ActivityStatus::Running) => "Compacting",
             Some(ActivityStatus::Failed) => "Context compaction failed",
             Some(ActivityStatus::Denied) => "Context compaction denied",
             Some(ActivityStatus::Cancelled) => "Context compaction cancelled",
