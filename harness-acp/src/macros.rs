@@ -114,7 +114,12 @@ macro_rules! define_acp_harness {
                 working_dir: &::std::path::Path,
                 thread_id: &str,
             ) -> $crate::__private::anyhow::Result<()> {
-                self.inner.archive_thread(working_dir, thread_id).await
+                $crate::__private::t2code_harness::Harness::archive_thread(
+                    &self.inner,
+                    working_dir,
+                    thread_id,
+                )
+                .await
             }
 
             async fn load_thread(
