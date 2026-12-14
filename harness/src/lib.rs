@@ -228,6 +228,7 @@ pub enum AgentStatus {
     Working,
     RunningInBackground,
     WaitingForApproval,
+    WaitingForInput,
     Cancelling,
     Custom { text: String, show_spinner: bool },
 }
@@ -239,6 +240,7 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::RunningInBackground => "Running in background",
             Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForInput => "Waiting for input",
             Self::Cancelling => "Cancelling",
             Self::Custom { text, .. } => text,
         }
@@ -247,7 +249,7 @@ impl AgentStatus {
     pub fn show_spinner(&self) -> bool {
         match self {
             Self::Starting | Self::Working | Self::RunningInBackground | Self::Cancelling => true,
-            Self::WaitingForApproval => false,
+            Self::WaitingForApproval | Self::WaitingForInput => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
     }

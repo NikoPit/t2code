@@ -1,6 +1,7 @@
 mod conversation;
 mod footer;
 mod markdown;
+mod notification;
 mod selection;
 mod threads;
 mod toast;
@@ -209,6 +210,23 @@ impl Tui {
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
+        if let Some(event) = &update.event {
+            let notification = match event {
+                RunEvent::Finished(_) => {
+                    Some(("Thread completed", "An agent thread has finished."))
+                }
+                RunEvent::ApprovalRequired(_) => {
+                    Some(("Approval needed", "An agent is waiting for approval."))
+                }
+                RunEvent::Status(t2code_harness::AgentStatus::WaitingForInput) => {
+                    Some(("Input needed", "An agent is waiting for your input."))
+                }
+                _ => None,
+            };
+            if let Some((title, message)) = notification {
+                notification::send(title, message);
+            }
+        }
         let mut selected_thread = (self.screen == Screen::Threads)
             .then(|| self.selected_thread().cloned())
             .flatten();
