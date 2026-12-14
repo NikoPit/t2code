@@ -542,11 +542,6 @@ fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsag
     } else {
         (usage.used as f64 / usage.size as f64).clamp(0.0, 1.0)
     };
-    let percent_label = if usage.size == 0 {
-        "—".to_owned()
-    } else {
-        format!("{:.0}%", percent * 100.0)
-    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -555,24 +550,15 @@ fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsag
             Constraint::Length(u16::from(usage.cost.is_some())),
         ])
         .split(content);
-    let header = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(0), Constraint::Length(5)])
-        .split(rows[0]);
     frame.render_widget(
         Paragraph::new(format!(
             "{} / {} tokens",
             format_token_count(usage.used),
             format_token_count(usage.size)
         ))
+        .alignment(ratatui::layout::Alignment::Center)
         .style(Style::default().fg(Color::White)),
-        header[0],
-    );
-    frame.render_widget(
-        Paragraph::new(percent_label)
-            .alignment(ratatui::layout::Alignment::Right)
-            .style(Style::default().fg(Color::Gray)),
-        header[1],
+        rows[0],
     );
     frame.render_widget(
         Gauge::default()
