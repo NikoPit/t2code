@@ -385,12 +385,7 @@ impl ConversationView {
         let live_status_line = conversation
             .status
             .as_ref()
-            .filter(|status| {
-                !matches!(
-                    status,
-                    AgentStatus::WaitingForApproval | AgentStatus::WaitingForInput
-                )
-            })
+            .filter(|status| !matches!(status, AgentStatus::WaitingForApproval))
             .map(|status| live_status_line(status, spinner_frame));
         let extra_lines = usize::from(live_status_line.is_some());
         let previous_max_scroll = self.transcript_viewport.map(|(area, _)| {

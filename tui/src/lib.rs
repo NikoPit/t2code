@@ -49,8 +49,7 @@ fn notify_for_run_event(event: Option<&RunEvent>) {
         Some(RunEvent::ApprovalRequired(_)) => {
             Some(("Approval needed", "An agent is waiting for approval."))
         }
-        Some(RunEvent::ElicitationRequired(_))
-        | Some(RunEvent::Status(t2code_harness::AgentStatus::WaitingForInput)) => {
+        Some(RunEvent::ElicitationRequired(_)) => {
             Some(("Input needed", "An agent is waiting for your input."))
         }
         _ => None,
