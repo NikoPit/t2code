@@ -188,6 +188,7 @@ impl Tui {
                 if text.is_empty() {
                     self.paste_image(true);
                 } else {
+                    self.conversation.reset_prompt_history_navigation();
                     self.conversation.input.insert_str(text);
                 }
             }
@@ -287,6 +288,7 @@ impl Tui {
                         .conversation
                         .command_suggestion_selected
                         .min(suggestions.len() - 1);
+                    self.conversation.reset_prompt_history_navigation();
                     self.conversation
                         .set_input_text(suggestions[index].0.name());
                     self.conversation.command_suggestion_selected = 0;
@@ -298,12 +300,14 @@ impl Tui {
 
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
             if let Some(completed) = super::commands::complete(&input) {
+                self.conversation.reset_prompt_history_navigation();
                 self.conversation.set_input_text(completed);
                 return;
             }
         }
 
         if key.code == KeyCode::Enter {
+            self.conversation.reset_prompt_history_navigation();
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 self.conversation.input.insert_newline();
             } else {
@@ -329,11 +333,64 @@ impl Tui {
             return;
         }
 
-        if !self.handle_history_scroll_key(key.code)
+        if !self.handle_prompt_history_key(key)
+            && !self.handle_history_scroll_key(key.code)
             && !self.handle_vertical_history_scroll_key(key.code)
+            && self.conversation.input.input(key)
         {
-            self.conversation.input.input(key);
+            self.conversation.reset_prompt_history_navigation();
         }
+    }
+
+    fn handle_prompt_history_key(&mut self, key: KeyEvent) -> bool {
+        if !key.modifiers.is_empty() {
+            return false;
+        }
+        let view = &mut self.conversation;
+        let row = view.input.cursor().0;
+        let index = match key.code {
+            KeyCode::Up if row == 0 => match view.prompt_history_index {
+                Some(index) => index.saturating_sub(1),
+                None => {
+                    view.prompt_history = self
+                        .app
+                        .conversation()
+                        .focused_session()
+                        .expect("thread is open")
+                        .transcript
+                        .iter()
+                        .filter_map(|entry| match &entry.content {
+                            TranscriptContent::User { text, .. } if !text.is_empty() => {
+                                Some(text.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let Some(index) = view.prompt_history.len().checked_sub(1) else {
+                        return false;
+                    };
+                    view.prompt_history_draft = Some(view.input.lines().join("\n"));
+                    index
+                }
+            },
+            KeyCode::Down if row + 1 == view.input.lines().len() => {
+                let Some(index) = view.prompt_history_index else {
+                    return false;
+                };
+                if index + 1 == view.prompt_history.len() {
+                    let draft = view.prompt_history_draft.take().unwrap_or_default();
+                    view.reset_prompt_history_navigation();
+                    view.set_input_text(&draft);
+                    return true;
+                }
+                index + 1
+            }
+            _ => return false,
+        };
+        view.prompt_history_index = Some(index);
+        let prompt = view.prompt_history[index].clone();
+        view.set_input_text(&prompt);
+        true
     }
 
     fn handle_vertical_history_scroll_key(&mut self, key: KeyCode) -> bool {
@@ -522,6 +579,7 @@ impl ConversationView {
         self.input_area = None;
         self.pending_images.clear();
         self.history_scroll = 0;
+        self.reset_prompt_history_navigation();
     }
 
     pub(crate) fn add_pasted_image(&mut self, image: PromptImage, preview: Option<Protocol>) {
@@ -561,6 +619,12 @@ impl ConversationView {
     pub(super) fn set_input_text(&mut self, text: &str) {
         self.input = prompt_editor();
         self.input.insert_str(text);
+    }
+
+    fn reset_prompt_history_navigation(&mut self) {
+        self.prompt_history.clear();
+        self.prompt_history_index = None;
+        self.prompt_history_draft = None;
     }
 
     pub(super) fn scroll_history_lines(&mut self, lines: i16) {

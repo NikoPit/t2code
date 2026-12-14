@@ -41,6 +41,9 @@ pub(super) struct PendingImage {
 
 pub(super) struct ConversationView {
     pub(super) input: TextArea<'static>,
+    prompt_history: Vec<String>,
+    prompt_history_index: Option<usize>,
+    prompt_history_draft: Option<String>,
     input_area: Option<Rect>,
     pub(super) pending_images: Vec<PendingImage>,
     pub(super) sent_image_previews: HashMap<SessionId, HashMap<TranscriptMessageId, Vec<Protocol>>>,
@@ -90,6 +93,9 @@ impl Default for ConversationView {
     fn default() -> Self {
         Self {
             input: prompt_editor(),
+            prompt_history: Vec::new(),
+            prompt_history_index: None,
+            prompt_history_draft: None,
             input_area: None,
             pending_images: Vec::new(),
             sent_image_previews: HashMap::new(),
@@ -1604,17 +1610,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn up_and_down_scroll_history_only_when_the_prompt_is_empty() {
+    async fn up_and_down_scroll_the_transcript_when_there_are_no_prompts_to_recall() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
             .transcript
             .push(TranscriptEntry {
-                id: "user-1".into(),
-                content: TranscriptContent::User {
-                    text: "previous prompt".to_owned(),
-                    images: Vec::new(),
+                id: "system-1".into(),
+                content: TranscriptContent::System {
+                    text: "thread opened".to_owned(),
                 },
             });
 
@@ -1633,7 +1638,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn up_moves_within_a_multiline_draft_without_scrolling_history() {
+    async fn up_and_down_recall_prompts_after_reopening_and_restore_the_draft() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+
+        ui.conversation.input.insert_str("first prompt");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        apply_run_event(&mut ui, RunEvent::Finished(RunOutcome::Succeeded));
+
+        ui.conversation.input.insert_str("second prompt");
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        ui.open_conversation();
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+
+        ui.conversation.input.insert_str("unfinished draft");
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["first prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["second prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["unfinished draft"]);
+        assert_eq!(ui.conversation.history_scroll, 0);
+        assert_eq!(
+            &*harness.started_prompts.lock().unwrap(),
+            &["first prompt", "second prompt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn up_moves_to_the_top_of_a_multiline_draft_before_recalling_history() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app)
@@ -1657,6 +1699,15 @@ mod tests {
             &["draft line one", "draft line two"]
         );
         assert_eq!(ui.conversation.input.cursor().0, 0);
+
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["previous prompt"]);
+
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert_eq!(
+            ui.conversation.input.lines(),
+            &["draft line one", "draft line two"]
+        );
         assert_eq!(ui.conversation.history_scroll, 0);
     }
 
