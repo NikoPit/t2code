@@ -190,7 +190,9 @@ impl Tui {
         harnesses: &(impl HarnessSet + ?Sized),
     ) {
         if self.conversation.context_open {
-            if key.code == KeyCode::Esc {
+            if key.code == KeyCode::Esc
+                || (key.code == KeyCode::Char('q') && key.modifiers.is_empty())
+            {
                 self.conversation.context_open = false;
             }
             return;
