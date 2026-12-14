@@ -23,14 +23,15 @@ use std::{
 };
 
 pub use agent_client_protocol::AcpAgentConfig;
+use agent_client_protocol::v1::schema::ForkSessionRequest;
 use agent_client_protocol::{
     Agent, Client,
     v1::{
         ConnectionTo,
         schema::{
-            ArchiveSessionRequest, DeleteSessionRequest, ForkSessionRequest, InitializeResponse,
-            ListSessionsRequest, LoadSessionRequest, NewSessionRequest, SessionArchiveFilter,
-            SessionId, SessionNotification, SessionOptionsRequest, SessionUpdate,
+            ArchiveSessionRequest, DeleteSessionRequest, InitializeResponse, ListSessionsRequest,
+            LoadSessionRequest, NewSessionRequest, SessionArchiveFilter, SessionId,
+            SessionNotification, SessionOptionsRequest, SessionUpdate,
         },
     },
 };
