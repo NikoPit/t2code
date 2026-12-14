@@ -22,7 +22,6 @@ pub(super) fn render_activity(
     show_full: bool,
 ) -> Vec<Line<'static>> {
     let action = activity_action(activity);
-    let action_style = activity_action_style(activity);
     let (label, input, output) = match &activity.kind {
         AgentActivityKind::CommandExecution {
             command,
@@ -51,9 +50,9 @@ pub(super) fn render_activity(
             };
             let heading = format!("{action} {description}");
             let mut lines = if show_full {
-                render_full_input(&heading, action, action_style, width)
+                render_full_input(&heading, action, width)
             } else {
-                render_compact_input(&heading, action, action_style, width)
+                render_compact_input(&heading, action, width)
             };
             if !change.diff.is_empty() {
                 let diff_lines = change
@@ -110,9 +109,9 @@ pub(super) fn render_activity(
     let mut lines = if matches!(activity.kind, AgentActivityKind::CommandExecution { .. }) {
         render_command_input(&input, &label, width, show_full)
     } else if show_full {
-        render_full_input(&heading, action, action_style, width)
+        render_full_input(&heading, action, width)
     } else {
-        render_compact_input(&heading, action, action_style, width)
+        render_compact_input(&heading, action, width)
     };
 
     if !output.is_empty() {
@@ -232,14 +231,6 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
     }
 }
 
-fn activity_action_style(activity: &AgentActivity) -> Style {
-    if matches!(activity.kind, AgentActivityKind::ContextCompaction { .. }) {
-        Style::default().fg(Color::DarkGray)
-    } else {
-        Style::default().add_modifier(Modifier::BOLD)
-    }
-}
-
 fn format_activity_input(input: &serde_json::Value, show_full: bool) -> String {
     if show_full {
         serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
@@ -248,27 +239,21 @@ fn format_activity_input(input: &serde_json::Value, show_full: bool) -> String {
     }
 }
 
-fn activity_input_line(input: &str, prefix: &str, prefix_style: Style) -> Line<'static> {
+fn activity_input_line(input: &str, prefix: &str) -> Line<'static> {
     let Some(content) = input.strip_prefix(prefix) else {
         return Line::raw(input.to_owned());
     };
     Line::from(vec![
-        Span::styled(prefix.to_owned(), prefix_style),
+        Span::styled(
+            prefix.to_owned(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
         Span::raw(content.to_owned()),
     ])
 }
 
-fn render_compact_input(
-    input: &str,
-    prefix: &str,
-    prefix_style: Style,
-    width: u16,
-) -> Vec<Line<'static>> {
-    render_compact_styled_input(
-        &activity_input_line(input, prefix, prefix_style),
-        width,
-        false,
-    )
+fn render_compact_input(input: &str, prefix: &str, width: u16) -> Vec<Line<'static>> {
+    render_compact_styled_input(&activity_input_line(input, prefix), width, false)
 }
 
 fn render_compact_styled_input(
@@ -377,16 +362,11 @@ fn highlight_shell(command: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn render_full_input(
-    input: &str,
-    prefix: &str,
-    prefix_style: Style,
-    width: u16,
-) -> Vec<Line<'static>> {
+fn render_full_input(input: &str, prefix: &str, width: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for (index, input_line) in input.lines().enumerate() {
         let source = if index == 0 {
-            activity_input_line(input_line, prefix, prefix_style)
+            activity_input_line(input_line, prefix)
         } else {
             Line::raw(input_line.to_owned())
         };
