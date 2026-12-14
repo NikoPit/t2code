@@ -16,7 +16,7 @@ use agent_client_protocol::{
             ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest,
             CompactionCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
             ElicitationUrlCapabilities, Implementation, InitializeRequest, InitializeResponse,
-            NoticeCapabilities, SessionId,
+            Meta, NoticeCapabilities, SessionId,
         },
     },
 };
@@ -59,7 +59,7 @@ pub(crate) fn resolve_cwd(working_dir: &Path) -> Result<PathBuf> {
         .join(working_dir))
 }
 
-pub(crate) fn initialize_request() -> InitializeRequest {
+pub(crate) fn initialize_request(client_meta: Option<Meta>) -> InitializeRequest {
     InitializeRequest::new(ProtocolVersion::V1)
         .client_info(Implementation::new("t2code", env!("CARGO_PKG_VERSION")).title("t2code"))
         .client_capabilities(
@@ -73,7 +73,8 @@ pub(crate) fn initialize_request() -> InitializeRequest {
                     ElicitationCapabilities::new()
                         .form(ElicitationFormCapabilities::new())
                         .url(ElicitationUrlCapabilities::new()),
-                ),
+                )
+                .meta(client_meta),
         )
 }
 
@@ -105,10 +106,14 @@ pub(crate) async fn send_request<Req: JsonRpcRequest>(
 pub(crate) async fn initialize_connection(
     connection: &ConnectionTo<Agent>,
     display_name: &str,
+    client_meta: Option<Meta>,
 ) -> Result<InitializeResponse> {
-    let response = send_request_raw(connection, initialize_request(), STARTUP_TIMEOUT, || {
-        format!("{display_name} startup timed out")
-    })
+    let response = send_request_raw(
+        connection,
+        initialize_request(client_meta),
+        STARTUP_TIMEOUT,
+        || format!("{display_name} startup timed out"),
+    )
     .await?
     .with_context(|| format!("could not initialize {display_name} ACP session"))?;
 

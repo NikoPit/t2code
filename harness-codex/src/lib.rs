@@ -2,6 +2,20 @@
 
 mod elicitation;
 
+fn codex_client_meta() -> serde_json::Map<String, serde_json::Value> {
+    [(
+        "jetbrains".to_owned(),
+        serde_json::json!({
+            "air": {
+                "version": 1,
+                "capabilities": ["sessionIndex"]
+            }
+        }),
+    )]
+    .into_iter()
+    .collect()
+}
+
 t2code_harness_acp::define_acp_harness! {
     /// Codex exposed through its Agent Client Protocol (ACP) adapter (`codex-acp`).
     pub struct CodexHarness {
@@ -14,6 +28,7 @@ t2code_harness_acp::define_acp_harness! {
             request_options: elicitation::request_options,
             reply_text: elicitation::reply_text,
         },
+        initialize_meta: codex_client_meta(),
     }
 }
 

@@ -16,7 +16,8 @@ macro_rules! define_acp_harness {
             default_command: $default_command:expr,
             default_args: [$($default_arg:expr),* $(,)?]
             $(, hidden_tool_call_id_prefixes: [$($hidden_prefix:expr),* $(,)?])?
-            $(, elicitation_hooks: $elicitation_hooks:expr)? $(,)?
+            $(, elicitation_hooks: $elicitation_hooks:expr)?
+            $(, initialize_meta: $initialize_meta:expr)? $(,)?
         }
     ) => {
         $(#[$meta])*
@@ -52,12 +53,11 @@ macro_rules! define_acp_harness {
             /// Wraps a preconfigured [`AcpHarness`]($crate::AcpHarness) with this harness identity.
             #[must_use]
             pub fn from_acp(harness: $crate::AcpHarness) -> Self {
+                let harness = harness.identity($id, $display_name);
                 $(let harness = harness.with_elicitation_hooks($elicitation_hooks);)?
-                Self {
-                    inner: harness
-                        .identity($id, $display_name)
-                        $( $(.hide_tool_call_id_prefix($hidden_prefix))* )?,
-                }
+                $(let harness = harness.with_client_meta($initialize_meta);)?
+                let harness = harness $( $(.hide_tool_call_id_prefix($hidden_prefix))* )?;
+                Self { inner: harness }
             }
 
             /// Returns the underlying [`AcpHarness`]($crate::AcpHarness).

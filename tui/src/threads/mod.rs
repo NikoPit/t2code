@@ -1000,10 +1000,20 @@ mod tests {
         assert!(row_text(5).contains("y Archive    Esc Cancel"));
         assert!(!row_text(5).contains(['[', ']']));
         let buffer = terminal.backend().buffer();
-        let confirm_key = buffer[(28, 5)].style();
-        let archive_text = buffer[(30, 5)].style();
-        let cancel_key = buffer[(41, 5)].style();
-        let cancel_text = buffer[(45, 5)].style();
+        let confirm_x = (0..80)
+            .find(|&x| {
+                buffer[(x, 5)].symbol() == "y" && buffer[(x, 5)].style().fg == Some(Color::Yellow)
+            })
+            .unwrap();
+        let confirm_key = buffer[(confirm_x, 5)].style();
+        let archive_text = buffer[(confirm_x + 2, 5)].style();
+        let cancel_x = (0..80)
+            .find(|&x| {
+                buffer[(x, 5)].symbol() == "E" && buffer[(x, 5)].style().fg == Some(Color::Gray)
+            })
+            .unwrap();
+        let cancel_key = buffer[(cancel_x, 5)].style();
+        let cancel_text = buffer[(cancel_x + 4, 5)].style();
         assert_eq!(confirm_key.fg, Some(Color::Yellow));
         assert_eq!(archive_text.fg, confirm_key.fg);
         assert!(confirm_key.add_modifier.contains(Modifier::BOLD));

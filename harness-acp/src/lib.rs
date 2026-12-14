@@ -26,12 +26,12 @@ use std::{
 pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::v1::schema::ForkSessionRequest;
 use agent_client_protocol::{
-    Agent, Client,
+    Agent, Client, UntypedMessage,
     v1::{
         ConnectionTo,
         schema::{
             ArchiveSessionRequest, CreateElicitationRequest, InitializeResponse,
-            ListSessionsRequest, LoadSessionRequest, NewSessionRequest, SessionArchiveFilter,
+            ListSessionsRequest, LoadSessionRequest, Meta, NewSessionRequest, SessionArchiveFilter,
             SessionId, SessionNotification, SessionOptionsRequest, SessionUpdate,
         },
     },
@@ -148,6 +148,7 @@ pub struct AcpHarness {
     session_configs: Vec<(String, String)>,
     hidden_tool_call_id_prefixes: Vec<String>,
     elicitation_hooks: Option<ElicitationHooks>,
+    client_meta: Option<Meta>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     next_run_id: Arc<AtomicU64>,
@@ -188,6 +189,7 @@ impl AcpHarness {
             session_configs: Vec::new(),
             hidden_tool_call_id_prefixes: Vec::new(),
             elicitation_hooks: None,
+            client_meta: None,
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             next_run_id: Arc::new(AtomicU64::new(0)),
@@ -290,6 +292,13 @@ impl AcpHarness {
         self
     }
 
+    /// Adds metadata to the client capabilities sent during ACP initialization.
+    #[must_use]
+    pub fn with_client_meta(mut self, meta: Meta) -> Self {
+        self.client_meta = Some(meta);
+        self
+    }
+
     /// Returns the subprocess configuration used to spawn the ACP agent.
     #[must_use]
     pub fn config(&self) -> &AcpAgentConfig {
@@ -323,6 +332,7 @@ impl AcpHarness {
             return Err(HarnessError::NotInstalled.into());
         }
         let display_name = self.display_name;
+        let client_meta = self.client_meta.clone();
         let transport = self.transport();
         let outcome = Arc::new(Mutex::new(None::<Result<T>>));
         let outcome_slot = Arc::clone(&outcome);
@@ -332,7 +342,8 @@ impl AcpHarness {
             .name("t2code")
             .connect_with(transport, async move |connection| {
                 let result = async {
-                    let initialize = initialize_connection(&connection, display_name).await?;
+                    let initialize =
+                        initialize_connection(&connection, display_name, client_meta).await?;
                     op(connection, initialize).await
                 }
                 .await;
@@ -349,6 +360,18 @@ impl AcpHarness {
             .map(anyhow::Error::from)
             .unwrap_or_else(|| anyhow::anyhow!("{display_name} closed without returning a result")))
     }
+}
+
+fn supports_air_session_archive(meta: Option<&Meta>) -> bool {
+    meta.and_then(|meta| meta.get("jetbrains"))
+        .and_then(|jetbrains| jetbrains.get("air"))
+        .and_then(|air| air.get("capabilities"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|capabilities| {
+            capabilities
+                .iter()
+                .any(|capability| capability.as_str() == Some("sessionArchive"))
+        })
 }
 
 #[async_trait]
@@ -615,23 +638,38 @@ impl Harness for AcpHarness {
         let pending_first_turn = Arc::clone(&self.pending_first_turn);
         let model_cache = Arc::clone(&self.model_cache);
         self.with_connection(move |connection, initialize| async move {
-            if initialize
+            let supports_standard_archive = initialize
                 .agent_capabilities
                 .session_capabilities
                 .archive
-                .is_none()
-            {
+                .is_some();
+            let supports_extension_archive = supports_air_session_archive(initialize.meta.as_ref());
+            if !supports_standard_archive && !supports_extension_archive {
                 bail!("{display_name} does not support archiving sessions");
             }
 
-            match send_request_raw(
-                &connection,
-                ArchiveSessionRequest::new(session_id),
-                REQUEST_TIMEOUT,
-                || format!("{display_name} session archiving timed out"),
-            )
-            .await?
-            {
+            let result = if supports_standard_archive {
+                send_request_raw(
+                    &connection,
+                    ArchiveSessionRequest::new(session_id),
+                    REQUEST_TIMEOUT,
+                    || format!("{display_name} session archiving timed out"),
+                )
+                .await?
+                .map(|_| ())
+            } else {
+                let request = UntypedMessage::new(
+                    "_session/archive",
+                    serde_json::json!({ "sessionId": thread_id }),
+                )?;
+                send_request_raw(&connection, request, REQUEST_TIMEOUT, || {
+                    format!("{display_name} session archiving timed out")
+                })
+                .await?
+                .map(|_| ())
+            };
+
+            match result {
                 Ok(_) => {}
                 Err(error) if is_not_found(&error) => {}
                 Err(error) => {
@@ -713,6 +751,7 @@ impl Harness for AcpHarness {
             .contains(thread_id);
         let model_cache = Arc::clone(&self.model_cache);
         let hidden_tool_call_id_prefixes = self.hidden_tool_call_id_prefixes.clone();
+        let client_meta = self.client_meta.clone();
         let transport = self.transport();
 
         let replayed = Arc::new(Mutex::new(Vec::<SessionUpdate>::new()));
@@ -739,7 +778,8 @@ impl Harness for AcpHarness {
             )
             .connect_with(transport, async move |connection| {
                 let result = async {
-                    let initialize = initialize_connection(&connection, display_name).await?;
+                    let initialize =
+                        initialize_connection(&connection, display_name, client_meta).await?;
                     if !initialize.agent_capabilities.load_session {
                         if initialize
                             .agent_capabilities
@@ -829,6 +869,7 @@ impl Harness for AcpHarness {
         let transport = self.transport();
         let context = run::SessionContext {
             display_name: self.display_name,
+            client_meta: self.client_meta.clone(),
             session_configs: self.session_configs.clone(),
             elicitation_hooks: self.elicitation_hooks,
             pending_first_turn: Arc::clone(&self.pending_first_turn),
@@ -925,12 +966,27 @@ mod tests {
         }
     }
 
+    fn air_session_index_client_meta() -> Meta {
+        [(
+            "jetbrains".to_owned(),
+            json!({
+                "air": {
+                    "version": 1,
+                    "capabilities": ["sessionIndex"]
+                }
+            }),
+        )]
+        .into_iter()
+        .collect()
+    }
+
     #[derive(Clone, Default)]
     struct MockAgentState {
         reject_first_model_update: bool,
         supports_list: bool,
         supports_options: bool,
         supports_archive: bool,
+        supports_air_archive: bool,
         supports_load: bool,
         supports_resume: bool,
         supports_close: bool,
@@ -951,6 +1007,7 @@ mod tests {
         omit_message_ids: bool,
         set_config_calls: Arc<Mutex<Vec<(String, String)>>>,
         archived_sessions: Arc<Mutex<Vec<String>>>,
+        received_air_session_index: Arc<Mutex<bool>>,
         closed_sessions: Arc<Mutex<Vec<String>>>,
         permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
         cancelled: Arc<AtomicBool>,
@@ -1000,6 +1057,7 @@ mod tests {
             let set_model = Arc::clone(&current_model);
             let set_effort = Arc::clone(&current_effort);
             let archive_state = state.clone();
+            let extension_archive_state = state.clone();
             let close_state = state.clone();
             let resume_state = state.clone();
             let resume_model = Arc::clone(&current_model);
@@ -1021,6 +1079,21 @@ mod tests {
                         if let Some(gate) = &init_state.initialize_gate {
                             gate.wait().await;
                         }
+                        let air_capabilities = req
+                            .client_capabilities
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta.get("jetbrains"))
+                            .and_then(|jetbrains| jetbrains.get("air"))
+                            .and_then(|air| air.get("capabilities"))
+                            .and_then(serde_json::Value::as_array);
+                        let supports_session_index = air_capabilities.is_some_and(|capabilities| {
+                            capabilities
+                                .iter()
+                                .any(|capability| capability.as_str() == Some("sessionIndex"))
+                        });
+                        *init_state.received_air_session_index.lock().unwrap() =
+                            supports_session_index;
                         let mut session_caps = SessionCapabilities::new();
                         if init_state.supports_list {
                             session_caps = session_caps.list(SessionListCapabilities::new());
@@ -1044,8 +1117,20 @@ mod tests {
                             )
                             .session_capabilities(session_caps);
                         let mut response = InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps);
+                        if init_state.supports_air_archive && supports_session_index {
+                            response.meta = Some([(
+                                "jetbrains".into(),
+                                json!({
+                                    "air": {
+                                        "capabilities": ["sessionIndex", "sessionArchive"]
+                                    }
+                                }),
+                            )].into_iter().collect());
+                        }
                         if init_state.steering_outcome.is_some() {
-                            response.meta = Some([("steering".into(), json!({"supported": true}))].into_iter().collect());
+                            let mut meta = response.meta.take().unwrap_or_default();
+                            meta.insert("steering".into(), json!({"supported": true}));
+                            response.meta = Some(meta);
                         }
                         responder.respond(response)
                     },
@@ -1409,9 +1494,36 @@ mod tests {
                 )
                 .on_receive_request(
                     async move |req: agent_client_protocol::UntypedMessage, responder, _cx| {
-                        assert_eq!(req.method(), "_session/steering");
-                        steer_state.steers.lock().unwrap().push(req.params);
-                        responder.respond(json!({"outcome": steer_state.steering_outcome}))
+                        match req.method() {
+                            "_session/archive" => {
+                                let Some(session_id) = req
+                                    .params
+                                    .get("sessionId")
+                                    .and_then(serde_json::Value::as_str)
+                                else {
+                                    return responder.respond_with_error(Error::new(
+                                        ErrorCode::INVALID_PARAMS,
+                                        "sessionId is required",
+                                    ));
+                                };
+                                extension_archive_state
+                                    .archived_sessions
+                                    .lock()
+                                    .unwrap()
+                                    .push(session_id.to_owned());
+                                responder.respond(json!({}))
+                            }
+                            "_session/steering" => {
+                                steer_state.steers.lock().unwrap().push(req.params);
+                                responder.respond(
+                                    json!({"outcome": steer_state.steering_outcome}),
+                                )
+                            }
+                            _ => responder.respond_with_error(Error::new(
+                                ErrorCode::METHOD_NOT_FOUND,
+                                "method not found",
+                            )),
+                        }
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -1594,6 +1706,29 @@ mod tests {
         assert_eq!(
             supported_state.archived_sessions.lock().unwrap().as_slice(),
             &["sess-1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_thread_uses_codex_session_archive_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            supports_archive: false,
+            supports_air_archive: true,
+            ..MockAgentState::full()
+        };
+
+        state
+            .harness()
+            .with_client_meta(air_session_index_client_meta())
+            .archive_thread(dir.path(), "codex-session")
+            .await
+            .unwrap();
+
+        assert!(*state.received_air_session_index.lock().unwrap());
+        assert_eq!(
+            state.archived_sessions.lock().unwrap().as_slice(),
+            &["codex-session"]
         );
     }
 
