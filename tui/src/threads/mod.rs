@@ -334,6 +334,13 @@ fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
         }
     }
 
+    for (_, indices) in &mut groups {
+        indices.sort_by_key(|index| {
+            !app.conversation()
+                .thread_has_unread_completion(&app.threads().items()[*index])
+        });
+    }
+
     let source = app.worktree_source_directory(app.working_dir());
     let current = source.as_deref().unwrap_or(app.working_dir());
     if let Some(index) = groups
@@ -784,11 +791,11 @@ mod tests {
         }));
         assert_eq!(ui.selected_thread().unwrap().id, "second");
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
-        assert_eq!(ui.selected_thread().unwrap().id, "second");
+        assert_eq!(ui.selected_thread().unwrap().id, "first");
     }
 
     #[tokio::test]
-    async fn thread_list_groups_worktrees_by_activity_regardless_of_status() {
+    async fn thread_list_prioritizes_unread_within_worktree_groups() {
         use t2code_harness::{ApprovalRequest, RunEvent, RunOutcome};
 
         let repository = git_repository();
@@ -900,8 +907,8 @@ mod tests {
             assert_eq!(
                 ids,
                 [
-                    "source-idle",
                     "worktree-unread",
+                    "source-idle",
                     "approval-thread",
                     "running-dir-idle",
                     "running-thread",
