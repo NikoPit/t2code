@@ -43,3 +43,22 @@ async fn main() -> anyhow::Result<()> {
     ensure!(!harnesses.is_empty(), "no supported harness is installed");
     t2code_tui::run(directory, harnesses, Config::load()?).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parses_directory_short_long_and_default_arguments() {
+        let short = Args::try_parse_from(["t2code", "-C", "./project"]).unwrap();
+        assert_eq!(short.directory, PathBuf::from("./project"));
+
+        let long = Args::try_parse_from(["t2code", "--directory", "./workspace"]).unwrap();
+        assert_eq!(long.directory, PathBuf::from("./workspace"));
+
+        let default = Args::try_parse_from(["t2code"]).unwrap();
+        assert_eq!(default.directory, PathBuf::from("."));
+    }
+}

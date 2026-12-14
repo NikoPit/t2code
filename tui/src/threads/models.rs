@@ -1,4 +1,10 @@
+use std::cmp::Reverse;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+use nucleo_matcher::{
+    Matcher, Utf32Str,
+    pattern::{AtomKind, CaseMatching, Normalization, Pattern},
+};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -50,6 +56,7 @@ struct Search {
 #[derive(Default)]
 pub(crate) struct ModelPickerView {
     models: Vec<PickerModel>,
+    matcher: Option<Matcher>,
     stage: Option<Stage>,
     model_search: Search,
     effort_search: Search,
@@ -342,40 +349,61 @@ impl ModelPickerView {
         }
     }
 
-    fn visible_indices(&self) -> Vec<usize> {
-        let query = self.search().query.to_lowercase();
-        match self.stage {
+    fn visible_indices(&mut self) -> Vec<usize> {
+        let query = self.search().query.clone();
+        if query.is_empty() {
+            return match self.stage {
+                Some(Stage::Models { .. }) => (0..self.models.len()).collect(),
+                Some(Stage::Efforts { model, .. }) => (0..self.efforts(model).len()).collect(),
+                None => Vec::new(),
+            };
+        }
+        let pattern = Pattern::new(
+            &query,
+            CaseMatching::Ignore,
+            Normalization::Never,
+            AtomKind::Fuzzy,
+        );
+        let efforts = match self.stage {
+            Some(Stage::Efforts { model, .. }) => Some(self.efforts(model)),
+            _ => None,
+        };
+        let matcher = self.matcher.get_or_insert_with(Matcher::default);
+        let mut buffer = Vec::new();
+        let mut matches: Vec<_> = match self.stage {
             Some(Stage::Models { .. }) => self
                 .models
                 .iter()
                 .enumerate()
                 .filter_map(|(index, entry)| {
-                    (format!("{} {}", entry.harness_name, entry.model.display_name)
-                        .to_lowercase()
-                        .contains(&query)
-                        || format!("{} {}", entry.harness_name, entry.model.id)
-                            .to_lowercase()
-                            .contains(&query))
-                    .then_some(index)
+                    [&entry.model.display_name, &entry.model.id]
+                        .into_iter()
+                        .filter_map(|name| {
+                            let candidate = format!("{} {name}", entry.harness_name);
+                            pattern.score(Utf32Str::new(&candidate, &mut buffer), matcher)
+                        })
+                        .max()
+                        .map(|score| (index, score))
                 })
                 .collect(),
-            Some(Stage::Efforts { model, .. }) => self
-                .efforts(model)
+            Some(Stage::Efforts { .. }) => efforts
+                .as_deref()
+                .unwrap_or_default()
                 .iter()
                 .enumerate()
                 .filter_map(|(index, option)| {
-                    option
-                        .effort
-                        .to_lowercase()
-                        .contains(&query)
-                        .then_some(index)
+                    pattern
+                        .score(Utf32Str::new(&option.effort, &mut buffer), matcher)
+                        .map(|score| (index, score))
                 })
                 .collect(),
             None => Vec::new(),
-        }
+        };
+        matches.sort_by_key(|(_, score)| Reverse(*score));
+        matches.into_iter().map(|(index, _)| index).collect()
     }
 
-    fn selectable_indices(&self) -> Vec<usize> {
+    fn selectable_indices(&mut self) -> Vec<usize> {
         match self.stage {
             Some(Stage::Models { .. }) => self
                 .visible_indices()
@@ -687,8 +715,8 @@ impl ModelPickerView {
     }
 
     pub(crate) fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
-        let Some(stage) = &self.stage else { return };
         let visible = self.visible_indices();
+        let Some(stage) = &self.stage else { return };
         let (items, selected) = match *stage {
             Stage::Models { selected } => {
                 let items = visible
@@ -767,20 +795,7 @@ impl ModelPickerView {
             );
         }
         if show_search {
-            let query = format!("/{}", self.search().query);
-            let offset = query
-                .width()
-                .saturating_sub(areas[2].width.saturating_sub(1) as usize)
-                .min(u16::MAX as usize) as u16;
-            frame.render_widget(Paragraph::new(query.as_str()).scroll((0, offset)), areas[2]);
-            if areas[2].width > 0 && areas[2].height > 0 {
-                let cursor = query
-                    .width()
-                    .saturating_sub(offset as usize)
-                    .min(areas[2].width.saturating_sub(1) as usize)
-                    as u16;
-                frame.set_cursor_position((areas[2].x + cursor, areas[2].y));
-            }
+            super::draw_search_prompt(frame, areas[2], &self.search().query);
         }
         if self.loading {
             frame.render_widget(Paragraph::new("Loading models..."), areas[0]);
@@ -1644,6 +1659,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('2')), &harness).await;
         for (query, expected) in [
             ("HIGH", vec![1]),
+            ("hg", vec![1]),
             ("med", vec![0]),
             ("reasoning", vec![]),
             ("quality", vec![]),
@@ -1658,6 +1674,32 @@ mod tests {
             dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         }
         assert!(render(&mut ui, 100, 14).contains("High quality reasoning"));
+    }
+
+    #[tokio::test]
+    async fn fuzzy_model_search_ranks_matches_and_navigates_in_display_order() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        ui.threads.models.models[0].model.display_name = "Other test model".to_owned();
+        let mut duplicate = ui.threads.models.models[1].clone();
+        duplicate.model.id = "duplicate-model".to_owned();
+        ui.threads.models.models.push(duplicate);
+
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [0, 1, 2]);
+        type_query(&mut ui, "OTHMDL", &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [1, 2, 0]);
+        dispatch(&mut ui, key(KeyCode::Home), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: Some(2) })
+        ));
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Efforts { model: 2, .. })
+        ));
     }
 
     #[tokio::test]
