@@ -531,7 +531,7 @@ fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsag
     });
     let Some(usage) = usage else {
         frame.render_widget(
-            Paragraph::new("Context usage unavailable").style(Style::default().fg(Color::Gray)),
+            Paragraph::new("No context usage reported yet").style(Style::default().fg(Color::Gray)),
             content,
         );
         return;
