@@ -472,6 +472,48 @@ impl crate::App {
         };
         self.apply_thread_open_result(thread, result)
     }
+
+    /// Forks the focused thread and opens the resulting conversation.
+    pub async fn fork_focused_thread(
+        &mut self,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) -> Result<()> {
+        let source_session_id = self
+            .conversation
+            .focused_id()
+            .context("no conversation is focused")?;
+        let source_session = self
+            .conversation
+            .session(source_session_id)
+            .context("focused conversation is unavailable")?;
+        let source_thread = source_session
+            .current_thread
+            .clone()
+            .context("focused conversation has no thread")?;
+        let model_settings = source_session.model_settings.clone();
+        let working_dir = source_thread
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| self.working_dir.clone());
+        let harness = harnesses.resolve_harness(Some(&source_thread.harness_id))?;
+
+        let thread_id = harness.fork_thread(&working_dir, &source_thread.id).await?;
+        let messages = harness.load_thread(&working_dir, &thread_id).await?;
+
+        let mut forked_thread = source_thread;
+        forked_thread.id = thread_id;
+        forked_thread.updated_at = Some(std::time::SystemTime::now());
+        forked_thread.name = Some(format!("{} (fork)", thread_title(&forked_thread)));
+
+        self.conversation.open(forked_thread, messages);
+        if let Some(session) = self.conversation.focused_session_mut() {
+            session.model_settings = model_settings;
+        }
+        if let Some(session) = self.conversation.focused_session() {
+            self.threads.upsert_session_thread(session);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -1,26 +1,30 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Command {
+    Fork,
     Model,
 }
 
 impl Command {
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::Fork => "/fork",
             Self::Model => "/model",
         }
     }
 
     fn description(self) -> &'static str {
         match self {
+            Self::Fork => "Fork this conversation",
             Self::Model => "Select model and reasoning effort",
         }
     }
 }
 
-const COMMANDS: [Command; 1] = [Command::Model];
+const COMMANDS: [Command; 2] = [Command::Fork, Command::Model];
 
 pub(super) fn parse(input: &str) -> Option<Command> {
     match input.trim() {
+        "/fork" => Some(Command::Fork),
         "/model" => Some(Command::Model),
         _ => None,
     }

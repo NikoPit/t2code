@@ -446,6 +446,11 @@ pub trait Harness: Send + Sync {
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>>;
 
+    /// Creates a new backend session by forking the given thread.
+    async fn fork_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<String> {
+        anyhow::bail!("{} does not support forking sessions", self.display_name());
+    }
+
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
 }
