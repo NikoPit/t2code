@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::Path, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+    rc::Rc,
+};
 
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
@@ -9,9 +13,10 @@ use ratatui::{
 use ratatui_image::{Image, protocol::Protocol};
 use ratatui_textarea::{CursorMove, TextArea};
 use t2code_app::conversation::{SessionId, ThreadSession, TranscriptContent};
+#[cfg(test)]
+use t2code_harness::ActivityStatus;
 use t2code_harness::{
-    ActivityStatus, AgentActivityKind, AgentStatus, HarnessThread, ModelSettings, PromptImage,
-    TranscriptMessageId,
+    AgentActivityKind, AgentStatus, HarnessThread, ModelSettings, PromptImage, TranscriptMessageId,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -318,67 +323,33 @@ impl ConversationView {
         }
 
         let width = terminal_area.width.saturating_sub(4).min(100);
-        let content_width = width.saturating_sub(2);
-        let calls = conversation
-            .transcript
-            .iter()
-            .filter_map(|entry| match &entry.content {
-                TranscriptContent::Activity(activity) => match &activity.kind {
-                    AgentActivityKind::McpCall {
-                        server,
-                        tool,
-                        input,
-                        output,
-                    } => Some((activity.status, server, tool, input, output.as_deref())),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let call_count = calls.len();
+        let mut servers = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for entry in &conversation.transcript {
+            let TranscriptContent::Activity(activity) = &entry.content else {
+                continue;
+            };
+            if let AgentActivityKind::McpCall { server, tool, .. } = &activity.kind {
+                servers.entry(server).or_default().insert(tool);
+            }
+        }
         let mut lines = Vec::new();
-        if calls.is_empty() {
+        if servers.is_empty() {
             lines.push(Line::from(Span::styled(
-                "No MCP activity recorded in this session.",
+                "No MCP tools observed in this session.",
                 Style::default().fg(Color::DarkGray),
             )));
         } else {
-            lines.push(Line::from(Span::styled(
-                format!("{call_count} MCP call(s) in the current session"),
-                Style::default().fg(Color::DarkGray),
-            )));
-            lines.push(Line::from(""));
-            for (index, (status, server, tool, input, output)) in calls.into_iter().enumerate() {
-                let status_label = Self::mcp_status_label(status);
-                let status_style = Self::mcp_status_style(status);
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{}. ", index + 1),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::styled(
-                        format!("{server}.{tool}"),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("  [{status_label}]"), status_style),
-                ]));
-                lines.push(Line::from(format!(
-                    "  Input: {}",
-                    truncate_with_ellipsis(&input.to_string(), content_width)
-                )));
-                if let Some(output) = output.filter(|output| !output.is_empty()) {
-                    for output_line in output.lines() {
-                        lines.push(Line::from(format!(
-                            "  Output: {}",
-                            truncate_with_ellipsis(output_line, content_width)
-                        )));
-                    }
-                }
-                if index + 1 < call_count {
+            for (server_index, (server, tools)) in servers.iter().enumerate() {
+                if server_index > 0 {
                     lines.push(Line::from(""));
                 }
+                lines.push(Line::from(Span::styled(
+                    *server,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.extend(tools.iter().map(|tool| Line::from(format!("  {tool}"))));
             }
         }
 
@@ -395,8 +366,7 @@ impl ConversationView {
         frame.render_widget(Clear, dialog);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title("MCP information  (Esc to close)");
+            .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(dialog);
         frame.render_widget(block, dialog);
         let max_scroll = lines.len().saturating_sub(usize::from(inner.height)) as u16;
@@ -405,26 +375,6 @@ impl ConversationView {
             Paragraph::new(Text::from(lines)).scroll((self.mcp_info_scroll, 0)),
             inner,
         );
-    }
-
-    fn mcp_status_label(status: Option<ActivityStatus>) -> &'static str {
-        match status {
-            Some(ActivityStatus::Running) => "running",
-            Some(ActivityStatus::Completed) => "completed",
-            Some(ActivityStatus::Failed) => "failed",
-            Some(ActivityStatus::Denied) => "denied",
-            None => "unknown",
-        }
-    }
-
-    fn mcp_status_style(status: Option<ActivityStatus>) -> Style {
-        let color = match status {
-            Some(ActivityStatus::Running) => Color::Yellow,
-            Some(ActivityStatus::Completed) => Color::Green,
-            Some(ActivityStatus::Failed | ActivityStatus::Denied) => Color::Red,
-            None => Color::DarkGray,
-        };
-        Style::default().fg(color)
     }
 
     fn draw_transcript(

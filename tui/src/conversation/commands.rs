@@ -15,7 +15,7 @@ impl Command {
     fn description(self) -> &'static str {
         match self {
             Self::Model => "Select model and reasoning effort",
-            Self::Mcp => "Show MCP activity for the current session",
+            Self::Mcp => "List MCP tools seen in the current session",
         }
     }
 }
