@@ -305,6 +305,124 @@ impl AcpHarness {
         &self.config
     }
 
+    /// Archives a session through the standard ACP `session/archive` method.
+    pub async fn archive_thread_standard(&self, thread_id: &str) -> Result<()> {
+        let thread_id = thread_id.to_owned();
+        let archive_thread_id = thread_id.clone();
+        let display_name = self.display_name;
+        let result = self
+            .with_connection(move |connection, initialize| async move {
+                Self::archive_thread_standard_on_connection(
+                    &connection,
+                    &initialize,
+                    display_name,
+                    &thread_id,
+                )
+                .await
+            })
+            .await
+            .map_err(|error| error::normalize(error).into());
+
+        if result.is_ok() {
+            self.clear_archived_thread_cache(&archive_thread_id);
+        }
+        result
+    }
+
+    /// Archives a session through the Codex AIR `_session/archive` extension method.
+    pub async fn archive_thread_extended(&self, thread_id: &str) -> Result<()> {
+        let thread_id = thread_id.to_owned();
+        let archive_thread_id = thread_id.clone();
+        let display_name = self.display_name;
+        let result = self
+            .with_connection(move |connection, initialize| async move {
+                Self::archive_thread_extended_on_connection(
+                    &connection,
+                    &initialize,
+                    display_name,
+                    &thread_id,
+                )
+                .await
+            })
+            .await
+            .map_err(|error| error::normalize(error).into());
+
+        if result.is_ok() {
+            self.clear_archived_thread_cache(&archive_thread_id);
+        }
+        result
+    }
+
+    async fn archive_thread_standard_on_connection(
+        connection: &ConnectionTo<Agent>,
+        initialize: &InitializeResponse,
+        display_name: &str,
+        thread_id: &str,
+    ) -> Result<()> {
+        if initialize
+            .agent_capabilities
+            .session_capabilities
+            .archive
+            .is_none()
+        {
+            bail!("{display_name} does not support archiving sessions");
+        }
+
+        match send_request_raw(
+            connection,
+            ArchiveSessionRequest::new(SessionId::new(thread_id.to_owned())),
+            REQUEST_TIMEOUT,
+            || format!("{display_name} session archiving timed out"),
+        )
+        .await?
+        {
+            Ok(_) => Ok(()),
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| format!("could not archive {display_name} session"))
+            }
+        }
+    }
+
+    async fn archive_thread_extended_on_connection(
+        connection: &ConnectionTo<Agent>,
+        initialize: &InitializeResponse,
+        display_name: &str,
+        thread_id: &str,
+    ) -> Result<()> {
+        if !supports_air_session_archive(initialize.meta.as_ref()) {
+            bail!("{display_name} does not support the session archive extension");
+        }
+
+        let request = UntypedMessage::new(
+            "_session/archive",
+            serde_json::json!({ "sessionId": thread_id }),
+        )?;
+        match send_request_raw(connection, request, REQUEST_TIMEOUT, || {
+            format!("{display_name} session archiving timed out")
+        })
+        .await?
+        {
+            Ok(_) => Ok(()),
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => {
+                Err(error).with_context(|| format!("could not archive {display_name} session"))
+            }
+        }
+    }
+
+    fn clear_archived_thread_cache(&self, thread_id: &str) {
+        self.pending_first_turn
+            .lock()
+            .expect("pending_first_turn lock poisoned")
+            .remove(thread_id);
+        self.model_cache
+            .lock()
+            .expect("model_cache lock poisoned")
+            .by_session
+            .remove(thread_id);
+    }
+
     #[cfg(test)]
     pub(crate) fn with_transport<F>(mut self, factory: F) -> Self
     where
@@ -632,65 +750,36 @@ impl Harness for AcpHarness {
     }
 
     async fn archive_thread(&self, _working_dir: &Path, thread_id: &str) -> Result<()> {
-        let session_id = SessionId::new(thread_id.to_owned());
         let thread_id = thread_id.to_owned();
+        let archive_thread_id = thread_id.clone();
         let display_name = self.display_name;
-        let pending_first_turn = Arc::clone(&self.pending_first_turn);
-        let model_cache = Arc::clone(&self.model_cache);
-        self.with_connection(move |connection, initialize| async move {
-            let supports_standard_archive = initialize
-                .agent_capabilities
-                .session_capabilities
-                .archive
-                .is_some();
-            let supports_extension_archive = supports_air_session_archive(initialize.meta.as_ref());
-            if !supports_standard_archive && !supports_extension_archive {
-                bail!("{display_name} does not support archiving sessions");
-            }
-
-            let result = if supports_standard_archive {
-                send_request_raw(
-                    &connection,
-                    ArchiveSessionRequest::new(session_id),
-                    REQUEST_TIMEOUT,
-                    || format!("{display_name} session archiving timed out"),
-                )
-                .await?
-                .map(|_| ())
-            } else {
-                let request = UntypedMessage::new(
-                    "_session/archive",
-                    serde_json::json!({ "sessionId": thread_id }),
-                )?;
-                send_request_raw(&connection, request, REQUEST_TIMEOUT, || {
-                    format!("{display_name} session archiving timed out")
-                })
-                .await?
-                .map(|_| ())
-            };
-
-            match result {
-                Ok(_) => {}
-                Err(error) if is_not_found(&error) => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("could not archive {display_name} session"));
+        let result = self
+            .with_connection(move |connection, initialize| async move {
+                if supports_air_session_archive(initialize.meta.as_ref()) {
+                    Self::archive_thread_extended_on_connection(
+                        &connection,
+                        &initialize,
+                        display_name,
+                        &thread_id,
+                    )
+                    .await
+                } else {
+                    Self::archive_thread_standard_on_connection(
+                        &connection,
+                        &initialize,
+                        display_name,
+                        &thread_id,
+                    )
+                    .await
                 }
-            }
+            })
+            .await
+            .map_err(|error| error::normalize(error).into());
 
-            pending_first_turn
-                .lock()
-                .expect("pending_first_turn lock poisoned")
-                .remove(&thread_id);
-            model_cache
-                .lock()
-                .expect("model_cache lock poisoned")
-                .by_session
-                .remove(&thread_id);
-            Ok(())
-        })
-        .await
-        .map_err(|error| error::normalize(error).into())
+        if result.is_ok() {
+            self.clear_archived_thread_cache(&archive_thread_id);
+        }
+        result
     }
 
     async fn fork_thread(&self, working_dir: &Path, thread_id: &str) -> Result<String> {
@@ -1007,6 +1096,7 @@ mod tests {
         omit_message_ids: bool,
         set_config_calls: Arc<Mutex<Vec<(String, String)>>>,
         archived_sessions: Arc<Mutex<Vec<String>>>,
+        archive_routes: Arc<Mutex<Vec<&'static str>>>,
         received_air_session_index: Arc<Mutex<bool>>,
         closed_sessions: Arc<Mutex<Vec<String>>>,
         permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
@@ -1226,6 +1316,11 @@ mod tests {
                             .lock()
                             .unwrap()
                             .push(req.session_id.to_string());
+                        archive_state
+                            .archive_routes
+                            .lock()
+                            .unwrap()
+                            .push("standard");
                         responder.respond(ArchiveSessionResponse::new())
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1511,6 +1606,11 @@ mod tests {
                                     .lock()
                                     .unwrap()
                                     .push(session_id.to_owned());
+                                extension_archive_state
+                                    .archive_routes
+                                    .lock()
+                                    .unwrap()
+                                    .push("extended");
                                 responder.respond(json!({}))
                             }
                             "_session/steering" => {
@@ -1658,9 +1758,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let archive_state = MockAgentState::full();
-        archive_state
-            .harness()
-            .archive_thread(dir.path(), "sess-1")
+        let archive_harness = archive_state.harness();
+        Harness::archive_thread(&archive_harness, dir.path(), "sess-1")
             .await
             .unwrap();
         assert_eq!(
@@ -1672,46 +1771,56 @@ mod tests {
             archive_not_found: true,
             ..MockAgentState::full()
         };
-        missing_state
-            .harness()
-            .archive_thread(dir.path(), "missing")
+        let missing_harness = missing_state.harness();
+        Harness::archive_thread(&missing_harness, dir.path(), "missing")
             .await
             .unwrap();
         assert!(missing_state.archived_sessions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn archive_thread_reports_unsupported_when_archive_is_absent() {
-        let unsupported_state = MockAgentState {
-            supports_archive: false,
+    async fn archive_route_prefers_the_extension_and_falls_back_to_standard() {
+        let extension_state = MockAgentState {
+            supports_archive: true,
+            supports_air_archive: true,
             ..MockAgentState::full()
         };
-        let error = unsupported_state
+        let extension_harness = extension_state
             .harness()
-            .archive_thread(Path::new("."), "sess-1")
+            .with_client_meta(air_session_index_client_meta());
+        Harness::archive_thread(&extension_harness, Path::new("."), "sess-1")
             .await
-            .unwrap_err();
+            .unwrap();
         assert!(
-            error
-                .to_string()
-                .contains("does not support archiving sessions")
+            extension_state
+                .archived_sessions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id == "sess-1")
+        );
+        assert_eq!(
+            extension_state.archive_routes.lock().unwrap().as_slice(),
+            &["extended"]
         );
 
-        let supported_state = MockAgentState::full();
-        supported_state
-            .harness()
-            .archive_thread(Path::new("."), "sess-1")
+        let standard_state = MockAgentState::full();
+        let standard_harness = standard_state.harness();
+        Harness::archive_thread(&standard_harness, Path::new("."), "sess-1")
             .await
             .unwrap();
         assert_eq!(
-            supported_state.archived_sessions.lock().unwrap().as_slice(),
+            standard_state.archived_sessions.lock().unwrap().as_slice(),
             &["sess-1"]
+        );
+        assert_eq!(
+            standard_state.archive_routes.lock().unwrap().as_slice(),
+            &["standard"]
         );
     }
 
     #[tokio::test]
     async fn archive_thread_uses_codex_session_archive_extension() {
-        let dir = tempfile::tempdir().unwrap();
         let state = MockAgentState {
             supports_archive: false,
             supports_air_archive: true,
@@ -1721,7 +1830,7 @@ mod tests {
         state
             .harness()
             .with_client_meta(air_session_index_client_meta())
-            .archive_thread(dir.path(), "codex-session")
+            .archive_thread_extended("codex-session")
             .await
             .unwrap();
 
@@ -1730,6 +1839,19 @@ mod tests {
             state.archived_sessions.lock().unwrap().as_slice(),
             &["codex-session"]
         );
+
+        let standard_state = MockAgentState::full();
+        let standard_harness = standard_state.harness();
+        let error = standard_harness
+            .archive_thread_extended("standard-session")
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("does not support the session archive extension")
+        );
+        assert!(standard_state.archived_sessions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2522,8 +2644,7 @@ mod tests {
             .unwrap_err();
         assert!(HarnessError::is_not_installed(&create_err));
 
-        let archive_err = harness
-            .archive_thread(dir.path(), "sess-1")
+        let archive_err = Harness::archive_thread(&harness, dir.path(), "sess-1")
             .await
             .unwrap_err();
         assert!(HarnessError::is_not_installed(&archive_err));
