@@ -393,7 +393,12 @@ impl ConversationView {
         let live_status_line = conversation
             .status
             .as_ref()
-            .filter(|status| !matches!(status, AgentStatus::WaitingForApproval))
+            .filter(|status| {
+                !matches!(
+                    status,
+                    AgentStatus::WaitingForApproval | AgentStatus::WaitingForInput
+                )
+            })
             .map(|status| live_status_line(status, spinner_frame));
         let extra_lines = usize::from(live_status_line.is_some());
         let previous_max_scroll = self.transcript_viewport.map(|(area, _)| {
@@ -2006,6 +2011,14 @@ mod tests {
         apply_run_event(
             &mut ui,
             RunEvent::Status(t2code_harness::AgentStatus::WaitingForApproval),
+        );
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+
+        assert_eq!(terminal.backend().buffer(), &without_status);
+
+        apply_run_event(
+            &mut ui,
+            RunEvent::Status(t2code_harness::AgentStatus::WaitingForInput),
         );
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 

@@ -383,6 +383,7 @@ fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
 fn always_shown(app: &App, thread: &HarnessThread) -> bool {
     let conversations = app.conversation();
     conversations.thread_is_running(thread)
+        || conversations.thread_is_waiting_for_input(thread)
         || conversations.thread_has_unread_completion(thread)
         || conversations
             .focused_session()
