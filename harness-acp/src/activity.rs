@@ -64,6 +64,23 @@ impl ToolCallTerminalMeta {
 }
 
 /// Converts a resolved ACP `ToolCall` into one or more `t2code` activities.
+///
+/// Runs on every update of a call, so it is a pure function of the call and the
+/// accumulated [`ToolCallTerminalMeta`]: the same snapshot always yields the same
+/// activities, live and on resume. [`t2code_harness::AgentActivity`] documents
+/// what those activities owe the transcript.
+///
+/// The mapping, in order:
+///
+/// 1. Diffs win: any `Diff` content yields one `FileChange` per diff and nothing
+///    else, each with the id `<tool_call_id>:file:<path>`.
+/// 2. `ToolKind::Execute` yields `CommandExecution`.
+/// 3. A name in `mcp__server__tool` form yields `McpCall`.
+/// 4. `Search`, `Read` and `Fetch` yield their variant; anything else yields
+///    `ToolCall`.
+///
+/// Everything except the per-file diffs keeps the tool call id as the activity
+/// id, so an update replaces the line instead of appending one.
 pub(crate) fn tool_call_activities(
     tool_call: &ToolCall,
     terminal_meta: &ToolCallTerminalMeta,
@@ -156,6 +173,15 @@ pub(crate) fn tool_call_activities(
     )]
 }
 
+/// Picks the name an activity is titled with: the programmatic tool name when
+/// the backend sends one, else its human title.
+///
+/// The two are not interchangeable. `name` identifies the tool (`read_file`,
+/// `skill`); `title` is a sentence written for a person (`Read a.rs`,
+/// `Loading skill: vibe:vibe`) and usually carries the arguments already. When a
+/// backend sends only a title, the fallback line reads as
+/// `Called Loading skill: vibe:vibe {"name":"vibe:vibe"}`: the verb doubles up
+/// and the title repeats the input.
 fn tool_display_name(tool_call: &ToolCall, input: &Value) -> String {
     let title = (!tool_call.title.trim().is_empty()).then(|| tool_call.title.clone());
     let tool_name = tool_call

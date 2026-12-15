@@ -164,12 +164,46 @@ pub enum ThreadMessageContent {
     Activity(AgentActivity),
 }
 
+/// One line of the transcript: something the agent did.
+///
+/// This type is a contract, not just a data carrier. A harness builds activities
+/// from its backend's events, and every rule below is enforced nowhere else, so
+/// the mapping has to honour all of them.
+///
+/// - **Identity.** An activity has no id of its own: the id travels with it, as
+///   the `item_id` of [`RunEvent::Activity`]. Use the backend's call id, plus a
+///   discriminator when one call yields several activities (`<call>:file:<path>`
+///   for a multi-file edit). The id stays the same while the same activity is
+///   updated and differs between activities, because the consumer replaces an
+///   entry with a matching id and appends otherwise: a fresh id per update grows
+///   one line per update.
+/// - **Granularity.** One activity is one line a reader can act on: one command,
+///   one file, one query. A call that did three things yields three activities.
+/// - **Purity.** Producing activities is a pure function of the backend's
+///   snapshot. Resume replays a whole session through the same mapping, so state
+///   remembered outside the snapshot makes a reopened transcript differ from the
+///   live one.
+/// - **Partial payloads.** A backend may open a call before its arguments arrive.
+///   Be renderable with empty or null input and refine it on later updates; never
+///   require a field the snapshot has not filled in yet.
+/// - **Size.** Activities stay in memory for the whole session and are rebuilt on
+///   every update. Carry the subject and what fits on screen (a diff, a command
+///   transcript), not whole file bodies or raw argument blobs.
+/// - **Verbs.** The leading word belongs to the TUI (`activity_action`): a
+///   harness supplies subject and body only, and keeps a backend's own wording
+///   out of `name` fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentActivity {
     pub status: Option<ActivityStatus>,
     pub kind: AgentActivityKind,
 }
 
+/// How far an activity has got.
+///
+/// `None` rather than a variant means the backend has reported no status yet,
+/// and renders like a call that has started. Every activity has to reach a
+/// terminal status (`Completed`, `Failed`, `Denied`, `Cancelled`); a call the
+/// backend never finishes leaves the session looking busy for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityStatus {
     Running,
@@ -179,8 +213,26 @@ pub enum ActivityStatus {
     Cancelled,
 }
 
+/// What the agent did.
+///
+/// Pick a variant by the act, not by the backend's wording: `Read` for content
+/// the agent looked at, `Search` for a query, `Fetch` for a URL. `ToolCall` is
+/// the fallback for calls that genuinely have no better home, and a growing
+/// number of calls landing there is the signal that a variant is missing rather
+/// than that the calls are unusual.
+///
+/// Each variant documents three things: when to emit it, which field is the
+/// subject the reader sees after the verb, and where the body comes from. In
+/// every variant `input` is the call's raw arguments: it is not the subject, and
+/// it is not shown on the line (see `render_activity` for the current gap).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentActivityKind {
+    /// A shell command the agent ran. Emit one per command.
+    ///
+    /// Subject: `display_command`, else `command`. Body: `output`, with the exit
+    /// code appended when it is non-zero. Background process control (`start`,
+    /// `stop`, `output`, `list`, `write`) is not a command and does not belong
+    /// here.
     CommandExecution {
         /// Original command reported by the backend, including execution wrappers.
         command: String,
@@ -189,40 +241,69 @@ pub enum AgentActivityKind {
         output: Option<String>,
         exit_code: Option<i32>,
     },
+    /// A file the agent created, changed, deleted, or renamed. Emit one per file:
+    /// a call touching three files yields three activities with distinct ids.
+    ///
+    /// Subject: the path, with the destination when renamed. Body: the diff.
     FileChange {
         change: FileChange,
     },
-    Search {
-        name: String,
-        input: serde_json::Value,
-        output: Option<String>,
-    },
+    /// Content the agent looked at: a file, a resource, a log.
+    ///
+    /// Subject: `name`, the path or identifier the reader recognises. Body:
+    /// `output`.
     Read {
         name: String,
         input: serde_json::Value,
         output: Option<String>,
     },
+    /// A query the agent ran: a grep, a search over files, a web search.
+    ///
+    /// Subject: `name`. Body: `output`.
+    Search {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+    /// A URL the agent fetched.
+    ///
+    /// Subject: `name`. Body: `output`.
     Fetch {
         name: String,
         input: serde_json::Value,
         output: Option<String>,
     },
-    #[allow(dead_code)]
-    ToolCall {
-        name: String,
-        input: serde_json::Value,
-        output: Option<String>,
-    },
+    /// A tool of an MCP server.
+    ///
+    /// Subject: `server.tool`. Body: `output`. Identity is the backend's: an
+    /// adapter whose naming differs from the shared `mcp__server__tool`
+    /// convention translates it in its own crate.
     McpCall {
         server: String,
         tool: String,
         input: serde_json::Value,
         output: Option<String>,
     },
-    /// Reasoning the agent streamed while working on a turn.
+    /// A call that is none of the above.
+    ///
+    /// Subject: `name`, the programmatic tool name. Body: `output`. This is why
+    /// `name` must be a name and never a backend sentence carrying its own verb
+    /// and arguments: `Called Loading skill: vibe:vibe {"name":"vibe:vibe"}` is
+    /// what the fallback produces when it is.
+    #[allow(dead_code)]
+    ToolCall {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+    /// Reasoning the agent streamed while working on a turn. Rendered as prose
+    /// rather than as an activity line, so it has no subject and no verb.
     Thinking {
         text: String,
     },
+    /// The agent compacted its context.
+    ///
+    /// No subject. Body: `summary`, then `error` when the compaction failed.
     ContextCompaction {
         summary: String,
         error: Option<String>,
@@ -322,6 +403,11 @@ pub enum RunEvent {
     UserMessage {
         text: String,
     },
+    /// An activity to show, or to replace when `item_id` already names one.
+    ///
+    /// `item_id` is the activity's identity: reuse it to update an activity, use
+    /// a new one per activity. [`AgentActivity`] documents what the activity
+    /// itself has to guarantee.
     Activity {
         item_id: TranscriptMessageId,
         activity: AgentActivity,

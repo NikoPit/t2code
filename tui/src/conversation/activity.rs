@@ -16,6 +16,29 @@ use super::super::wrapping::{
     wrap_with_indent,
 };
 
+/// Renders one activity into transcript lines.
+///
+/// This is the appearance contract: one line per activity, `<verb> <subject>`,
+/// then the body. The verb comes from [`activity_action`]; the subject and body
+/// come from [`AgentActivityKind`], which documents what each one holds.
+///
+/// | kind | subject after the verb | body |
+/// | --- | --- | --- |
+/// | `CommandExecution` | the command | its output, plus `Exit code: N` when non-zero |
+/// | `FileChange` | the path, `<from> to <to>` when renamed | the diff |
+/// | `Read`, `Search`, `Fetch`, `ToolCall` | `name` | `output` |
+/// | `McpCall` | `MCP server.tool` | `output` |
+/// | `ContextCompaction` | nothing | the summary, then the error |
+///
+/// `Thinking` never reaches this function: it renders as prose.
+///
+/// Compact is the default view: three body lines, one screen line each, with
+/// `+ N lines (ctrl+t to expand)` for the rest. Expanded (`show_full`) shows the
+/// whole body wrapped, and pretty-prints `input`.
+///
+/// Known gap: for the kinds that carry `input`, the compact heading still
+/// appends it as compact JSON, which repeats what a title-only backend already
+/// put in the subject. Raw arguments belong to the expanded view alone.
 pub(super) fn render_activity(
     activity: &AgentActivity,
     width: u16,
@@ -223,8 +246,17 @@ fn diff_line_style(line: &str) -> Style {
     }
 }
 
-/// Returns the label shown in front of an activity's input, or `None` for activities
-/// that render without one.
+/// Returns the label shown in front of an activity's input, or `None` for
+/// activities that render without one.
+///
+/// Verbs are owned here, not by the harnesses that produce activities. One shape
+/// per kind, keyed by status: base form while pending, progressive while running,
+/// past tense when done, `Failed to …`, `Denied request to …`, `Cancelled …`
+/// otherwise.
+///
+/// A harness that smuggles its own verb into a name defeats this: the line then
+/// reads `Called Loading skill`, two verbs for one act. That is what
+/// [`AgentActivityKind`] warns about on `ToolCall`.
 fn activity_action(activity: &AgentActivity) -> Option<&'static str> {
     Some(match &activity.kind {
         AgentActivityKind::CommandExecution { .. } => match activity.status {
