@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 
+use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, EmbeddedResourceResource, Notice, NoticeSeverity, SessionUpdate,
-    ToolCall, ToolCallId, ToolCallUpdate,
+    CompactionId, CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock,
+    ContentChunk, EmbeddedResourceResource, Notice, NoticeSeverity, SessionUpdate, ToolCall,
+    ToolCallId, ToolCallUpdate,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentActivity, AgentStatus, ContextCost, ContextUsage, PromptImage, RunEvent, ThreadMessage,
-    ThreadMessageContent, TranscriptMessageId,
+    ActivityStatus, AgentActivity, AgentActivityKind, AgentStatus, ContextCost, ContextUsage,
+    PromptImage, RunEvent, ThreadMessage, ThreadMessageContent, TranscriptMessageId,
 };
 
 use crate::activity::{ToolCallTerminalMeta, tool_call_activities};
@@ -80,11 +82,81 @@ impl ToolCallState {
     }
 }
 
+struct CompactionState {
+    status: ActivityStatus,
+    summary: String,
+    error: Option<String>,
+}
+
+impl CompactionState {
+    fn from_update(update: CompactionUpdate) -> Self {
+        let mut state = Self {
+            status: compaction_status(update.status),
+            summary: String::new(),
+            error: None,
+        };
+        state.apply_patch(update.summary, update.error);
+        state
+    }
+
+    fn apply_patch(
+        &mut self,
+        summary: MaybeUndefined<Vec<ContentBlock>>,
+        error: MaybeUndefined<String>,
+    ) {
+        match summary {
+            MaybeUndefined::Undefined => {}
+            MaybeUndefined::Null => self.summary.clear(),
+            MaybeUndefined::Value(blocks) => self.summary = content_blocks_text(&blocks),
+        }
+        match error {
+            MaybeUndefined::Undefined => {}
+            MaybeUndefined::Null => self.error = None,
+            MaybeUndefined::Value(error) => self.error = Some(error),
+        }
+    }
+
+    fn append_summary_chunk(&mut self, content: &ContentBlock) {
+        if let Some(text) = chunk_text(content) {
+            self.summary.push_str(&text);
+        }
+    }
+
+    fn activity(&self) -> AgentActivity {
+        AgentActivity {
+            status: Some(self.status),
+            kind: AgentActivityKind::ContextCompaction {
+                summary: self.summary.clone(),
+                error: self.error.clone(),
+            },
+        }
+    }
+}
+
+fn compaction_status(status: CompactionStatus) -> ActivityStatus {
+    match status {
+        CompactionStatus::InProgress => ActivityStatus::Running,
+        CompactionStatus::Completed => ActivityStatus::Completed,
+        CompactionStatus::Failed => ActivityStatus::Failed,
+        CompactionStatus::Cancelled => ActivityStatus::Cancelled,
+        _ => ActivityStatus::Running,
+    }
+}
+
+fn content_blocks_text(blocks: &[ContentBlock]) -> String {
+    blocks.iter().filter_map(chunk_text).collect()
+}
+
+fn compaction_item_id(compaction_id: &CompactionId) -> TranscriptMessageId {
+    TranscriptMessageId::from(format!("compaction:{compaction_id}"))
+}
+
 /// Tracks stateful ACP session updates across both history replay and live turns.
 #[derive(Default)]
 pub(crate) struct UpdateReducer {
     run_id: Option<u64>,
     tool_calls: HashMap<ToolCallId, ToolCallState>,
+    compactions: HashMap<CompactionId, CompactionState>,
     pub(crate) context_usage: Option<ContextUsage>,
     hidden_tool_call_id_prefixes: Vec<String>,
     next_user_id: u64,
@@ -162,6 +234,26 @@ impl UpdateReducer {
                     events.extend(self.upsert_tool_call_update(update).live_events());
                 }
             }
+            SessionUpdate::CompactionUpdate(update) => {
+                self.open_user_id = None;
+                self.open_assistant_id = None;
+                let compaction_id = update.compaction_id.clone();
+                let activity = self.upsert_compaction_update(update).activity();
+                events.push(RunEvent::Activity {
+                    item_id: compaction_item_id(&compaction_id),
+                    activity,
+                });
+            }
+            SessionUpdate::CompactionSummaryChunk(chunk) => {
+                self.open_user_id = None;
+                self.open_assistant_id = None;
+                let compaction_id = chunk.compaction_id.clone();
+                let activity = self.append_compaction_chunk(chunk).activity();
+                events.push(RunEvent::Activity {
+                    item_id: compaction_item_id(&compaction_id),
+                    activity,
+                });
+            }
             SessionUpdate::UsageUpdate(usage) => {
                 events.push(RunEvent::ContextUsageUpdate(ContextUsage {
                     used: usage.used,
@@ -226,6 +318,32 @@ impl UpdateReducer {
                     self.upsert_tool_call_update(update)
                         .replay_messages(messages);
                 }
+            }
+            SessionUpdate::CompactionUpdate(update) => {
+                self.open_user_id = None;
+                self.open_assistant_id = None;
+                let compaction_id = update.compaction_id.clone();
+                let activity = self.upsert_compaction_update(update).activity();
+                upsert_message(
+                    messages,
+                    ThreadMessage {
+                        id: compaction_item_id(&compaction_id),
+                        content: ThreadMessageContent::Activity(activity),
+                    },
+                );
+            }
+            SessionUpdate::CompactionSummaryChunk(chunk) => {
+                self.open_user_id = None;
+                self.open_assistant_id = None;
+                let compaction_id = chunk.compaction_id.clone();
+                let activity = self.append_compaction_chunk(chunk).activity();
+                upsert_message(
+                    messages,
+                    ThreadMessage {
+                        id: compaction_item_id(&compaction_id),
+                        content: ThreadMessageContent::Activity(activity),
+                    },
+                );
             }
             SessionUpdate::UsageUpdate(usage) => {
                 self.context_usage = Some(ContextUsage {
@@ -311,6 +429,34 @@ impl UpdateReducer {
         });
         entry.apply_update(update);
         entry
+    }
+
+    fn upsert_compaction_update(&mut self, update: CompactionUpdate) -> &mut CompactionState {
+        use std::collections::hash_map::Entry;
+
+        let id = update.compaction_id.clone();
+        match self.compactions.entry(id) {
+            Entry::Vacant(entry) => entry.insert(CompactionState::from_update(update)),
+            Entry::Occupied(entry) => {
+                let state = entry.into_mut();
+                state.status = compaction_status(update.status);
+                state.apply_patch(update.summary, update.error);
+                state
+            }
+        }
+    }
+
+    fn append_compaction_chunk(&mut self, chunk: CompactionSummaryChunk) -> &mut CompactionState {
+        let state = self
+            .compactions
+            .entry(chunk.compaction_id)
+            .or_insert_with(|| CompactionState {
+                status: ActivityStatus::Running,
+                summary: String::new(),
+                error: None,
+            });
+        state.append_summary_chunk(&chunk.content);
+        state
     }
 }
 
