@@ -582,8 +582,14 @@ fn push_user_chunk(
     item_id: TranscriptMessageId,
     chunk: ContentChunk,
 ) {
-    let text = chunk_text(&chunk.content).unwrap_or_default();
-    let image = chunk_image(&chunk.content);
+    let mut text = chunk_text(&chunk.content).unwrap_or_default();
+    let mut image = chunk_image(&chunk.content);
+    if image.is_none()
+        && let Some(restored) = image_from_data_link(&text)
+    {
+        image = Some(restored);
+        text.clear();
+    }
     if text.is_empty() && image.is_none() {
         return;
     }
@@ -656,6 +662,26 @@ fn chunk_image(block: &ContentBlock) -> Option<PromptImage> {
     let data = BASE64_STANDARD.decode(&image.data).ok()?;
     Some(PromptImage {
         mime_type: image.mime_type.clone(),
+        data: data.into(),
+    })
+}
+
+/// Decodes a prompt image that an agent replayed as a markdown link to a `data:` URL.
+///
+/// Agents that persist prompt images as URLs (Codex writes them as `data:` URLs) have no
+/// file to link back to, so history replay sends `[@image](data:image/png;base64,...)` as
+/// text instead of an `image` content block. The image is restored here so reopened
+/// threads match the transcript of the turn that sent it.
+fn image_from_data_link(text: &str) -> Option<PromptImage> {
+    let destination = text.trim().strip_prefix("[@image](")?.strip_suffix(')')?;
+    let (header, data) = destination.split_once(";base64,")?;
+    let mime_type = header.strip_prefix("data:")?;
+    if !mime_type.starts_with("image/") {
+        return None;
+    }
+    let data = BASE64_STANDARD.decode(data).ok()?;
+    Some(PromptImage {
+        mime_type: mime_type.to_owned(),
         data: data.into(),
     })
 }
@@ -864,6 +890,88 @@ mod tests {
         );
         assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn restores_images_that_agents_replay_as_data_url_links() {
+        let mut reducer = UpdateReducer::default();
+        let mut replay = Vec::new();
+        for update in [
+            SessionUpdate::UserMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new("Look at this")))
+                    .message_id("m1"),
+            ),
+            SessionUpdate::UserMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(
+                    "[@image](data:image/png;base64,aW1hZ2U=)",
+                )))
+                .message_id("m1"),
+            ),
+        ] {
+            reducer.apply_replay(update, &mut replay);
+        }
+
+        assert_eq!(replay.len(), 1);
+        assert_eq!(
+            replay[0].content,
+            ThreadMessageContent::User {
+                text: "Look at this".to_owned(),
+                images: vec![PromptImage {
+                    mime_type: "image/png".to_owned(),
+                    data: b"image".to_vec().into(),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn restores_images_that_are_replayed_without_a_text_chunk() {
+        let mut reducer = UpdateReducer::default();
+        let mut replay = Vec::new();
+        reducer.apply_replay(
+            SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("[@image](data:image/jpeg;base64,aW1hZ2U=)"),
+            ))),
+            &mut replay,
+        );
+
+        assert_eq!(
+            replay[0].content,
+            ThreadMessageContent::User {
+                text: String::new(),
+                images: vec![PromptImage {
+                    mime_type: "image/jpeg".to_owned(),
+                    data: b"image".to_vec().into(),
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn keeps_data_url_links_as_text_when_they_are_not_images() {
+        for text in [
+            "See [@image](data:image/png;base64,not base64!)",
+            "[@image](https://example.com/cat.png)",
+            "docs [@image](data:image/png;base64,aW1hZ2U=)",
+            "[@audio](data:audio/wav;base64,aW1hZ2U=)",
+        ] {
+            let mut reducer = UpdateReducer::default();
+            let mut replay = Vec::new();
+            reducer.apply_replay(
+                SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(text),
+                ))),
+                &mut replay,
+            );
+
+            assert_eq!(
+                replay[0].content,
+                ThreadMessageContent::User {
+                    text: text.to_owned(),
+                    images: Vec::new(),
+                }
+            );
+        }
     }
 
     #[test]
