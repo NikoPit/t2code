@@ -232,12 +232,14 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Completed) => "Searched",
             Some(ActivityStatus::Failed) => "Failed to search",
             Some(ActivityStatus::Denied) => "Denied request to search",
+            Some(ActivityStatus::Cancelled) => "Cancelled search",
         },
         AgentActivityKind::Read { .. } => match activity.status {
             None | Some(ActivityStatus::Completed) => "Read",
             Some(ActivityStatus::Running) => "Reading",
             Some(ActivityStatus::Failed) => "Failed to read",
             Some(ActivityStatus::Denied) => "Denied request to read",
+            Some(ActivityStatus::Cancelled) => "Cancelled read",
         },
         AgentActivityKind::Fetch { .. } => match activity.status {
             None => "Fetch",
@@ -245,6 +247,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Completed) => "Fetched",
             Some(ActivityStatus::Failed) => "Failed to fetch",
             Some(ActivityStatus::Denied) => "Denied request to fetch",
+            Some(ActivityStatus::Cancelled) => "Cancelled fetch",
         },
         AgentActivityKind::ToolCall { .. } | AgentActivityKind::McpCall { .. } => {
             match activity.status {
