@@ -1034,6 +1034,7 @@ mod tests {
         extended_archived_sessions: Arc<Mutex<Vec<String>>>,
         received_air_session_index: Arc<Mutex<bool>>,
         closed_sessions: Arc<Mutex<Vec<String>>>,
+        resumed_sessions: Arc<Mutex<Vec<String>>>,
         permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
         cancelled: Arc<AtomicBool>,
         prompt_count: Arc<AtomicUsize>,
@@ -1284,6 +1285,11 @@ mod tests {
                                 }),
                             ));
                         }
+                        resume_state
+                            .resumed_sessions
+                            .lock()
+                            .unwrap()
+                            .push(req.session_id.to_string());
                         let model = resume_model.lock().unwrap().clone();
                         let effort = resume_effort.lock().unwrap().clone();
                         responder.respond(
@@ -2279,18 +2285,15 @@ mod tests {
                 .await;
                 gate.started.notified().await;
 
-                let error = handle
+                // A prompt that arrives while the session starts waits for it to open.
+                handle
                     .send_prompt(PromptInput {
                         prompt: "Overlapping prompt".to_owned(),
                         images: Vec::new(),
                         model_settings: ModelSettings::default(),
                     })
                     .await
-                    .unwrap_err();
-                assert_eq!(
-                    error.downcast_ref::<HarnessError>(),
-                    Some(&HarnessError::ThreadBusy)
-                );
+                    .unwrap();
                 assert!(handle.cancel_turn());
 
                 let mut outcomes = Vec::new();
@@ -2306,6 +2309,28 @@ mod tests {
             .expect("startup cancellation must finish and close the event stream");
             gate.release.notify_one();
         }
+    }
+
+    #[tokio::test]
+    async fn opens_the_session_before_the_first_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState::full();
+        let harness = state.harness();
+
+        let handle = harness.open_session(dir.path(), "sess-1").await.unwrap();
+
+        timeout(std::time::Duration::from_secs(5), async {
+            while state.resumed_sessions.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the session opens without a prompt");
+        assert_eq!(
+            state.resumed_sessions.lock().unwrap().as_slice(),
+            &["sess-1"]
+        );
+        drop(handle);
     }
 
     #[tokio::test]

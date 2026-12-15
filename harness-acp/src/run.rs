@@ -244,41 +244,9 @@ async fn run_session(
     cwd: PathBuf,
     requested_thread_id: String,
     events: mpsc::Sender<RunEvent>,
-    mut commands: mpsc::UnboundedReceiver<SessionCommand>,
+    commands: mpsc::UnboundedReceiver<SessionCommand>,
     shutdown: CancellationToken,
 ) {
-    let first_input = loop {
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            _ = events.closed() => return,
-            command = commands.recv() => match command {
-                Some(SessionCommand::Prompt { input, ack }) => {
-                    let _ = ack.send(Ok(()));
-                    break input;
-                }
-                Some(SessionCommand::Close { done }) => {
-                    let _ = done.send(());
-                    return;
-                }
-                Some(_) => {}
-                None => return,
-            },
-        }
-    };
-
-    if events
-        .send(RunEvent::Status(AgentStatus::Starting))
-        .await
-        .is_err()
-    {
-        return;
-    }
-    if shutdown.is_cancelled() {
-        let _ = events.send(RunEvent::Finished(RunOutcome::Cancelled)).await;
-        return;
-    }
-
     let (update_tx, update_rx) = mpsc::unbounded_channel::<SessionUpdate>();
     let (permission_tx, permission_rx) = mpsc::unbounded_channel::<(
         RequestPermissionRequest,
@@ -293,7 +261,7 @@ async fn run_session(
     let (elicitation_tx, elicitation_rx) = mpsc::unbounded_channel();
     let (completion_tx, completion_rx) = mpsc::unbounded_channel();
 
-    let turn_active = Arc::new(AtomicBool::new(true));
+    let turn_active = Arc::new(AtomicBool::new(false));
     let turn_active_slot = Arc::clone(&turn_active);
     let events_clone = events.clone();
 
@@ -367,7 +335,6 @@ async fn run_session(
                 context,
                 cwd,
                 requested_thread_id,
-                first_input,
                 &events_clone,
                 &turn_active_slot,
                 ConnectionStreams {
@@ -407,7 +374,8 @@ enum StartupAbort {
 
 async fn wait_startup_abort(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
-    pending: &mut Vec<FollowUpRequest>,
+    mut prompts: Option<&mut VecDeque<PromptInput>>,
+    follow_ups: &mut Vec<FollowUpRequest>,
     shutdown: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
 ) -> StartupAbort {
@@ -419,10 +387,15 @@ async fn wait_startup_abort(
             command = commands.recv() => match command {
                 Some(SessionCommand::CancelTurn) => return StartupAbort::CancelTurn,
                 Some(SessionCommand::Close { done }) => return StartupAbort::Close(Some(done)),
-                Some(SessionCommand::Prompt { ack, .. }) => {
-                    let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
+                Some(SessionCommand::Prompt { input, ack }) => {
+                    if let Some(queue) = prompts.as_mut() {
+                        let _ = ack.send(Ok(()));
+                        queue.push_back(input);
+                    } else {
+                        let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
+                    }
                 }
-                Some(SessionCommand::FollowUp(follow_up)) => pending.push(follow_up),
+                Some(SessionCommand::FollowUp(follow_up)) => follow_ups.push(follow_up),
                 Some(SessionCommand::Approval(_) | SessionCommand::Elicitation(_)) => {}
                 None => return StartupAbort::Close(None),
             },
@@ -436,7 +409,6 @@ async fn drive_session(
     context: SessionContext,
     cwd: PathBuf,
     requested_thread_id: String,
-    first_input: PromptInput,
     events: &mpsc::Sender<RunEvent>,
     turn_active: &Arc<AtomicBool>,
     streams: ConnectionStreams,
@@ -450,7 +422,8 @@ async fn drive_session(
         mut elicitations,
     } = streams;
 
-    let mut pending = Vec::new();
+    let mut prompt_queue = VecDeque::new();
+    let mut pending_follow_ups = Vec::new();
     let initialize = tokio::select! {
         result = initialize_connection(&connection, context.display_name, context.client_meta.clone()) => match result {
             Ok(initialize) => initialize,
@@ -459,7 +432,13 @@ async fn drive_session(
                 return;
             }
         },
-        abort = wait_startup_abort(&mut commands, &mut pending, &shutdown, events) => {
+        abort = wait_startup_abort(
+            &mut commands,
+            Some(&mut prompt_queue),
+            &mut pending_follow_ups,
+            &shutdown,
+            events,
+        ) => {
             match abort {
                 StartupAbort::CancelTurn => {
                     finish_turn(events, turn_active, RunOutcome::Cancelled).await;
@@ -495,11 +474,18 @@ async fn drive_session(
         ) => match result {
             Ok(opened) => opened,
             Err(error) => {
+                fail_queued_commands(&mut commands, &error).await;
                 finish_turn(events, turn_active, RunOutcome::Failed(error::normalize(error))).await;
                 return;
             }
         },
-        abort = wait_startup_abort(&mut commands, &mut pending, &shutdown, events) => {
+        abort = wait_startup_abort(
+            &mut commands,
+            Some(&mut prompt_queue),
+            &mut pending_follow_ups,
+            &shutdown,
+            events,
+        ) => {
             match abort {
                 StartupAbort::CancelTurn => {
                     finish_turn(events, turn_active, RunOutcome::Cancelled).await;
@@ -545,137 +531,129 @@ async fn drive_session(
     let mut next_approval_id = 0_u64;
     let mut pending_approvals = HashMap::<String, PendingApproval>::new();
 
-    let mut state = run_turn(
-        &connection,
-        &initialize,
-        &context,
-        &session_id,
-        &mut config_options,
-        &mut reducer,
-        &mut next_approval_id,
-        &mut pending_approvals,
-        &mut updates,
-        &mut permissions,
-        &mut elicitations,
-        &mut commands,
-        events,
-        turn_active,
-        &shutdown,
-        first_input,
-        pending,
-        false,
-    )
-    .await;
-
-    let mut close_done = match state {
-        TurnExit::KeepAlive => None,
-        TurnExit::Shutdown(done) => {
-            cancel_pending_approvals(&mut pending_approvals, events).await;
-            close_session_if_supported(&connection, &initialize, session_id).await;
-            if let Some(done) = done {
-                let _ = done.send(());
-            }
-            return;
-        }
-    };
+    let mut close_done = None;
 
     loop {
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => break,
-            _ = events.closed() => break,
-            command = commands.recv() => match command {
-                Some(SessionCommand::Prompt { input, ack }) => {
-                    let _ = ack.send(Ok(()));
-                    state = run_turn(
-                        &connection,
-                        &initialize,
-                        &context,
-                        &session_id,
-                        &mut config_options,
-                        &mut reducer,
-                        &mut next_approval_id,
-                        &mut pending_approvals,
-                        &mut updates,
-                        &mut permissions,
-        &mut elicitations,
-                        &mut commands,
-                        events,
-                        turn_active,
-                        &shutdown,
-                        input,
-                        Vec::new(),
-                        true,
-                    )
-                    .await;
-                    if let TurnExit::Shutdown(done) = state {
-                        close_done = done;
-                        break;
+        // Prompts that arrived while the session was opening run first, in order.
+        let queued = prompt_queue
+            .pop_front()
+            .map(|input| SessionCommand::Prompt {
+                input,
+                ack: tokio::sync::oneshot::channel().0,
+            });
+
+        let command = match queued {
+            Some(command) => Some(command),
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = events.closed() => break,
+                    command = commands.recv() => command,
+                    Some((request, responder)) = elicitations.requests.recv() => {
+                        if !elicitations.forward(request, responder, events).await {
+                            break;
+                        }
+                        continue;
                     }
-                }
-                Some(SessionCommand::Elicitation(response)) => {
-                    elicitations.respond(response, events).await;
-                }
-                Some(SessionCommand::Approval(response)) => {
-                    if let Some(pending) = pending_approvals.remove(&response.id) {
-                        let reply = permission_response(&pending.options, response.decision);
-                        let _ = pending.responder.respond(reply);
+                    Some(completion) = elicitations.completions.recv() => {
+                        elicitations.complete(completion, events).await;
+                        continue;
                     }
-                }
-                Some(SessionCommand::FollowUp(follow_up)) => {
-                    let _ = events.send(RunEvent::FollowUpRejected {
-                        id: follow_up.id,
-                        error: HarnessError::Other("no run is currently in progress".to_owned()),
-                    }).await;
-                }
-                Some(SessionCommand::CancelTurn) => {
-                    if connection.send_notification(CancelNotification::new(session_id.clone())).is_err() {
-                        break;
+                    update = updates.recv() => {
+                        let Some(update) = update else {
+                            break;
+                        };
+                        for event in reducer.apply_live(update) {
+                            if events.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
                     }
-                    elicitations.cancel(events).await;
-                    cancel_pending_approvals(&mut pending_approvals, events).await;
-                }
-                Some(SessionCommand::Close { done }) => {
-                    close_done = Some(done);
-                    break;
-                }
-                None => break,
-            },
-            Some((request, responder)) = elicitations.requests.recv() => {
-                if !elicitations.forward(request, responder, events).await {
-                    break;
-                }
-            }
-            Some(completion) = elicitations.completions.recv() => {
-                elicitations.complete(completion, events).await;
-            }
-            update = updates.recv() => {
-                let Some(update) = update else {
-                    break;
-                };
-                for event in reducer.apply_live(update) {
-                    if events.send(event).await.is_err() {
-                        break;
+                    permission = permissions.recv() => {
+                        let Some((permission, responder)) = permission else {
+                            break;
+                        };
+                        if !forward_permission(
+                            permission,
+                            responder,
+                            &reducer,
+                            &mut next_approval_id,
+                            &mut pending_approvals,
+                            events,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        continue;
                     }
                 }
             }
-            permission = permissions.recv() => {
-                let Some((permission, responder)) = permission else {
-                    break;
-                };
-                if !forward_permission(
-                    permission,
-                    responder,
-                    &reducer,
+        };
+
+        match command {
+            Some(SessionCommand::Prompt { input, ack }) => {
+                let _ = ack.send(Ok(()));
+                let state = run_turn(
+                    &connection,
+                    &initialize,
+                    &context,
+                    &session_id,
+                    &mut config_options,
+                    &mut reducer,
                     &mut next_approval_id,
                     &mut pending_approvals,
+                    &mut updates,
+                    &mut permissions,
+                    &mut elicitations,
+                    &mut commands,
                     events,
+                    turn_active,
+                    &shutdown,
+                    input,
+                    std::mem::take(&mut pending_follow_ups),
+                    true,
                 )
-                .await
+                .await;
+                if let TurnExit::Shutdown(done) = state {
+                    close_done = done;
+                    break;
+                }
+            }
+            Some(SessionCommand::Elicitation(response)) => {
+                elicitations.respond(response, events).await;
+            }
+            Some(SessionCommand::Approval(response)) => {
+                if let Some(pending) = pending_approvals.remove(&response.id) {
+                    let reply = permission_response(&pending.options, response.decision);
+                    let _ = pending.responder.respond(reply);
+                }
+            }
+            Some(SessionCommand::FollowUp(follow_up)) => {
+                let _ = events
+                    .send(RunEvent::FollowUpRejected {
+                        id: follow_up.id,
+                        error: HarnessError::Other("no run is currently in progress".to_owned()),
+                    })
+                    .await;
+            }
+            Some(SessionCommand::CancelTurn) => {
+                if connection
+                    .send_notification(CancelNotification::new(session_id.clone()))
+                    .is_err()
                 {
                     break;
                 }
+                elicitations.cancel(events).await;
+                cancel_pending_approvals(&mut pending_approvals, events).await;
             }
+            Some(SessionCommand::Close { done }) => {
+                close_done = Some(done);
+                break;
+            }
+            None => break,
         }
     }
 
@@ -769,7 +747,7 @@ async fn run_turn(
                 };
             }
         },
-        abort = wait_startup_abort(commands, &mut pending, shutdown, events) => match abort {
+        abort = wait_startup_abort(commands, None, &mut pending, shutdown, events) => match abort {
             StartupAbort::CancelTurn => {
                 finish_turn(events, turn_active, RunOutcome::Cancelled).await;
                 return TurnExit::KeepAlive;
@@ -1071,6 +1049,20 @@ async fn finish_turn(
 ) {
     turn_active.store(false, Ordering::Release);
     let _ = events.send(RunEvent::Finished(outcome)).await;
+}
+
+/// Answers the commands that were queued while the session was opening, so their callers see why
+/// the session never became usable instead of a closed channel.
+async fn fail_queued_commands(
+    commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    error: &anyhow::Error,
+) {
+    let message = format!("{error:#}");
+    while let Ok(command) = commands.try_recv() {
+        if let SessionCommand::Prompt { ack, .. } = command {
+            let _ = ack.send(Err(anyhow!("{message}")));
+        }
+    }
 }
 
 async fn cancel_pending_approvals(
