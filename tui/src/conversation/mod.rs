@@ -1514,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_renders_as_a_dim_activity_inside_the_group() {
+    fn thinking_renders_as_dim_text_without_a_heading_inside_the_group() {
         let mut ui = conversation_ui();
         let transcript = &mut focused_session_mut(&mut ui.app).unwrap().transcript;
         transcript.push(TranscriptEntry {
@@ -1545,13 +1545,14 @@ mod tests {
             .iter()
             .map(ToString::to_string)
             .collect::<String>();
-        assert!(text.contains("Thought"));
         assert!(text.contains("Weigh the two approaches."));
+        assert!(!text.contains("Thought"));
         let thought = expanded
             .lines
             .iter()
             .find(|line| line.to_string().contains("Weigh the two approaches."))
             .expect("thinking text is rendered");
+        assert_eq!(thought.to_string(), "  Weigh the two approaches.");
         assert!(
             thought
                 .spans
