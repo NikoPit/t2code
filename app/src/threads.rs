@@ -149,6 +149,16 @@ impl crate::App {
         self.threads.active_operation = Some(ThreadOperation::Loading);
     }
 
+    /// Clears the loading state without applying a thread list result.
+    pub fn finish_threads_loading(&mut self) {
+        if matches!(
+            self.threads.active_operation,
+            Some(ThreadOperation::Loading)
+        ) {
+            self.threads.active_operation = None;
+        }
+    }
+
     /// Lists threads from every harness in `harnesses` and reconciles the results with open
     /// sessions.
     pub async fn refresh_threads(
