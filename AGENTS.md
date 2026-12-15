@@ -4,6 +4,7 @@ When the users asks you to do a change, after your done, create a PR, unless the
 
 A PR should contain:
 
+- A closing keyword pointing at the issue it resolves, such as `Closes #123`
 - Short description
 - Tests you have ran
 
