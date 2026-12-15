@@ -15,11 +15,11 @@ use agent_client_protocol::{
             CancelNotification, CompleteElicitationNotification, ContentBlock,
             CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAction as AcpElicitationAction, ElicitationMode as AcpElicitationMode,
-            ElicitationScope, ImageContent, InitializeResponse, LoadSessionRequest, Meta,
-            NewSessionRequest, PermissionOption, PromptRequest, RequestPermissionOutcome,
-            RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
-            SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason,
-            TextContent,
+            ElicitationScope, ForkSessionRequest, ImageContent, InitializeResponse,
+            LoadSessionRequest, Meta, NewSessionRequest, PermissionOption, PromptRequest,
+            RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+            ResumeSessionRequest, SessionConfigOption, SessionId, SessionNotification,
+            SessionUpdate, StopReason, TextContent,
         },
     },
 };
@@ -27,8 +27,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
     AgentStatus, ApprovalRequest, ElicitationAction, ElicitationMode, ElicitationRequest,
-    ElicitationResponse, FollowUpRequest, HarnessError, PromptImage, PromptInput, RunEvent,
-    RunOutcome, SessionCommand, SessionHandle,
+    ElicitationResponse, FollowUpRequest, HarnessError, ModelSettings, PromptImage, PromptInput,
+    RunEvent, RunOutcome, SessionCommand, SessionHandle,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -372,9 +372,25 @@ enum StartupAbort {
     EventsClosed,
 }
 
+/// Commands that arrive while the session opens, kept until it can answer them.
+#[derive(Default)]
+struct StartupQueue {
+    prompts: VecDeque<PromptInput>,
+    forks: VecDeque<tokio::sync::oneshot::Sender<Result<String>>>,
+}
+
+impl StartupQueue {
+    fn fail(&mut self, error: &anyhow::Error) {
+        let message = format!("{error:#}");
+        for ack in self.forks.drain(..) {
+            let _ = ack.send(Err(anyhow!("{message}")));
+        }
+    }
+}
+
 async fn wait_startup_abort(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
-    mut prompts: Option<&mut VecDeque<PromptInput>>,
+    mut queue: Option<&mut StartupQueue>,
     follow_ups: &mut Vec<FollowUpRequest>,
     shutdown: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
@@ -388,9 +404,16 @@ async fn wait_startup_abort(
                 Some(SessionCommand::CancelTurn) => return StartupAbort::CancelTurn,
                 Some(SessionCommand::Close { done }) => return StartupAbort::Close(Some(done)),
                 Some(SessionCommand::Prompt { input, ack }) => {
-                    if let Some(queue) = prompts.as_mut() {
+                    if let Some(queue) = queue.as_mut() {
                         let _ = ack.send(Ok(()));
-                        queue.push_back(input);
+                        queue.prompts.push_back(input);
+                    } else {
+                        let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
+                    }
+                }
+                Some(SessionCommand::Fork { ack }) => {
+                    if let Some(queue) = queue.as_mut() {
+                        queue.forks.push_back(ack);
                     } else {
                         let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                     }
@@ -422,7 +445,7 @@ async fn drive_session(
         mut elicitations,
     } = streams;
 
-    let mut prompt_queue = VecDeque::new();
+    let mut startup = StartupQueue::default();
     let mut pending_follow_ups = Vec::new();
     let initialize = tokio::select! {
         result = initialize_connection(&connection, context.display_name, context.client_meta.clone()) => match result {
@@ -434,7 +457,7 @@ async fn drive_session(
         },
         abort = wait_startup_abort(
             &mut commands,
-            Some(&mut prompt_queue),
+            Some(&mut startup),
             &mut pending_follow_ups,
             &shutdown,
             events,
@@ -474,6 +497,7 @@ async fn drive_session(
         ) => match result {
             Ok(opened) => opened,
             Err(error) => {
+                startup.fail(&error);
                 fail_queued_commands(&mut commands, &error).await;
                 finish_turn(events, turn_active, RunOutcome::Failed(error::normalize(error))).await;
                 return;
@@ -481,7 +505,7 @@ async fn drive_session(
         },
         abort = wait_startup_abort(
             &mut commands,
-            Some(&mut prompt_queue),
+            Some(&mut startup),
             &mut pending_follow_ups,
             &shutdown,
             events,
@@ -534,8 +558,14 @@ async fn drive_session(
     let mut close_done = None;
 
     loop {
-        // Prompts that arrived while the session was opening run first, in order.
-        let queued = prompt_queue
+        // Forks and prompts that arrived while the session was opening run first, in order.
+        if let Some(ack) = startup.forks.pop_front() {
+            let _ =
+                ack.send(fork_session(&connection, &context, &initialize, &session_id, &cwd).await);
+            continue;
+        }
+        let queued = startup
+            .prompts
             .pop_front()
             .map(|input| SessionCommand::Prompt {
                 input,
@@ -648,6 +678,11 @@ async fn drive_session(
                 }
                 elicitations.cancel(events).await;
                 cancel_pending_approvals(&mut pending_approvals, events).await;
+            }
+            Some(SessionCommand::Fork { ack }) => {
+                let _ = ack.send(
+                    fork_session(&connection, &context, &initialize, &session_id, &cwd).await,
+                );
             }
             Some(SessionCommand::Close { done }) => {
                 close_done = Some(done);
@@ -830,6 +865,9 @@ async fn run_turn(
                     let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                 }
                 Some(SessionCommand::FollowUp(follow_up)) => steers.push_back(steer(follow_up)),
+                Some(SessionCommand::Fork { ack }) => {
+                    let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
+                }
                 Some(SessionCommand::Elicitation(response)) => {
                     elicitations.respond(response, events).await;
                 }
@@ -1059,8 +1097,14 @@ async fn fail_queued_commands(
 ) {
     let message = format!("{error:#}");
     while let Ok(command) = commands.try_recv() {
-        if let SessionCommand::Prompt { ack, .. } = command {
-            let _ = ack.send(Err(anyhow!("{message}")));
+        match command {
+            SessionCommand::Prompt { ack, .. } => {
+                let _ = ack.send(Err(anyhow!("{message}")));
+            }
+            SessionCommand::Fork { ack } => {
+                let _ = ack.send(Err(anyhow!("{message}")));
+            }
+            _ => {}
         }
     }
 }
@@ -1075,6 +1119,48 @@ async fn cancel_pending_approvals(
         ));
         let _ = events.send(RunEvent::ApprovalResolved { id }).await;
     }
+}
+
+/// Forks the session this connection holds and detaches the fork, so the caller can load it.
+async fn fork_session(
+    connection: &ConnectionTo<Agent>,
+    context: &SessionContext,
+    initialize: &InitializeResponse,
+    session_id: &SessionId,
+    cwd: &Path,
+) -> Result<String> {
+    if initialize
+        .agent_capabilities
+        .session_capabilities
+        .fork
+        .is_none()
+    {
+        bail!("{} does not support forking sessions", context.display_name);
+    }
+
+    let response = send_request(
+        connection,
+        ForkSessionRequest::new(session_id.clone(), cwd.to_path_buf()),
+        || format!("{} session forking timed out", context.display_name),
+        || format!("could not fork {} session", context.display_name),
+    )
+    .await?;
+
+    if let Some(options) = &response.config_options {
+        context
+            .model_cache
+            .lock()
+            .expect("model_cache lock poisoned")
+            .record_session(
+                response.session_id.0.as_ref(),
+                options,
+                &ModelSettings::default(),
+            );
+    }
+
+    close_session_if_supported(connection, initialize, response.session_id.clone()).await;
+
+    Ok(response.session_id.to_string())
 }
 
 async fn open_session(

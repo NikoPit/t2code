@@ -24,7 +24,6 @@ use std::{
 };
 
 pub use agent_client_protocol::AcpAgentConfig;
-use agent_client_protocol::v1::schema::ForkSessionRequest;
 use agent_client_protocol::{
     Agent, Client, UntypedMessage,
     v1::{
@@ -715,50 +714,6 @@ impl Harness for AcpHarness {
         result
     }
 
-    async fn fork_thread(&self, working_dir: &Path, thread_id: &str) -> Result<String> {
-        if !self.is_installed() {
-            return Err(HarnessError::NotInstalled.into());
-        }
-        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
-        let session_id = SessionId::new(thread_id.to_owned());
-        let display_name = self.display_name;
-        let model_cache = Arc::clone(&self.model_cache);
-
-        self.with_connection(move |connection, initialize| async move {
-            if initialize
-                .agent_capabilities
-                .session_capabilities
-                .fork
-                .is_none()
-            {
-                bail!("{display_name} does not support forking sessions");
-            }
-
-            let response = send_request(
-                &connection,
-                ForkSessionRequest::new(session_id, cwd),
-                || format!("{display_name} session forking timed out"),
-                || format!("could not fork {display_name} session"),
-            )
-            .await?;
-
-            if let Some(options) = response.config_options {
-                model_cache
-                    .lock()
-                    .expect("model_cache lock poisoned")
-                    .record_session(
-                        response.session_id.0.as_ref(),
-                        &options,
-                        &ModelSettings::default(),
-                    );
-            }
-
-            Ok(response.session_id.to_string())
-        })
-        .await
-        .map_err(|error| error::normalize(error).into())
-    }
-
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread> {
         if !self.is_installed() {
             return Err(HarnessError::NotInstalled.into());
@@ -922,12 +877,13 @@ mod tests {
             CreateElicitationResponse, Diff, ElicitationAction as AcpElicitationAction,
             ElicitationCapabilities, ElicitationContentValue, ElicitationFormMode,
             ElicitationPropertySchema, ElicitationSchema, ElicitationSessionScope,
-            ElicitationUrlMode, EnumOption, InitializeRequest, ListSessionsResponse,
-            LoadSessionResponse, NewSessionResponse, PermissionOption, PermissionOptionKind,
-            PromptCapabilities, PromptRequest, PromptResponse, RequestPermissionOutcome,
-            RequestPermissionRequest, ResumeSessionRequest, ResumeSessionResponse,
-            SessionArchiveCapabilities, SessionCapabilities, SessionCloseCapabilities,
-            SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+            ElicitationUrlMode, EnumOption, ForkSessionRequest, ForkSessionResponse,
+            InitializeRequest, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
+            PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
+            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+            ResumeSessionRequest, ResumeSessionResponse, SessionArchiveCapabilities,
+            SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigSelectOption, SessionForkCapabilities,
             SessionInfo, SessionListCapabilities, SessionOptionsCapabilities,
             SessionOptionsResponse, SessionResumeCapabilities, SetSessionConfigOptionRequest,
             SetSessionConfigOptionResponse, StopReason, StringPropertySchema, TextContent,
@@ -1014,6 +970,7 @@ mod tests {
         supports_load: bool,
         supports_resume: bool,
         supports_close: bool,
+        supports_fork: bool,
         supports_images: bool,
         steering_outcome: Option<&'static str>,
         steers: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -1035,6 +992,9 @@ mod tests {
         received_air_session_index: Arc<Mutex<bool>>,
         closed_sessions: Arc<Mutex<Vec<String>>>,
         resumed_sessions: Arc<Mutex<Vec<String>>>,
+        open_sessions: Arc<Mutex<Vec<String>>>,
+        forked_sessions: Arc<Mutex<Vec<String>>>,
+        fork_requires_open_session: bool,
         permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
         cancelled: Arc<AtomicBool>,
         prompt_count: Arc<AtomicUsize>,
@@ -1053,6 +1013,7 @@ mod tests {
                 supports_load: true,
                 supports_resume: true,
                 supports_close: true,
+                supports_fork: true,
                 supports_images: true,
                 ..Self::default()
             }
@@ -1077,6 +1038,8 @@ mod tests {
             let init_state = state.clone();
             let list_state = state.clone();
             let options_state = state.clone();
+            let new_state = state.clone();
+            let fork_state = state.clone();
             let new_model = Arc::clone(&current_model);
             let new_effort = Arc::clone(&current_effort);
             let set_state = state.clone();
@@ -1135,6 +1098,9 @@ mod tests {
                         }
                         if init_state.supports_close {
                             session_caps = session_caps.close(SessionCloseCapabilities::new());
+                        }
+                        if init_state.supports_fork {
+                            session_caps = session_caps.fork(SessionForkCapabilities::new());
                         }
                         let caps = AgentCapabilities::new()
                             .load_session(init_state.supports_load)
@@ -1196,6 +1162,11 @@ mod tests {
                 )
                 .on_receive_request(
                     async move |_req: NewSessionRequest, responder, _cx| {
+                        new_state
+                            .open_sessions
+                            .lock()
+                            .unwrap()
+                            .push("sess-new".to_owned());
                         let model = new_model.lock().unwrap().clone();
                         let effort = new_effort.lock().unwrap().clone();
                         responder.respond(
@@ -1290,12 +1261,37 @@ mod tests {
                             .lock()
                             .unwrap()
                             .push(req.session_id.to_string());
+                        resume_state
+                            .open_sessions
+                            .lock()
+                            .unwrap()
+                            .push(req.session_id.to_string());
                         let model = resume_model.lock().unwrap().clone();
                         let effort = resume_effort.lock().unwrap().clone();
                         responder.respond(
                             ResumeSessionResponse::new()
                                 .config_options(sample_config_options(&model, &effort)),
                         )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: ForkSessionRequest, responder, _cx| {
+                        let session_id = req.session_id.to_string();
+                        if fork_state.fork_requires_open_session
+                            && !fork_state
+                                .open_sessions
+                                .lock()
+                                .unwrap()
+                                .contains(&session_id)
+                        {
+                            return responder.respond_with_error(Error::new(
+                                ErrorCode::INVALID_PARAMS,
+                                format!("Session not found: {session_id}"),
+                            ));
+                        }
+                        fork_state.forked_sessions.lock().unwrap().push(session_id);
+                        responder.respond(ForkSessionResponse::new("sess-forked"))
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -2309,6 +2305,77 @@ mod tests {
             .expect("startup cancellation must finish and close the event stream");
             gate.release.notify_one();
         }
+    }
+
+    #[tokio::test]
+    async fn forks_the_session_the_connection_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            fork_requires_open_session: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let handle = harness.open_session(dir.path(), "sess-1").await.unwrap();
+
+        let thread_id = handle.fork().await.unwrap();
+
+        assert_eq!(thread_id, "sess-forked");
+        assert_eq!(
+            state.forked_sessions.lock().unwrap().as_slice(),
+            &["sess-1"]
+        );
+        // The fork is detached so the next connection can load it.
+        assert_eq!(
+            state.closed_sessions.lock().unwrap().as_slice(),
+            &["sess-forked"]
+        );
+        drop(handle);
+    }
+
+    #[tokio::test]
+    async fn rejects_fork_while_a_turn_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            block_prompt_until_cancel: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let handle = open_and_send(
+            &harness,
+            dir.path(),
+            "sess-1",
+            "Long task",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
+
+        let error = handle.fork().await.unwrap_err();
+
+        assert!(error.to_string().contains("run in progress"));
+        assert!(state.forked_sessions.lock().unwrap().is_empty());
+        handle.cancel_turn();
+    }
+
+    #[tokio::test]
+    async fn reports_unsupported_fork_when_the_adapter_lacks_the_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            supports_fork: false,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let handle = harness.open_session(dir.path(), "sess-1").await.unwrap();
+
+        let error = handle.fork().await.unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not support forking sessions")
+        );
+        assert!(state.forked_sessions.lock().unwrap().is_empty());
+        drop(handle);
     }
 
     #[tokio::test]

@@ -73,7 +73,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delegates_fork_thread_to_inner_acp_harness() {
+    async fn delegates_open_session_to_inner_acp_harness() {
         let dir = tempfile::tempdir().unwrap();
         let missing = CodexHarness::with_command(
             dir.path().join("missing-codex-acp"),
@@ -81,9 +81,10 @@ mod tests {
         );
 
         let error = missing
-            .fork_thread(dir.path(), "session-1")
+            .open_session(dir.path(), "session-1")
             .await
-            .unwrap_err();
+            .err()
+            .expect("opening a session must fail when the adapter is missing");
 
         assert!(HarnessError::is_not_installed(&error));
     }
