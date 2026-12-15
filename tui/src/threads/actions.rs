@@ -2,7 +2,7 @@ use std::{future::Future, pin::Pin};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use t2code_app::threads::HarnessThreadListResult;
-use t2code_harness::{HarnessSet, HarnessThread, ThreadMessage};
+use t2code_harness::{HarnessSet, HarnessThread, LoadedThread};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
@@ -12,7 +12,7 @@ pub(crate) enum ThreadActionOutcome {
     Created(anyhow::Result<HarnessThread>),
     Opened {
         thread: HarnessThread,
-        result: anyhow::Result<Vec<ThreadMessage>>,
+        result: anyhow::Result<LoadedThread>,
     },
     Deleted {
         thread: HarnessThread,
@@ -223,6 +223,19 @@ impl Tui {
         }
     }
 
+    pub(crate) fn finish_thread_refresh(
+        &mut self,
+        results: Vec<HarnessThreadListResult>,
+        defer_while_threads_visible: bool,
+    ) {
+        if defer_while_threads_visible && self.screen == Screen::Threads {
+            self.app.finish_threads_loading();
+            self.pending_thread_refresh = Some(results);
+            return;
+        }
+        self.apply_thread_refresh_results(results);
+    }
+
     pub(crate) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
         self.threads.selected = selected
             .and_then(|selected| {
@@ -237,6 +250,9 @@ impl Tui {
     }
 
     pub(crate) fn show_threads(&mut self) {
+        if let Some(results) = self.pending_thread_refresh.take() {
+            self.apply_thread_refresh_results(results);
+        }
         self.screen = Screen::Threads;
         self.threads.search = None;
         if let Some(current) = self

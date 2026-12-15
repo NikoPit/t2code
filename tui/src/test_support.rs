@@ -51,7 +51,8 @@ pub(super) fn conversation_ui() -> Tui {
     );
     ui.app
         .apply_thread_refresh_results(test_refresh_results(Ok(vec![test_thread()])));
-    ui.app.open_loaded_thread(test_thread(), Vec::new());
+    ui.app
+        .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
     ui.clipboard_image_loader = no_clipboard_image;
     ui.screen = Screen::Conversation;
     ui

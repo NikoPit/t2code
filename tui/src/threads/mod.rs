@@ -772,7 +772,8 @@ mod tests {
             second.clone(),
         ])));
         second.updated_at = Some(std::time::SystemTime::now());
-        ui.app.open_loaded_thread(first.clone(), Vec::new());
+        ui.app
+            .open_loaded_thread(first.clone(), t2code_harness::LoadedThread::default());
         ui.apply_thread_refresh_results(test_refresh_results(Ok(vec![first, second])));
         assert_eq!(ui.selected_thread().unwrap().id, "first");
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
@@ -840,8 +841,10 @@ mod tests {
             ..test_thread()
         };
 
-        ui.app
-            .open_loaded_thread(worktree_unread.clone(), Vec::new());
+        ui.app.open_loaded_thread(
+            worktree_unread.clone(),
+            t2code_harness::LoadedThread::default(),
+        );
         assert!(
             ui.app
                 .submit_prompt("work".to_owned(), Vec::new(), &harness)
@@ -852,8 +855,10 @@ mod tests {
         );
         ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Succeeded)));
 
-        ui.app
-            .open_loaded_thread(running_thread.clone(), Vec::new());
+        ui.app.open_loaded_thread(
+            running_thread.clone(),
+            t2code_harness::LoadedThread::default(),
+        );
         assert!(
             ui.app
                 .submit_prompt("work".to_owned(), Vec::new(), &harness)
@@ -864,8 +869,10 @@ mod tests {
         );
         let running_session = ui.app.conversation().focused_id().unwrap();
 
-        ui.app
-            .open_loaded_thread(approval_thread.clone(), Vec::new());
+        ui.app.open_loaded_thread(
+            approval_thread.clone(),
+            t2code_harness::LoadedThread::default(),
+        );
         assert!(
             ui.app
                 .submit_prompt("work".to_owned(), Vec::new(), &harness)
@@ -1042,7 +1049,8 @@ mod tests {
         );
         threads_mut(&mut ui.app).active_operation = None;
         threads_mut(&mut ui.app).items.push(thread.clone());
-        ui.app.open_loaded_thread(thread.clone(), Vec::new());
+        ui.app
+            .open_loaded_thread(thread.clone(), t2code_harness::LoadedThread::default());
 
         dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
 
@@ -1231,7 +1239,8 @@ mod tests {
         });
         threads_mut(&mut ui.app).items = threads.clone();
         // The focused thread stays visible even beyond the limit.
-        ui.app.open_loaded_thread(threads[7].clone(), Vec::new());
+        ui.app
+            .open_loaded_thread(threads[7].clone(), t2code_harness::LoadedThread::default());
 
         let text = screen_text(&mut ui, 60, 20);
         assert!(text.iter().any(|line| line.ends_with("Thread 4")));
@@ -1311,7 +1320,8 @@ mod tests {
         );
         threads_mut(&mut ui.app).active_operation = None;
         threads_mut(&mut ui.app).items.push(thread.clone());
-        ui.app.open_loaded_thread(thread, Vec::new());
+        ui.app
+            .open_loaded_thread(thread, t2code_harness::LoadedThread::default());
 
         let (_event_tx, events) = mpsc::channel(1);
         let (cmd_tx, _commands) = mpsc::unbounded_channel();
