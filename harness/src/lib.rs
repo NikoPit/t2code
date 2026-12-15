@@ -79,6 +79,8 @@ pub struct ContextUsage {
 pub struct LoadedThread {
     pub messages: Vec<ThreadMessage>,
     pub context_usage: Option<ContextUsage>,
+    /// Title the harness reported while loading history, when it reported one.
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,6 +322,8 @@ pub enum RunEvent {
     Status(AgentStatus),
     ContextUsageUpdate(ContextUsage),
     ThreadIdChanged(String),
+    /// Title the harness reports for the thread. `None` clears a title set earlier.
+    ThreadTitleChanged(Option<String>),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {
         item_id: TranscriptMessageId,

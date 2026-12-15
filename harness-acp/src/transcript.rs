@@ -189,6 +189,8 @@ pub(crate) struct UpdateReducer {
     tool_calls: HashMap<ToolCallId, ToolCallState>,
     compactions: HashMap<CompactionId, CompactionState>,
     pub(crate) context_usage: Option<ContextUsage>,
+    /// Title the agent reported while replaying history.
+    pub(crate) title: Option<String>,
     hidden_tool_call_id_prefixes: Vec<String>,
     next_user_id: u64,
     next_assistant_id: u64,
@@ -349,6 +351,16 @@ impl UpdateReducer {
                     }),
                 }));
             }
+            SessionUpdate::SessionInfoUpdate(info) => match info.title {
+                MaybeUndefined::Value(title) => {
+                    let title = title.trim();
+                    events.push(RunEvent::ThreadTitleChanged(
+                        (!title.is_empty()).then(|| title.to_owned()),
+                    ));
+                }
+                MaybeUndefined::Null => events.push(RunEvent::ThreadTitleChanged(None)),
+                MaybeUndefined::Undefined => {}
+            },
             SessionUpdate::Notice(notice) => {
                 let text = format_notice(&notice);
                 match notice.severity {
@@ -451,6 +463,14 @@ impl UpdateReducer {
                         currency: cost.currency,
                     }),
                 });
+            }
+            SessionUpdate::SessionInfoUpdate(info) => {
+                if let MaybeUndefined::Value(title) = info.title {
+                    let title = title.trim();
+                    if !title.is_empty() {
+                        self.title = Some(title.to_owned());
+                    }
+                }
             }
             _ => {}
         }
@@ -653,8 +673,8 @@ fn format_notice(notice: &Notice) -> String {
 mod tests {
     use super::*;
     use agent_client_protocol::v1::schema::{
-        Diff, ImageContent, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdateFields,
-        ToolKind,
+        Diff, ImageContent, SessionInfoUpdate, TextContent, ToolCallContent, ToolCallStatus,
+        ToolCallUpdateFields, ToolKind,
     };
     use serde_json::json;
     use t2code_harness::{ActivityStatus, AgentActivityKind};
@@ -806,6 +826,44 @@ mod tests {
             }
         );
         assert_ne!(replay[1].id, replay[3].id);
+    }
+
+    #[test]
+    fn session_info_update_reports_the_agent_title() {
+        let mut reducer = UpdateReducer::default();
+
+        let titled = reducer.apply_live(SessionUpdate::SessionInfoUpdate(
+            SessionInfoUpdate::new().title("Fix the flaky test"),
+        ));
+        assert!(matches!(
+            titled.as_slice(),
+            [RunEvent::ThreadTitleChanged(Some(title))] if title == "Fix the flaky test"
+        ));
+
+        let timestamp_only = reducer.apply_live(SessionUpdate::SessionInfoUpdate(
+            SessionInfoUpdate::new().updated_at("2026-01-01T00:00:00Z"),
+        ));
+        assert!(timestamp_only.is_empty());
+
+        let cleared = reducer.apply_live(SessionUpdate::SessionInfoUpdate(
+            SessionInfoUpdate::new().title(None),
+        ));
+        assert!(matches!(
+            cleared.as_slice(),
+            [RunEvent::ThreadTitleChanged(None)]
+        ));
+    }
+
+    #[test]
+    fn replayed_session_info_update_reports_the_agent_title() {
+        let mut reducer = UpdateReducer::default();
+        let mut messages = Vec::new();
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("Renamed session")),
+            &mut messages,
+        );
+        assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+        assert!(messages.is_empty());
     }
 
     #[test]

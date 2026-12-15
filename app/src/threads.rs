@@ -954,6 +954,7 @@ mod tests {
                     },
                 }],
                 context_usage: None,
+                title: None,
             },
         );
 

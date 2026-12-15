@@ -409,6 +409,7 @@ mod tests {
                     },
                 }],
                 context_usage: None,
+                title: None,
             },
         );
 
@@ -1113,6 +1114,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loading_a_thread_applies_the_harness_title() {
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        let mut thread = test_thread();
+        thread.name = None;
+
+        app.open_loaded_thread(
+            thread,
+            LoadedThread {
+                title: Some("Named by the harness".to_owned()),
+                ..Default::default()
+            },
+        );
+
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert_eq!(
+            session.current_thread.as_ref().unwrap().title(),
+            "Named by the harness"
+        );
+        assert_eq!(
+            app.threads
+                .items
+                .iter()
+                .map(|thread| thread.title())
+                .collect::<Vec<_>>(),
+            ["Named by the harness"]
+        );
+    }
+
+    #[test]
+    fn run_can_name_the_thread_and_clear_the_name_again() {
+        let mut app = conversation_app();
+        assert!(app.threads.items.iter().all(|thread| thread.name.is_none()));
+
+        app.apply_run_event(RunEvent::ThreadTitleChanged(Some(
+            "Named by the agent".to_owned(),
+        )));
+
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert_eq!(
+            session.current_thread.as_ref().unwrap().name.as_deref(),
+            Some("Named by the agent")
+        );
+        assert_eq!(
+            app.threads
+                .items
+                .iter()
+                .find(|thread| thread.name.is_some())
+                .map(|thread| thread.title()),
+            Some("Named by the agent")
+        );
+
+        app.apply_run_event(RunEvent::ThreadTitleChanged(None));
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(session.current_thread.as_ref().unwrap().name.is_none());
+        assert_eq!(session.current_thread.as_ref().unwrap().title(), "Untitled");
+    }
+
     #[tokio::test]
     async fn prompt_submission_rejects_missing_threads_empty_text_and_overlapping_runs() {
         let harness = TestHarness::default();
@@ -1282,6 +1341,7 @@ mod tests {
                     },
                 ],
                 context_usage: None,
+                title: None,
             },
         );
 

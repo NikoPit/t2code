@@ -862,6 +862,7 @@ impl Harness for AcpHarness {
                     Ok(LoadedThread {
                         messages,
                         context_usage: reducer.context_usage,
+                        title: reducer.title,
                     })
                 }
                 .await;
