@@ -757,10 +757,17 @@ impl ModelPickerView {
                                 .add_modifier(Modifier::BOLD),
                             (true, _) => Style::default().fg(Color::White),
                         };
+                        let harness_style = if selected == Some(row) {
+                            Style::default()
+                                .fg(Color::DarkGray)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::DarkGray)
+                        };
                         ListItem::new(Line::from(vec![
                             Span::styled(name, name_style),
                             Span::raw(padding),
-                            Span::styled(harness, Style::default().fg(Color::DarkGray)),
+                            Span::styled(harness, harness_style),
                         ]))
                     })
                     .collect::<Vec<_>>();
@@ -1273,7 +1280,7 @@ mod tests {
                 .contains(Modifier::BOLD)
         );
 
-        // The selected row keeps its highlighted model name, but not the harness.
+        // The selected row bolds its model name and harness without recolouring the harness.
         let selected_row = rows
             .iter()
             .position(|row| row.contains("›") && row.contains("(Codex)"))
@@ -1291,7 +1298,7 @@ mod tests {
             Color::DarkGray
         );
         assert!(
-            !buffer[(selected_harness_col, selected_row)]
+            buffer[(selected_harness_col, selected_row)]
                 .modifier
                 .contains(Modifier::BOLD)
         );
