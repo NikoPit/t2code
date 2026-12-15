@@ -17,7 +17,7 @@ use t2code_harness::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::HarnessDescriptor;
+use crate::wrapping::truncate_with_ellipsis;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PickerModel {
@@ -32,6 +32,7 @@ pub(crate) struct HarnessCatalogResult {
     pub(crate) result: anyhow::Result<ModelCatalog>,
 }
 
+#[derive(Clone, Copy)]
 enum Stage {
     Models { selected: Option<usize> },
     Efforts { model: usize, selected: usize },
@@ -673,37 +674,19 @@ impl ModelPickerView {
         &self,
         harness_id: Option<&HarnessId>,
         settings: &ModelSettings,
-        harnesses: &[HarnessDescriptor],
     ) -> Line<'static> {
-        let fallback_harness_name = harness_id
-            .and_then(|id| {
-                harnesses
-                    .iter()
-                    .find(|descriptor| descriptor.id == *id)
-                    .map(|descriptor| descriptor.display_name.as_str())
-            })
-            .or_else(|| {
-                harnesses
-                    .first()
-                    .map(|descriptor| descriptor.display_name.as_str())
-            })
-            .unwrap_or("Unknown");
         let label = if self.loading {
             "Loading models".to_owned()
         } else {
-            let matched = settings
+            let model = settings
                 .model
                 .as_deref()
-                .and_then(|id| self.find_model(harness_id, id));
-            let harness_name = matched
-                .map(|entry| entry.harness_name.as_str())
-                .unwrap_or(fallback_harness_name);
-            let model = matched
+                .and_then(|id| self.find_model(harness_id, id))
                 .map(|entry| entry.model.display_name.as_str())
                 .or(settings.model.as_deref())
                 .unwrap_or("default");
             let effort = settings.reasoning_effort.as_deref().unwrap_or("default");
-            format!("{harness_name} {model} {effort}")
+            format!("{model} {effort}")
         };
         let muted = Style::default().fg(Color::DarkGray);
         Line::from(vec![
@@ -716,19 +699,63 @@ impl ModelPickerView {
 
     pub(crate) fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let visible = self.visible_indices();
-        let Some(stage) = &self.stage else { return };
-        let (items, selected) = match *stage {
+        let Some(stage) = self.stage else { return };
+        let rows = match stage {
+            Stage::Models { .. } => visible.len(),
+            Stage::Efforts { model, .. } => self.efforts(model).len(),
+        };
+        let area = frame.area();
+        let width = area.width.min(76);
+        let show_search = self.search().active;
+        let show_harness_errors =
+            !self.loading && self.error.is_none() && !self.harness_errors.is_empty();
+        let height = area.height.min(
+            (rows.max(1) + 2 + usize::from(show_harness_errors) + usize::from(show_search))
+                .min(u16::MAX as usize) as u16,
+        );
+        let dialog = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, dialog);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan));
+        let inner = block.inner(dialog);
+        frame.render_widget(block, dialog);
+        let areas = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(u16::from(show_harness_errors)),
+            Constraint::Length(u16::from(show_search)),
+        ])
+        .split(inner);
+        self.visible_rows = areas[0].height as usize;
+        let (items, selected) = match stage {
             Stage::Models { selected } => {
+                let row_width = usize::from(areas[0].width).saturating_sub(2);
                 let items = visible
                     .iter()
                     .map(|&index| {
                         let entry = &self.models[index];
-                        let label = format!("{} {}", entry.harness_name, entry.model.display_name);
-                        if self.is_model_enabled(index) {
-                            ListItem::new(label)
+                        let harness = format!("({})", entry.harness_name);
+                        let harness_width = harness.width();
+                        let name_width = row_width.saturating_sub(harness_width + 1);
+                        let name =
+                            truncate_with_ellipsis(&entry.model.display_name, name_width as u16);
+                        let padding =
+                            " ".repeat(row_width.saturating_sub(name.width() + harness_width));
+                        let name_style = if self.is_model_enabled(index) {
+                            Style::default()
                         } else {
-                            ListItem::new(Span::styled(label, Style::default().fg(Color::DarkGray)))
-                        }
+                            Style::default().fg(Color::DarkGray)
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(name, name_style),
+                            Span::raw(padding),
+                            Span::styled(harness, Style::default().fg(Color::DarkGray)),
+                        ]))
                     })
                     .collect::<Vec<_>>();
                 let selected = selected
@@ -759,34 +786,6 @@ impl ModelPickerView {
                 (items, visible.iter().position(|&index| index == selected))
             }
         };
-        let area = frame.area();
-        let width = area.width.min(76);
-        let show_search = self.search().active;
-        let show_harness_errors =
-            !self.loading && self.error.is_none() && !self.harness_errors.is_empty();
-        let height = area.height.min(
-            (items.len().max(1) + 2 + usize::from(show_harness_errors) + usize::from(show_search))
-                .min(u16::MAX as usize) as u16,
-        );
-        let dialog = Rect {
-            x: area.x + area.width.saturating_sub(width) / 2,
-            y: area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        };
-        frame.render_widget(Clear, dialog);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan));
-        let inner = block.inner(dialog);
-        frame.render_widget(block, dialog);
-        let areas = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(u16::from(show_harness_errors)),
-            Constraint::Length(u16::from(show_search)),
-        ])
-        .split(inner);
-        self.visible_rows = areas[0].height as usize;
         if show_harness_errors {
             let notice = self.harness_errors.join("; ");
             frame.render_widget(
@@ -1036,7 +1035,7 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         assert!(ui.threads.models.is_open());
-        assert!(render(&mut ui, 100, 14).contains("Test Test model"));
+        assert!(render(&mut ui, 100, 14).contains("Test model"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(!ui.threads.models.is_open());
@@ -1044,20 +1043,22 @@ mod tests {
             ui.app.focused_model_settings().model.as_deref(),
             Some("test-model")
         );
-        assert!(render(&mut ui, 100, 14).contains("Test Test model low"));
+        assert!(render(&mut ui, 100, 14).contains("Test model low"));
     }
 
     #[tokio::test]
     async fn new_thread_picker_allows_selecting_models_from_all_harnesses() {
         let (codex, antigravity, harnesses, mut ui) = multi_harness_setup();
-        assert!(render(&mut ui, 100, 14).contains("Codex GPT-5 low [m]"));
+        assert!(render(&mut ui, 100, 14).contains("GPT-5 low [m]"));
 
         dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
         let text = render(&mut ui, 100, 14);
-        assert!(text.contains("Codex GPT-5"));
-        assert!(text.contains("Codex GPT-5 Mini"));
-        assert!(text.contains("Antigravity Gemini 3 Pro"));
-        assert!(text.contains("Antigravity Gemini 3 Flash"));
+        assert!(text.contains("GPT-5 "));
+        assert!(text.contains("GPT-5 Mini"));
+        assert!(text.contains("Gemini 3 Pro"));
+        assert!(text.contains("Gemini 3 Flash"));
+        assert!(text.contains("(Codex)"));
+        assert!(text.contains("(Antigravity)"));
 
         // Select Antigravity Gemini 3 Pro -> high effort
         dispatch(&mut ui, key(KeyCode::Down), &harnesses).await;
@@ -1073,14 +1074,14 @@ mod tests {
             ui.app.new_thread_settings().model.as_deref(),
             Some("gemini-3-pro")
         );
-        assert!(render(&mut ui, 100, 14).contains("Antigravity Gemini 3 Pro high [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Gemini 3 Pro high [m]"));
 
         // Creating a new thread dispatches to Antigravity, not Codex
         dispatch(&mut ui, key(KeyCode::Char('n')), &harnesses).await;
         assert_eq!(ui.screen, Screen::Conversation);
         assert!(codex.created_settings.lock().unwrap().is_empty());
         assert_eq!(antigravity.created_settings.lock().unwrap().len(), 1);
-        assert!(render(&mut ui, 100, 14).contains("Antigravity Gemini 3 Pro high"));
+        assert!(render(&mut ui, 100, 14).contains("Gemini 3 Pro high"));
     }
 
     #[tokio::test]
@@ -1132,20 +1133,15 @@ mod tests {
                     .collect::<String>()
             })
             .collect::<Vec<_>>();
-        let codex_row = rows
-            .iter()
-            .position(|row| row.contains("Codex GPT-5"))
-            .unwrap() as u16;
-        let codex_col = rows[codex_row as usize].find("Codex GPT-5").unwrap() as u16;
+        let codex_row = rows.iter().position(|row| row.contains("(Codex)")).unwrap() as u16;
+        let codex_col = rows[codex_row as usize].find("GPT-5").unwrap() as u16;
         assert_eq!(buffer[(codex_col, codex_row)].fg, Color::DarkGray);
 
         let agy_row = rows
             .iter()
-            .position(|row| row.contains("Antigravity Gemini 3 Pro"))
+            .position(|row| row.contains("(Antigravity)"))
             .unwrap() as u16;
-        let agy_col = rows[agy_row as usize]
-            .find("Antigravity Gemini 3 Pro")
-            .unwrap() as u16;
+        let agy_col = rows[agy_row as usize].find("Gemini 3 Pro").unwrap() as u16;
         assert_eq!(buffer[(agy_col, agy_row)].fg, Color::White);
         assert!(buffer[(agy_col, agy_row)].modifier.contains(Modifier::BOLD));
 
@@ -1202,7 +1198,7 @@ mod tests {
             ui.app.focused_model_settings().model.as_deref(),
             Some("gemini-3-flash")
         );
-        assert!(render(&mut ui, 100, 14).contains("Antigravity Gemini 3 Flash low"));
+        assert!(render(&mut ui, 100, 14).contains("Gemini 3 Flash low"));
 
         // Returning to Threads screen re-enables models from all harnesses for new threads
         dispatch(&mut ui, key(KeyCode::Left), &harnesses).await;
@@ -1221,12 +1217,57 @@ mod tests {
             .collect::<Vec<_>>();
         let agy_row = rows
             .iter()
-            .position(|row| row.contains("Antigravity Gemini 3 Pro"))
+            .position(|row| row.contains("(Antigravity)"))
             .unwrap() as u16;
-        let agy_col = rows[agy_row as usize]
-            .find("Antigravity Gemini 3 Pro")
-            .unwrap() as u16;
+        let agy_col = rows[agy_row as usize].find("Gemini 3 Pro").unwrap() as u16;
         assert_ne!(buffer[(agy_col, agy_row)].fg, Color::DarkGray);
+    }
+
+    #[tokio::test]
+    async fn model_picker_right_aligns_the_harness_behind_each_model() {
+        let (_codex, _antigravity, harnesses, mut ui) = multi_harness_setup();
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..14)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let model_rows = rows
+            .iter()
+            .filter(|row| row.contains("(Codex)") || row.contains("(Antigravity)"))
+            .collect::<Vec<_>>();
+        assert_eq!(model_rows.len(), 4, "rows: {rows:?}");
+
+        // The harness trails its model in grey at a shared right edge.
+        let ends = model_rows
+            .iter()
+            .map(|row| row.trim_end().chars().count())
+            .collect::<Vec<_>>();
+        assert!(
+            ends.windows(2).all(|pair| pair[0] == pair[1]),
+            "rows: {model_rows:?}"
+        );
+        for row in &model_rows {
+            assert!(!row.contains("Codex GPT-5"), "row: {row:?}");
+            assert!(!row.contains("Antigravity Gemini"), "row: {row:?}");
+        }
+
+        let harness_row = rows
+            .iter()
+            .position(|row| row.contains("GPT-5 Mini"))
+            .unwrap() as u16;
+        let harness_col = rows[usize::from(harness_row)].find("(Codex)").unwrap() as u16;
+        assert_eq!(buffer[(harness_col, harness_row)].fg, Color::DarkGray);
+        assert!(
+            !buffer[(harness_col, harness_row)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
     }
 
     #[tokio::test]
@@ -1251,7 +1292,7 @@ mod tests {
         );
         dispatch(&mut ui, key(KeyCode::Char('m')), &harnesses).await;
         let text = render(&mut ui, 100, 14);
-        assert!(text.contains("Codex GPT-5"));
+        assert!(text.contains("GPT-5"));
         assert!(text.contains("Antigravity: Authentication required"));
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harnesses).await;
@@ -1289,14 +1330,14 @@ mod tests {
     async fn model_and_effort_picker_updates_footer_and_creates_with_that_selection() {
         let harness = TestHarness::default();
         let mut ui = ui_with_models(&harness).await;
-        assert!(render(&mut ui, 100, 14).contains("Test Test model low [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Test model low [m]"));
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         let text = render(&mut ui, 100, 14);
         assert!(!text.contains("Choose a model"));
         assert!(!text.contains("Enter Confirm"));
         assert!(text.contains("[m]"));
-        assert!(text.contains("Test Test model"));
-        assert!(text.contains("Test Other model"));
+        assert!(text.contains("Test model"));
+        assert!(text.contains("Other model"));
         assert_selection_style(&mut ui);
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
@@ -1306,12 +1347,12 @@ mod tests {
         assert!(text.contains("› medium"));
         assert!(text.contains("medium  medium reasoning"));
         assert!(text.contains("high    high reasoning"));
-        assert!(text.contains("Test Test model low [m]"));
+        assert!(text.contains("Test model low [m]"));
         assert_selection_style(&mut ui);
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(!ui.threads.models.is_open());
-        assert!(render(&mut ui, 100, 14).contains("Test Other model high [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Other model high [m]"));
 
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert_eq!(ui.screen, Screen::Conversation);
@@ -1365,7 +1406,7 @@ mod tests {
         assert!(ui.threads.models.is_open());
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
-        assert!(render(&mut ui, 100, 14).contains("Test Other model"));
+        assert!(render(&mut ui, 100, 14).contains("Other model"));
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(!ui.threads.models.is_open());
         assert_eq!(*ui.app.new_thread_settings(), previous);
@@ -1409,7 +1450,7 @@ mod tests {
             }],
             &mut ui.app,
         );
-        assert!(render(&mut ui, 100, 14).contains("Test Test model low [m]"));
+        assert!(render(&mut ui, 100, 14).contains("Test model low [m]"));
     }
 
     #[tokio::test]
@@ -1423,7 +1464,7 @@ mod tests {
         }
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         dispatch(&mut ui, key(KeyCode::End), &harness).await;
-        assert!(render(&mut ui, 100, 12).contains("› Test Model 099"));
+        assert!(render(&mut ui, 100, 12).contains("› Model 099"));
         for size in [(0, 0), (1, 1), (12, 4), (24, 8)] {
             render(&mut ui, size.0, size.1);
         }
@@ -1637,7 +1678,7 @@ mod tests {
                 "query: {query}"
             );
             if expected == [1] {
-                assert!(render(&mut ui, 100, 14).contains("› Codex Other model"));
+                assert!(render(&mut ui, 100, 14).contains("› Other model"));
             }
             dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         }
@@ -1713,7 +1754,7 @@ mod tests {
         type_query(&mut ui, "OTHER", &harness).await;
         assert_eq!(ui.threads.models.visible_indices(), [1]);
         let text = render(&mut ui, 100, 14);
-        assert!(text.contains("› Test Other model"));
+        assert!(text.contains("› Other model"));
         assert!(text.contains("/OTHER"));
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
         assert!(matches!(
@@ -1912,7 +1953,7 @@ mod tests {
                 reasoning_effort: Some("high".to_owned()),
             }
         );
-        assert!(render(&mut second, 100, 14).contains("Antigravity Gemini 3 Pro high [m]"));
+        assert!(render(&mut second, 100, 14).contains("Gemini 3 Pro high [m]"));
 
         // Creating a new thread in the restored session uses the cached harness and model.
         dispatch(&mut second, key(KeyCode::Char('n')), &harnesses).await;

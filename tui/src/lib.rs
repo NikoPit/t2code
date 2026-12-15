@@ -422,8 +422,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
     let has_toast = quit_pending || !ui.toasts.is_empty();
     let reserved_top_left_width = match ui.screen {
         Screen::Threads => {
-            ui.threads
-                .draw(frame, &ui.app, ui.spinner_frame, has_toast, &ui.harnesses);
+            ui.threads.draw(frame, &ui.app, ui.spinner_frame, has_toast);
             "Threads ".len() as u16
         }
         Screen::Conversation => {
@@ -447,19 +446,6 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
                 .as_ref()
                 .map(|thread| &thread.harness_id)
                 .filter(|id| !id.is_empty());
-            let harness_name = harness_id
-                .and_then(|id| {
-                    ui.harnesses
-                        .iter()
-                        .find(|descriptor| descriptor.id == *id)
-                        .map(|descriptor| descriptor.display_name.as_str())
-                })
-                .or_else(|| {
-                    ui.harnesses
-                        .first()
-                        .map(|descriptor| descriptor.display_name.as_str())
-                })
-                .unwrap_or("Unknown");
             let location = ConversationLocation {
                 working_dir: worktree_source.as_deref().unwrap_or(working_dir),
                 in_worktree: worktree_source.is_some(),
@@ -476,7 +462,6 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
                 ui.app.conversation().focused_id().expect("thread is open"),
                 location,
                 ui.spinner_frame,
-                harness_name,
                 ui.app.focused_model_settings(),
                 model_display_name,
             );
