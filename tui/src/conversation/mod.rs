@@ -167,7 +167,6 @@ impl ConversationView {
         session_id: SessionId,
         location: ConversationLocation<'_>,
         spinner_frame: usize,
-        harness_name: &str,
         model_settings: &ModelSettings,
         model_display_name: Option<&str>,
     ) {
@@ -357,7 +356,6 @@ impl ConversationView {
             areas[3],
             location.working_dir,
             conversation.current_thread.as_ref(),
-            harness_name,
             location.in_worktree,
             model_settings,
             model_display_name,
@@ -1145,14 +1143,13 @@ fn draw_footer(
     area: Rect,
     working_dir: &Path,
     thread: Option<&HarnessThread>,
-    harness_name: &str,
     in_worktree: bool,
     model_settings: &ModelSettings,
     model_display_name: Option<&str>,
 ) {
     let thread_name = thread.map_or(UNTITLED_THREAD_TITLE, HarnessThread::title);
 
-    let left = harness_footer(thread, model_settings, model_display_name, harness_name);
+    let left = harness_footer(thread, model_settings, model_display_name);
     let mut right = vec![display_path(working_dir)];
     if in_worktree {
         right.push("In worktree".to_owned());
@@ -1165,7 +1162,6 @@ fn harness_footer(
     thread: Option<&HarnessThread>,
     model_settings: &ModelSettings,
     model_display_name: Option<&str>,
-    harness_name: &str,
 ) -> String {
     let model = model_display_name
         .or(model_settings.model.as_deref())
@@ -1176,7 +1172,7 @@ fn harness_footer(
         .as_deref()
         .or_else(|| thread.map(|thread| thread.reasoning_effort.as_str()))
         .unwrap_or("default");
-    format!("{harness_name} {model} {reasoning_effort}")
+    format!("{model} {reasoning_effort}")
 }
 
 #[cfg(test)]
@@ -1675,7 +1671,6 @@ mod tests {
                     frame.area(),
                     &working_dir,
                     Some(&thread),
-                    "Codex",
                     false,
                     &ModelSettings::default(),
                     None,
@@ -1690,7 +1685,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.starts_with("  Codex gpt-6.1-sol xhigh"));
+        assert!(text.starts_with("  gpt-6.1-sol xhigh"));
         assert!(text.ends_with("  "));
         let right_group = "workspace/t2code · New thread";
         let right_group_width = UnicodeWidthStr::width(right_group) as u16;
@@ -1735,7 +1730,6 @@ mod tests {
                     frame.area(),
                     &working_dir,
                     None,
-                    "Codex",
                     false,
                     &ModelSettings::default(),
                     None,
@@ -2284,7 +2278,7 @@ mod tests {
             .collect::<String>();
         assert!(text.contains(&thread_working_dir.display().to_string()));
         assert!(text.contains(" · Test thread"));
-        assert!(text.contains("Test gpt-6.1-sol xhigh"));
+        assert!(text.contains("gpt-6.1-sol xhigh"));
 
         let thread = focused_session_mut(&mut ui.app)
             .expect("thread is open")

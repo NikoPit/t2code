@@ -12,7 +12,6 @@ use t2code_app::{App, WorktreeMode, conversation::ThreadState};
 use t2code_harness::HarnessId;
 use t2code_harness::HarnessThread;
 
-use super::HarnessDescriptor;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
 pub(super) enum ThreadAction {
@@ -70,7 +69,6 @@ impl ThreadListView {
         app: &App,
         spinner_frame: usize,
         hide_operation: bool,
-        harnesses: &[HarnessDescriptor],
     ) {
         let threads = app.threads();
         let conversations = app.conversation();
@@ -229,7 +227,7 @@ impl ThreadListView {
         if let Some(search) = &self.search {
             draw_search_prompt(frame, areas[2], &search.query);
         } else {
-            self.draw_footer(frame, areas[2], app, harnesses);
+            self.draw_footer(frame, areas[2], app);
         }
         if let Some(thread) = &self.pending_archive {
             let area = frame.area();
@@ -238,13 +236,7 @@ impl ThreadListView {
         self.models.draw(frame);
     }
 
-    fn draw_footer(
-        &self,
-        frame: &mut ratatui::Frame<'_>,
-        area: Rect,
-        app: &App,
-        harnesses: &[HarnessDescriptor],
-    ) {
+    fn draw_footer(&self, frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
         let muted = Style::default().fg(Color::DarkGray);
         let label = Style::default().fg(Color::Gray);
         let shortcut = muted;
@@ -269,11 +261,9 @@ impl ThreadListView {
             frame,
             area,
             0,
-            [self.models.footer(
-                app.new_thread_harness_id(),
-                app.new_thread_settings(),
-                harnesses,
-            )],
+            [self
+                .models
+                .footer(app.new_thread_harness_id(), app.new_thread_settings())],
             [
                 Line::from(worktree),
                 Line::from(Span::styled(display_path(app.working_dir()), label)),
