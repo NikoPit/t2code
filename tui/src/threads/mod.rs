@@ -4,7 +4,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
-use std::path::PathBuf;
+use std::{cmp::Reverse, path::PathBuf};
 use unicode_width::UnicodeWidthStr;
 
 use t2code_app::{App, WorktreeMode, conversation::ThreadState};
@@ -314,7 +314,19 @@ fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
         .map_or("", |search| search.query.trim())
         .to_lowercase();
     let mut groups = Vec::<(Option<PathBuf>, Vec<usize>)>::new();
-    for (index, thread) in app.threads().items().iter().enumerate() {
+    let mut indices = (0..app.threads().items().len()).collect::<Vec<_>>();
+    indices.sort_by_key(|index| {
+        let thread = &app.threads().items()[*index];
+        let state_priority = match app.conversation().thread_state(thread) {
+            ThreadState::WaitingForApproval => 0,
+            ThreadState::Unread => 1,
+            ThreadState::Running => 2,
+            ThreadState::WaitingForInput | ThreadState::Idle => 3,
+        };
+        (state_priority, Reverse(thread.updated_at))
+    });
+    for index in indices {
+        let thread = &app.threads().items()[index];
         if !query.is_empty() {
             let title = thread_title(thread);
             if !title.to_lowercase().contains(&query)
@@ -332,13 +344,6 @@ fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
         } else {
             groups.push((directory, vec![index]));
         }
-    }
-
-    for (_, indices) in &mut groups {
-        indices.sort_by_key(|index| {
-            !app.conversation()
-                .thread_has_unread_completion(&app.threads().items()[*index])
-        });
     }
 
     let source = app.worktree_source_directory(app.working_dir());
@@ -795,7 +800,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_list_prioritizes_unread_within_worktree_groups() {
+    async fn thread_list_orders_status_before_recent_activity_within_worktree_groups() {
         use t2code_harness::{ApprovalRequest, RunEvent, RunOutcome};
 
         let repository = git_repository();
@@ -811,6 +816,12 @@ mod tests {
         let source_idle = HarnessThread {
             id: "source-idle".to_owned(),
             name: Some("Source idle".to_owned()),
+            working_dir: Some(source.clone()),
+            ..test_thread()
+        };
+        let source_unread = HarnessThread {
+            id: "source-unread".to_owned(),
+            name: Some("Source unread".to_owned()),
             working_dir: Some(source.clone()),
             ..test_thread()
         };
@@ -859,6 +870,17 @@ mod tests {
         );
         ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Succeeded)));
 
+        ui.app.open_loaded_thread(source_unread.clone(), Vec::new());
+        assert!(
+            ui.app
+                .submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+                .unwrap()
+                .entry_id()
+                .is_some()
+        );
+        ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Succeeded)));
+
         ui.app
             .open_loaded_thread(running_thread.clone(), Vec::new());
         assert!(
@@ -891,11 +913,12 @@ mod tests {
             running_dir_idle,
             running_thread,
             source_idle,
+            source_unread,
             worktree_unread,
             approval_thread,
         ];
         let now = std::time::SystemTime::now();
-        for (thread, seconds) in listed.iter_mut().zip([2, 4, 1, 5, 3, 6]) {
+        for (thread, seconds) in listed.iter_mut().zip([20, 9, 6, 10, 8, 3, 7]) {
             thread.updated_at = Some(now + std::time::Duration::from_secs(seconds));
         }
         let refresh = || test_refresh_results(Ok(listed.clone()));
@@ -907,11 +930,12 @@ mod tests {
             assert_eq!(
                 ids,
                 [
+                    "source-unread",
                     "worktree-unread",
                     "source-idle",
                     "approval-thread",
-                    "running-dir-idle",
                     "running-thread",
+                    "running-dir-idle",
                     "idle-thread",
                 ]
             );
