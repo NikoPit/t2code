@@ -515,7 +515,7 @@ pub trait Harness: Send + Sync {
         settings: &ModelSettings,
     ) -> Result<HarnessThread>;
 
-    async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
+    async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread>;
 
@@ -660,7 +660,7 @@ mod tests {
             Err(HarnessError::NotInstalled.into())
         }
 
-        async fn delete_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<()> {
+        async fn archive_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<()> {
             Ok(())
         }
 

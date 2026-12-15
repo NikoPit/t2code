@@ -19,9 +19,9 @@ pub(super) enum ThreadAction {
     Create,
     ToggleWorktrees,
     Open(HarnessThread),
-    RequestDelete(HarnessThread),
-    Delete(HarnessThread),
-    CancelDelete,
+    RequestArchive(HarnessThread),
+    Archive(HarnessThread),
+    CancelArchive,
 }
 
 pub(crate) mod actions;
@@ -42,7 +42,7 @@ pub(super) struct ThreadListView {
     // Position in the displayed directory groups, not in the backing thread list.
     pub(super) selected: usize,
     pub(super) refresh_requested: bool,
-    pub(super) pending_delete: Option<HarnessThread>,
+    pub(super) pending_archive: Option<HarnessThread>,
     pub(super) models: models::ModelPickerView,
     /// Shows threads beyond the per-directory limit.
     pub(super) show_all: bool,
@@ -231,9 +231,9 @@ impl ThreadListView {
         } else {
             self.draw_footer(frame, areas[2], app, harnesses);
         }
-        if let Some(thread) = &self.pending_delete {
+        if let Some(thread) = &self.pending_archive {
             let area = frame.area();
-            draw_delete_confirmation(frame, area, thread);
+            draw_archive_confirmation(frame, area, thread);
         }
         self.models.draw(frame);
     }
@@ -422,12 +422,12 @@ fn overflow_line(overflow: usize, show_all: bool) -> Line<'static> {
     };
     Line::from(vec![
         Span::styled(format!("    {label} ["), muted),
-        Span::styled("a", muted.add_modifier(Modifier::BOLD)),
+        Span::styled("f", muted.add_modifier(Modifier::BOLD)),
         Span::styled("]", muted),
     ])
 }
 
-fn draw_delete_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread: &HarnessThread) {
+fn draw_archive_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread: &HarnessThread) {
     let width = area.width.min(64);
     let height = area.height.min(4);
     let dialog = Rect {
@@ -440,23 +440,25 @@ fn draw_delete_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread: 
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Red));
+        .border_style(Style::default().fg(Color::Yellow));
     let inner = block.inner(dialog);
     frame.render_widget(block, dialog);
 
     let title_width = inner.width.saturating_sub(10);
     let title = truncate_with_ellipsis(thread_title(thread), title_width);
     let prompt = Line::from(vec![
-        Span::raw("Delete "),
+        Span::raw("Archive "),
         Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
         Span::raw("?"),
     ]);
     let actions = Line::from(vec![
         Span::styled(
             "y",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" Delete    ", Style::default().fg(Color::Red)),
+        Span::styled(" Archive    ", Style::default().fg(Color::Yellow)),
         Span::styled(
             "Esc",
             Style::default()
@@ -549,10 +551,10 @@ mod tests {
             dispatch(&mut ui, event, &harness).await;
             assert_eq!(ui.app.worktree_mode(), WorktreeMode::On);
         }
-        ui.threads.pending_delete = Some(test_thread());
+        ui.threads.pending_archive = Some(test_thread());
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::On);
-        ui.threads.pending_delete = None;
+        ui.threads.pending_archive = None;
         dispatch(&mut ui, key(KeyCode::Char('w')), &harness).await;
         assert_eq!(ui.app.worktree_mode(), WorktreeMode::Off);
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
@@ -749,8 +751,8 @@ mod tests {
         assert_eq!(ui.selected_thread().unwrap().id, "source");
 
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
-        dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
-        assert_eq!(ui.threads.pending_delete.as_ref().unwrap().id, "worktree");
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert_eq!(ui.threads.pending_archive.as_ref().unwrap().id, "worktree");
         dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "other");
         assert!(
@@ -965,7 +967,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_a_thread_requires_confirmation_and_can_be_cancelled() {
+    async fn archiving_a_thread_requires_confirmation_and_can_be_cancelled() {
         let thread = test_thread();
         let thread_id = thread.id.clone();
         let harness = TestHarness::default();
@@ -982,10 +984,10 @@ mod tests {
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
 
-        let request = key(KeyCode::Char('d'));
+        let request = key(KeyCode::Char('a'));
         let action = ui.thread_action_for_event(&request).unwrap();
         ui.run_thread_action(action, &harness).await;
-        assert!(ui.threads.pending_delete.is_some());
+        assert!(ui.threads.pending_archive.is_some());
         assert!(ui.app.threads().active_operation.is_none());
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let row_text = |row| {
@@ -993,29 +995,39 @@ mod tests {
                 .map(|x| terminal.backend().buffer()[(x, row)].symbol())
                 .collect::<String>()
         };
-        assert!(row_text(4).contains("Delete Test thread?"));
+        assert!(row_text(4).contains("Archive Test thread?"));
         assert!(!row_text(4).contains('"'));
-        assert!(row_text(5).contains("y Delete    Esc Cancel"));
+        assert!(row_text(5).contains("y Archive    Esc Cancel"));
         assert!(!row_text(5).contains(['[', ']']));
         let buffer = terminal.backend().buffer();
-        let confirm_key = buffer[(29, 5)].style();
-        let delete_text = buffer[(31, 5)].style();
-        let cancel_key = buffer[(41, 5)].style();
-        let cancel_text = buffer[(45, 5)].style();
-        assert_eq!(confirm_key.fg, Some(Color::Red));
-        assert_eq!(delete_text.fg, confirm_key.fg);
+        let confirm_x = (0..80)
+            .find(|&x| {
+                buffer[(x, 5)].symbol() == "y" && buffer[(x, 5)].style().fg == Some(Color::Yellow)
+            })
+            .unwrap();
+        let confirm_key = buffer[(confirm_x, 5)].style();
+        let archive_text = buffer[(confirm_x + 2, 5)].style();
+        let cancel_x = (0..80)
+            .find(|&x| {
+                buffer[(x, 5)].symbol() == "E" && buffer[(x, 5)].style().fg == Some(Color::Gray)
+            })
+            .unwrap();
+        let cancel_key = buffer[(cancel_x, 5)].style();
+        let cancel_text = buffer[(cancel_x + 4, 5)].style();
+        assert_eq!(confirm_key.fg, Some(Color::Yellow));
+        assert_eq!(archive_text.fg, confirm_key.fg);
         assert!(confirm_key.add_modifier.contains(Modifier::BOLD));
         assert!(!confirm_key.add_modifier.contains(Modifier::UNDERLINED));
-        assert!(!delete_text.add_modifier.contains(Modifier::BOLD));
-        assert!(!delete_text.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!archive_text.add_modifier.contains(Modifier::BOLD));
+        assert!(!archive_text.add_modifier.contains(Modifier::UNDERLINED));
         assert_eq!(cancel_key.fg, Some(Color::Gray));
         assert_eq!(cancel_text.fg, cancel_key.fg);
         assert!(cancel_key.add_modifier.contains(Modifier::BOLD));
         assert!(!cancel_key.add_modifier.contains(Modifier::UNDERLINED));
         assert!(!cancel_text.add_modifier.contains(Modifier::BOLD));
         assert!(!cancel_text.add_modifier.contains(Modifier::UNDERLINED));
-        assert!(!row_text(9).contains("Delete"));
-        assert!(harness.deleted_threads.lock().unwrap().is_empty());
+        assert!(!row_text(9).contains("Archive"));
+        assert!(harness.archived_threads.lock().unwrap().is_empty());
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;
         dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
@@ -1025,7 +1037,7 @@ mod tests {
             &harness,
         )
         .await;
-        assert!(ui.threads.pending_delete.as_ref() == Some(&thread));
+        assert!(ui.threads.pending_archive.as_ref() == Some(&thread));
         assert_eq!(ui.threads.selected, 0);
         assert!(ui.app.threads().active_operation.is_none());
         let quit = Event::Key(crossterm::event::KeyEvent::new(
@@ -1051,7 +1063,7 @@ mod tests {
         );
         assert!(ui.app.threads().active_operation.is_none());
 
-        let request = key(KeyCode::Char('d'));
+        let request = key(KeyCode::Char('a'));
         let action = ui.thread_action_for_event(&request).unwrap();
         ui.run_thread_action(action, &harness).await;
         let confirm = key(KeyCode::Char('y'));
@@ -1066,13 +1078,13 @@ mod tests {
             }]
         );
         assert_eq!(
-            &*harness.deleted_threads.lock().unwrap(),
+            &*harness.archived_threads.lock().unwrap(),
             &[(std::env::temp_dir(), thread_id)]
         );
     }
 
     #[tokio::test]
-    async fn deleting_an_open_thread_can_be_confirmed() {
+    async fn archiving_an_open_thread_can_be_confirmed() {
         let thread = test_thread();
         let thread_id = thread.id.clone();
         let harness = TestHarness::default();
@@ -1086,15 +1098,15 @@ mod tests {
         ui.app
             .open_loaded_thread(thread.clone(), t2code_harness::LoadedThread::default());
 
-        dispatch(&mut ui, key(KeyCode::Char('d')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
 
-        assert!(ui.threads.pending_delete.is_some());
+        assert!(ui.threads.pending_archive.is_some());
         dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
-        assert!(ui.threads.pending_delete.is_none());
+        assert!(ui.threads.pending_archive.is_none());
         assert!(!ui.app.conversation().is_thread_open(&thread));
         assert_eq!(ui.app.threads().items, []);
         assert_eq!(
-            &*harness.deleted_threads.lock().unwrap(),
+            &*harness.archived_threads.lock().unwrap(),
             &[(std::env::temp_dir(), thread_id)]
         );
     }
@@ -1223,7 +1235,7 @@ mod tests {
         for ch in ['d', 'j', 'l', 'm', 'n', 'w', 'a'] {
             dispatch(&mut ui, key(KeyCode::Char(ch)), &harness).await;
         }
-        assert!(ui.threads.pending_delete.is_none());
+        assert!(ui.threads.pending_archive.is_none());
         assert!(!ui.threads.models.is_open());
         assert!(!ui.threads.show_all);
         assert!(harness.created_working_dirs.lock().unwrap().is_empty());
@@ -1255,7 +1267,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn threads_beyond_the_directory_limit_collapse_until_a_is_pressed() {
+    async fn threads_beyond_the_directory_limit_collapse_until_f_is_pressed() {
         let harness = TestHarness::default();
         let first = std::path::PathBuf::from("work/first");
         let second = std::path::PathBuf::from("work/second");
@@ -1281,7 +1293,7 @@ mod tests {
         assert!(!text.iter().any(|line| line.ends_with("Thread 5")));
         assert!(!text.iter().any(|line| line.ends_with("Thread 6")));
         assert!(text.iter().any(|line| line.ends_with("Thread 7")));
-        assert!(text.contains(&"    + 2 more threads [a]".to_owned()));
+        assert!(text.contains(&"    + 2 more threads [f]".to_owned()));
         assert!(text.iter().any(|line| line.ends_with("Other")));
 
         for _ in 0..10 {
@@ -1294,21 +1306,21 @@ mod tests {
         }
         assert_eq!(ui.selected_thread().unwrap().id, "thread-4");
 
-        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('f')), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "thread-4");
         let text = screen_text(&mut ui, 60, 20);
         assert!(text.iter().any(|line| line.ends_with("Thread 5")));
         assert!(text.iter().any(|line| line.ends_with("Thread 6")));
-        assert!(text.contains(&"    Show fewer [a]".to_owned()));
+        assert!(text.contains(&"    Show fewer [f]".to_owned()));
         assert!(!text.iter().any(|line| line.contains("more threads")));
         for _ in 0..10 {
             dispatch(&mut ui, key(KeyCode::Down), &harness).await;
         }
         assert_eq!(ui.selected_thread().unwrap().id, "other");
 
-        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('f')), &harness).await;
         assert_eq!(ui.selected_thread().unwrap().id, "other");
-        assert!(screen_text(&mut ui, 60, 20).contains(&"    + 2 more threads [a]".to_owned()));
+        assert!(screen_text(&mut ui, 60, 20).contains(&"    + 2 more threads [f]".to_owned()));
     }
 
     #[test]
@@ -1324,7 +1336,7 @@ mod tests {
         threads_mut(&mut ui.app).items = numbered_threads(8, &std::env::temp_dir());
         let text = screen_text(&mut ui, 60, 16);
         assert!(text.iter().any(|line| line.ends_with("Thread 7")));
-        assert!(!text.iter().any(|line| line.contains("[a]")));
+        assert!(!text.iter().any(|line| line.contains("[f]")));
     }
 
     #[test]
@@ -1336,7 +1348,7 @@ mod tests {
         );
         threads_mut(&mut ui.app).items = numbered_threads(6, &std::env::temp_dir());
         let text = screen_text(&mut ui, 60, 16);
-        assert!(text.contains(&"    + 1 more thread [a]".to_owned()));
+        assert!(text.contains(&"    + 1 more thread [f]".to_owned()));
     }
 
     #[test]

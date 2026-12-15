@@ -14,7 +14,7 @@ pub(crate) enum ThreadActionOutcome {
         thread: HarnessThread,
         result: anyhow::Result<LoadedThread>,
     },
-    Deleted {
+    Archived {
         thread: HarnessThread,
         result: anyhow::Result<()>,
     },
@@ -42,7 +42,7 @@ impl Tui {
             };
         }
         if key.kind == KeyEventKind::Repeat {
-            if self.threads.pending_delete.is_some() {
+            if self.threads.pending_archive.is_some() {
                 return None;
             }
             return match key.code {
@@ -55,10 +55,10 @@ impl Tui {
                 _ => None,
             };
         }
-        if let Some(thread) = &self.threads.pending_delete {
+        if let Some(thread) = &self.threads.pending_archive {
             return match (key.code, key.modifiers.is_empty()) {
-                (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Delete(thread.clone())),
-                (KeyCode::Esc, _) => Some(ThreadAction::CancelDelete),
+                (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Archive(thread.clone())),
+                (KeyCode::Esc, _) => Some(ThreadAction::CancelArchive),
                 _ => None,
             };
         }
@@ -71,10 +71,10 @@ impl Tui {
             }
             KeyCode::Char('n') if key.modifiers.is_empty() => Some(ThreadAction::Create),
             KeyCode::Char('w') if key.modifiers.is_empty() => Some(ThreadAction::ToggleWorktrees),
-            KeyCode::Char('d') if key.modifiers.is_empty() => self
+            KeyCode::Char('a') if key.modifiers.is_empty() => self
                 .selected_thread()
                 .cloned()
-                .map(ThreadAction::RequestDelete),
+                .map(ThreadAction::RequestArchive),
             _ => None,
         }
     }
@@ -120,13 +120,13 @@ impl Tui {
                     ThreadActionOutcome::Opened { thread, result }
                 }))
             }
-            ThreadAction::RequestDelete(thread) => {
-                self.threads.pending_delete = Some(thread);
+            ThreadAction::RequestArchive(thread) => {
+                self.threads.pending_archive = Some(thread);
                 None
             }
-            ThreadAction::Delete(thread) => {
-                self.threads.pending_delete = None;
-                let thread = self.app.prepare_thread_deletion(&thread).await;
+            ThreadAction::Archive(thread) => {
+                self.threads.pending_archive = None;
+                let thread = self.app.prepare_thread_archive(&thread).await;
                 let working_dir = thread
                     .working_dir
                     .clone()
@@ -134,14 +134,14 @@ impl Tui {
                 let harness = harnesses.resolve_harness(Some(&thread.harness_id));
                 Some(Box::pin(async move {
                     let result = match harness {
-                        Ok(harness) => harness.delete_thread(&working_dir, &thread.id).await,
+                        Ok(harness) => harness.archive_thread(&working_dir, &thread.id).await,
                         Err(error) => Err(error),
                     };
-                    ThreadActionOutcome::Deleted { thread, result }
+                    ThreadActionOutcome::Archived { thread, result }
                 }))
             }
-            ThreadAction::CancelDelete => {
-                self.threads.pending_delete = None;
+            ThreadAction::CancelArchive => {
+                self.threads.pending_archive = None;
                 None
             }
         }
@@ -161,8 +161,8 @@ impl Tui {
                     Err(error) => self.toasts.error(error.to_string()),
                 }
             }
-            ThreadActionOutcome::Deleted { thread, result } => {
-                match self.app.apply_thread_deletion_result(&thread, result) {
+            ThreadActionOutcome::Archived { thread, result } => {
+                match self.app.apply_thread_archive_result(&thread, result) {
                     Ok(()) => {
                         self.threads.selected = self
                             .threads
@@ -337,7 +337,7 @@ impl Tui {
                 return;
             }
             Event::Mouse(mouse) => {
-                if self.threads.pending_delete.is_some() {
+                if self.threads.pending_archive.is_some() {
                     return;
                 }
                 for _ in 0..3 {
@@ -353,7 +353,7 @@ impl Tui {
             }
             _ => return,
         };
-        if self.threads.pending_delete.is_some() {
+        if self.threads.pending_archive.is_some() {
             return;
         }
         if self.threads.is_searching() {
@@ -371,13 +371,13 @@ impl Tui {
                     ModelPickerTarget::NewThread,
                 );
             }
-            KeyCode::Char('a') if key.modifiers.is_empty() => self.toggle_show_all_threads(),
             KeyCode::Char('/') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
                 self.threads.search = Some(ThreadSearch {
                     query: String::new(),
                     previous_selection: self.selected_thread().cloned(),
                 });
             }
+            KeyCode::Char('f') if key.modifiers.is_empty() => self.toggle_show_all_threads(),
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self
                 .threads

@@ -1520,12 +1520,12 @@ mod tests {
                 self.0.create_thread(working_dir, settings).await
             }
 
-            async fn delete_thread(
+            async fn archive_thread(
                 &self,
                 working_dir: &std::path::Path,
                 thread_id: &str,
             ) -> anyhow::Result<()> {
-                self.0.delete_thread(working_dir, thread_id).await
+                self.0.archive_thread(working_dir, thread_id).await
             }
 
             async fn load_thread(

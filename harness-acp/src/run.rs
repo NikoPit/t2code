@@ -15,7 +15,7 @@ use agent_client_protocol::{
             CancelNotification, CompleteElicitationNotification, ContentBlock,
             CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAction as AcpElicitationAction, ElicitationMode as AcpElicitationMode,
-            ElicitationScope, ImageContent, InitializeResponse, LoadSessionRequest,
+            ElicitationScope, ImageContent, InitializeResponse, LoadSessionRequest, Meta,
             NewSessionRequest, PermissionOption, PromptRequest, RequestPermissionOutcome,
             RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
             SessionConfigOption, SessionId, SessionNotification, SessionUpdate, StopReason,
@@ -49,6 +49,7 @@ use crate::{
 pub(crate) struct SessionContext {
     pub(crate) elicitation_hooks: Option<ElicitationHooks>,
     pub(crate) display_name: &'static str,
+    pub(crate) client_meta: Option<Meta>,
     pub(crate) session_configs: Vec<(String, String)>,
     pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
     pub(crate) model_cache: Arc<Mutex<ModelMetadataCache>>,
@@ -451,7 +452,7 @@ async fn drive_session(
 
     let mut pending = Vec::new();
     let initialize = tokio::select! {
-        result = initialize_connection(&connection, context.display_name) => match result {
+        result = initialize_connection(&connection, context.display_name, context.client_meta.clone()) => match result {
             Ok(initialize) => initialize,
             Err(error) => {
                 finish_turn(events, turn_active, RunOutcome::Failed(error::normalize(error))).await;

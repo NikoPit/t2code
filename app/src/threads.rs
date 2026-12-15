@@ -27,7 +27,7 @@ pub enum ThreadOperation {
     Loading,
     Creating,
     Opening { title: String },
-    Deleting,
+    Archiving,
 }
 
 impl ThreadOperation {
@@ -36,7 +36,7 @@ impl ThreadOperation {
             Self::Loading => "Loading threads".into(),
             Self::Creating => "Creating thread".into(),
             Self::Opening { title } => format!("Opening {title}").into(),
-            Self::Deleting => "Deleting thread".into(),
+            Self::Archiving => "Archiving thread".into(),
         }
     }
 }
@@ -396,26 +396,26 @@ impl crate::App {
         }
     }
 
-    pub async fn delete_thread(
+    pub async fn archive_thread(
         &mut self,
         thread: &HarnessThread,
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> Result<()> {
-        let thread = self.prepare_thread_deletion(thread).await;
+        let thread = self.prepare_thread_archive(thread).await;
         let working_dir = thread
             .working_dir
             .clone()
             .unwrap_or_else(|| self.working_dir.clone());
         let result = match harnesses.resolve_harness(Some(&thread.harness_id)) {
-            Ok(harness) => harness.delete_thread(&working_dir, &thread.id).await,
+            Ok(harness) => harness.archive_thread(&working_dir, &thread.id).await,
             Err(error) => Err(error),
         };
-        self.apply_thread_deletion_result(&thread, result)
+        self.apply_thread_archive_result(&thread, result)
     }
 
-    /// Stops the open session and returns the current thread record for deletion.
-    pub async fn prepare_thread_deletion(&mut self, thread: &HarnessThread) -> HarnessThread {
-        self.threads.active_operation = Some(ThreadOperation::Deleting);
+    /// Stops the open session and returns the current thread record for archiving.
+    pub async fn prepare_thread_archive(&mut self, thread: &HarnessThread) -> HarnessThread {
+        self.threads.active_operation = Some(ThreadOperation::Archiving);
         let Some(session_id) = self.conversation.session_id_for_thread(thread) else {
             return thread.clone();
         };
@@ -449,8 +449,8 @@ impl crate::App {
         current_thread.unwrap_or_else(|| thread.clone())
     }
 
-    /// Applies a harness deletion result to the thread list and active operation.
-    pub fn apply_thread_deletion_result(
+    /// Applies a harness archive result to the thread list and active operation.
+    pub fn apply_thread_archive_result(
         &mut self,
         thread: &HarnessThread,
         result: Result<()>,
@@ -540,7 +540,7 @@ mod tests {
     enum Failure {
         List,
         Create,
-        Delete,
+        Archive,
         Load,
     }
 
@@ -581,11 +581,11 @@ mod tests {
             self.inner.create_thread(working_dir, settings).await
         }
 
-        async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
-            if matches!(self.failure, Failure::Delete) {
-                anyhow::bail!("delete failed");
+        async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
+            if matches!(self.failure, Failure::Archive) {
+                anyhow::bail!("archive failed");
             }
-            self.inner.delete_thread(working_dir, thread_id).await
+            self.inner.archive_thread(working_dir, thread_id).await
         }
 
         async fn load_thread(
@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn created_threads_run_in_their_worktrees_and_keep_them_after_deletion() {
+    async fn created_threads_run_in_their_worktrees_and_keep_them_after_archiving() {
         let repository = crate::test_support::git_repository();
         let harness = TestHarness::default();
         let mut app = App::new(repository.path().to_owned(), crate::Config::default());
@@ -681,7 +681,7 @@ mod tests {
             harness.started_working_dirs.lock().unwrap().as_slice(),
             std::slice::from_ref(worktree)
         );
-        app.delete_thread(&thread, &harness).await.unwrap();
+        app.archive_thread(&thread, &harness).await.unwrap();
         assert!(worktree.is_dir());
         assert!(app.threads.items.is_empty());
 
@@ -1045,8 +1045,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleting_a_thread_removes_it_after_backend_success() {
-        let thread = thread("delete-me", "workspace");
+    async fn archiving_a_thread_removes_it_after_backend_success() {
+        let thread = thread("archive-me", "workspace");
         let harness = TestHarness {
             listed_threads: Some(vec![thread.clone()]),
             ..TestHarness::default()
@@ -1054,19 +1054,19 @@ mod tests {
         let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         assert!(app.refresh_threads(&harness).await.updated);
 
-        app.delete_thread(&thread, &harness).await.unwrap();
+        app.archive_thread(&thread, &harness).await.unwrap();
 
         assert!(app.threads.items.is_empty());
         assert_eq!(
-            &*harness.deleted_threads.lock().unwrap(),
-            &[(PathBuf::from("workspace"), "delete-me".to_owned())]
+            &*harness.archived_threads.lock().unwrap(),
+            &[(PathBuf::from("workspace"), "archive-me".to_owned())]
         );
         assert!(app.refresh_threads(&harness).await.updated);
         assert!(app.threads.items.is_empty());
     }
 
     #[tokio::test]
-    async fn deleting_an_open_thread_shuts_down_the_session_first() {
+    async fn archiving_an_open_thread_shuts_down_the_session_first() {
         let thread = thread("open-thread", "workspace");
         let harness = TestHarness {
             listed_threads: Some(vec![thread.clone()]),
@@ -1076,21 +1076,21 @@ mod tests {
         app.refresh_threads(&harness).await;
         app.open_thread(thread.clone(), &harness).await.unwrap();
 
-        app.delete_thread(&thread, &harness).await.unwrap();
+        app.archive_thread(&thread, &harness).await.unwrap();
 
         assert!(!app.conversation.is_thread_open(&thread));
         assert_eq!(
-            &*harness.deleted_threads.lock().unwrap(),
+            &*harness.archived_threads.lock().unwrap(),
             &[(PathBuf::from("workspace"), "open-thread".to_owned())]
         );
         assert!(app.threads.active_operation.is_none());
     }
 
     #[tokio::test]
-    async fn delete_failure_keeps_the_thread_listed_and_reports_the_error() {
-        let thread = thread("delete-me", "workspace");
+    async fn archive_failure_keeps_the_thread_listed_and_reports_the_error() {
+        let thread = thread("archive-me", "workspace");
         let harness = FailingHarness {
-            failure: Failure::Delete,
+            failure: Failure::Archive,
             inner: TestHarness {
                 listed_threads: Some(vec![thread.clone()]),
                 ..TestHarness::default()
@@ -1099,15 +1099,15 @@ mod tests {
         let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         assert!(app.refresh_threads(&harness).await.updated);
 
-        let error = app.delete_thread(&thread, &harness).await.unwrap_err();
+        let error = app.archive_thread(&thread, &harness).await.unwrap_err();
 
         assert_eq!(app.threads.items, [thread]);
-        assert_eq!(error.to_string(), "delete failed");
+        assert_eq!(error.to_string(), "archive failed");
         assert!(app.threads.active_operation.is_none());
     }
 
     #[tokio::test]
-    async fn multi_harness_routes_create_open_prompt_delete_and_partial_refresh() {
+    async fn multi_harness_routes_create_open_prompt_archive_and_partial_refresh() {
         use std::sync::Arc;
         use t2code_harness::HarnessRegistry;
 
@@ -1203,13 +1203,13 @@ mod tests {
         );
         assert!(antigravity.loaded_threads.lock().unwrap().is_empty());
 
-        // Deleting the Codex thread removes only the Codex thread (not Antigravity's colliding id)
-        app.delete_thread(&codex_thread, &harnesses).await.unwrap();
+        // Archiving the Codex thread removes only the Codex thread (not Antigravity's colliding id)
+        app.archive_thread(&codex_thread, &harnesses).await.unwrap();
         assert_eq!(
-            *codex.deleted_threads.lock().unwrap(),
+            *codex.archived_threads.lock().unwrap(),
             [(PathBuf::from("workspace"), "shared-id".to_owned())]
         );
-        assert!(antigravity.deleted_threads.lock().unwrap().is_empty());
+        assert!(antigravity.archived_threads.lock().unwrap().is_empty());
         assert!(
             app.threads
                 .items

@@ -2,6 +2,20 @@
 
 mod elicitation;
 
+fn codex_client_meta() -> serde_json::Map<String, serde_json::Value> {
+    [(
+        "jetbrains".to_owned(),
+        serde_json::json!({
+            "air": {
+                "version": 1,
+                "capabilities": ["sessionIndex"]
+            }
+        }),
+    )]
+    .into_iter()
+    .collect()
+}
+
 t2code_harness_acp::define_acp_harness! {
     /// Codex exposed through its Agent Client Protocol (ACP) adapter (`codex-acp`).
     pub struct CodexHarness {
@@ -14,6 +28,7 @@ t2code_harness_acp::define_acp_harness! {
             request_options: elicitation::request_options,
             reply_text: elicitation::reply_text,
         },
+        initialize_meta: codex_client_meta(),
     }
 }
 
@@ -142,7 +157,7 @@ mod tests {
         );
 
         // 3. Turnless thread lifecycle: create_thread (with model/effort switching + unsupported effort),
-        //    load_thread (must return empty), and delete_thread (must succeed cleanly).
+        //    load_thread (must return empty), and archive_thread (must succeed cleanly).
         if let Some(alt_model) = catalog.models.last() {
             let alt_settings = ModelSettings {
                 model: Some(alt_model.id.clone()),
@@ -160,7 +175,7 @@ mod tests {
                 "expected empty history for turnless thread, got {empty_history:?}"
             );
             harness
-                .delete_thread(dir.path(), &turnless.id)
+                .archive_thread(dir.path(), &turnless.id)
                 .await
                 .unwrap();
             eprintln!(
@@ -463,17 +478,17 @@ mod tests {
         assert_eq!(turn4_outcome, Some(RunOutcome::Cancelled));
         eprintln!("Turn 4 (live cancel) OK");
 
-        // 10. delete_thread cleanup & verify removal from list_threads
+        // 10. archive_thread cleanup & verify removal from list_threads
         harness
-            .delete_thread(dir.path(), &active_thread_id)
+            .archive_thread(dir.path(), &active_thread_id)
             .await
             .unwrap();
-        let after_delete = harness.list_threads(dir.path()).await.unwrap();
+        let after_archive = harness.list_threads(dir.path()).await.unwrap();
         assert!(
-            !after_delete.iter().any(|t| t.id == active_thread_id),
-            "deleted thread {active_thread_id} still present in list_threads"
+            !after_archive.iter().any(|t| t.id == active_thread_id),
+            "archived thread {active_thread_id} still present in list_threads"
         );
-        eprintln!("delete_thread OK: {active_thread_id} removed from listing");
+        eprintln!("archive_thread OK: {active_thread_id} removed from listing");
     }
 
     #[tokio::test]
@@ -572,10 +587,10 @@ mod tests {
         handle_allow.close().await;
         let after_allow_contents = std::fs::read_to_string(&note_path).unwrap();
 
-        // Always delete the temporary session before asserting so we never leak Codex history.
-        let delete_result = harness.delete_thread(dir.path(), &active_id).await;
-        eprintln!("Approval test cleanup: {active_id} -> {delete_result:?}");
-        delete_result.unwrap();
+        // Archive the temporary session before asserting so it does not clutter Codex history.
+        let archive_result = harness.archive_thread(dir.path(), &active_id).await;
+        eprintln!("Approval test cleanup: {active_id} -> {archive_result:?}");
+        archive_result.unwrap();
 
         assert!(saw_deny_prompt, "expected ApprovalRequired for Deny test");
         assert!(
