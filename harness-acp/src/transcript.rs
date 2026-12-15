@@ -6,8 +6,8 @@ use agent_client_protocol::v1::schema::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentActivity, AgentStatus, PromptImage, RunEvent, ThreadMessage, ThreadMessageContent,
-    TranscriptMessageId,
+    AgentActivity, AgentStatus, ContextCost, ContextUsage, PromptImage, RunEvent, ThreadMessage,
+    ThreadMessageContent, TranscriptMessageId,
 };
 
 use crate::activity::{ToolCallTerminalMeta, tool_call_activities};
@@ -85,6 +85,7 @@ impl ToolCallState {
 pub(crate) struct UpdateReducer {
     run_id: Option<u64>,
     tool_calls: HashMap<ToolCallId, ToolCallState>,
+    pub(crate) context_usage: Option<ContextUsage>,
     hidden_tool_call_id_prefixes: Vec<String>,
     next_user_id: u64,
     next_assistant_id: u64,
@@ -161,6 +162,16 @@ impl UpdateReducer {
                     events.extend(self.upsert_tool_call_update(update).live_events());
                 }
             }
+            SessionUpdate::UsageUpdate(usage) => {
+                events.push(RunEvent::ContextUsageUpdate(ContextUsage {
+                    used: usage.used,
+                    size: usage.size,
+                    cost: usage.cost.map(|cost| ContextCost {
+                        amount: cost.amount,
+                        currency: cost.currency,
+                    }),
+                }));
+            }
             SessionUpdate::Notice(notice) => {
                 let text = format_notice(&notice);
                 match notice.severity {
@@ -215,6 +226,16 @@ impl UpdateReducer {
                     self.upsert_tool_call_update(update)
                         .replay_messages(messages);
                 }
+            }
+            SessionUpdate::UsageUpdate(usage) => {
+                self.context_usage = Some(ContextUsage {
+                    used: usage.used,
+                    size: usage.size,
+                    cost: usage.cost.map(|cost| ContextCost {
+                        amount: cost.amount,
+                        currency: cost.currency,
+                    }),
+                });
             }
             _ => {}
         }

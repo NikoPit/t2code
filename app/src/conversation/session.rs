@@ -4,9 +4,9 @@ use std::{
 };
 
 use t2code_harness::{
-    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ElicitationAction,
-    ElicitationRequest, Harness, HarnessThread, ModelSettings, PromptImage, PromptInput, RunEvent,
-    RunOutcome, SessionHandle, ThreadMessage, ThreadMessageContent,
+    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ContextUsage,
+    ElicitationAction, ElicitationRequest, Harness, HarnessThread, LoadedThread, ModelSettings,
+    PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessageContent,
 };
 
 use super::{
@@ -77,6 +77,7 @@ pub struct ThreadSession {
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
     pub session: SessionState,
+    pub context_usage: Option<ContextUsage>,
     active_run_transcript_start: usize,
     running_activity_ids: HashSet<TranscriptMessageId>,
     pub status: Option<AgentStatus>,
@@ -96,6 +97,7 @@ impl ThreadSession {
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
             session: SessionState::Disconnected,
+            context_usage: None,
             active_run_transcript_start: 0,
             running_activity_ids: HashSet::new(),
             status: None,
@@ -106,10 +108,11 @@ impl ThreadSession {
         }
     }
 
-    pub fn open(&mut self, thread: HarnessThread, messages: Vec<ThreadMessage>) {
+    pub fn open(&mut self, thread: HarnessThread, loaded_thread: LoadedThread) {
         self.thread_id_aliases.insert(thread.id.clone());
         self.current_thread = Some(thread);
-        self.transcript = messages
+        self.transcript = loaded_thread
+            .messages
             .into_iter()
             .map(|message| {
                 let content = match message.content {
@@ -131,6 +134,7 @@ impl ThreadSession {
             .collect();
         self.active_run_transcript_start = self.transcript.len();
         self.session = SessionState::Disconnected;
+        self.context_usage = loaded_thread.context_usage;
         self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
@@ -239,6 +243,9 @@ impl ThreadSession {
         match event {
             RunEvent::Status(status) => {
                 self.status = Some(status);
+            }
+            RunEvent::ContextUsageUpdate(usage) => {
+                self.context_usage = Some(usage);
             }
             RunEvent::ThreadIdChanged(id) => {
                 self.thread_id_aliases.insert(id.clone());

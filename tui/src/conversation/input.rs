@@ -201,6 +201,14 @@ impl Tui {
         key: KeyEvent,
         harnesses: &(impl HarnessSet + ?Sized),
     ) {
+        if self.conversation.context_open {
+            if key.code == KeyCode::Esc
+                || (key.code == KeyCode::Char('q') && key.modifiers.is_empty())
+            {
+                self.conversation.context_open = false;
+            }
+            return;
+        }
         if key.code == KeyCode::Esc && self.conversation.selection.active() {
             self.conversation.selection.clear();
             return;
@@ -516,6 +524,10 @@ impl Tui {
                         },
                     );
                     self.conversation.clear_prompt();
+                }
+                super::commands::Command::Context => {
+                    self.conversation.clear_prompt();
+                    self.conversation.context_open = true;
                 }
             }
             return;

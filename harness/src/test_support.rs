@@ -6,8 +6,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Harness, HarnessId, HarnessModel, HarnessThread, ModelCatalog, ModelSettings, ReasoningEffort,
-    SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
+    Harness, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog, ModelSettings,
+    ReasoningEffort, SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Default)]
@@ -146,18 +146,21 @@ impl Harness for TestHarness {
         &self,
         working_dir: &std::path::Path,
         thread_id: &str,
-    ) -> Result<Vec<ThreadMessage>> {
+    ) -> Result<LoadedThread> {
         self.loaded_threads
             .lock()
             .unwrap()
             .push((working_dir.to_owned(), thread_id.to_owned()));
-        Ok(vec![ThreadMessage {
-            id: "saved-user-1".into(),
-            content: ThreadMessageContent::User {
-                text: "Saved prompt".to_owned(),
-                images: Vec::new(),
-            },
-        }])
+        Ok(LoadedThread {
+            messages: vec![ThreadMessage {
+                id: "saved-user-1".into(),
+                content: ThreadMessageContent::User {
+                    text: "Saved prompt".to_owned(),
+                    images: Vec::new(),
+                },
+            }],
+            context_usage: None,
+        })
     }
 
     async fn open_session(

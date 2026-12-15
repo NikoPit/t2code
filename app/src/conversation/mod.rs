@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::PathBuf};
 #[cfg(test)]
 use t2code_harness::AgentActivityKind;
 pub use t2code_harness::TranscriptMessageId;
-use t2code_harness::{AgentActivity, HarnessId, HarnessThread, RunEvent, ThreadMessage};
+use t2code_harness::{AgentActivity, HarnessId, HarnessThread, LoadedThread, RunEvent};
 
 mod run;
 mod session;
@@ -131,7 +131,7 @@ impl Conversation {
         }
     }
 
-    pub fn open(&mut self, thread: HarnessThread, messages: Vec<ThreadMessage>) {
+    pub fn open(&mut self, thread: HarnessThread, loaded_thread: LoadedThread) {
         if self.focus_thread(&thread) {
             if self
                 .focused_session()
@@ -140,7 +140,7 @@ impl Conversation {
                 return;
             }
             if let Some(session) = self.focused_session_mut() {
-                session.open(thread, messages);
+                session.open(thread, loaded_thread);
             }
             return;
         }
@@ -148,7 +148,7 @@ impl Conversation {
         self.next_session_id = self.next_session_id.wrapping_add(1);
         let id = self.next_session_id;
         let mut session = ThreadSession::new();
-        session.open(thread, messages);
+        session.open(thread, loaded_thread);
         self.sessions.insert(id, session);
         self.focused = Some(id);
     }
@@ -301,14 +301,15 @@ mod tests {
     use t2code_harness::test_support::{TestHarness, test_thread};
     use t2code_harness::{
         ActivityStatus, AgentStatus, ApprovalRequest, HarnessError, PromptImage, RunOutcome,
-        SessionCommand, SessionHandle, ThreadMessageContent,
+        SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
 
     fn conversation_app() -> App {
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
-        app.conversation.open(test_thread(), Vec::new());
+        app.conversation
+            .open(test_thread(), LoadedThread::default());
         app
     }
 
@@ -360,7 +361,9 @@ mod tests {
                 .conversation
                 .thread_has_unread_completion(&other_directory)
         );
-        reopened.conversation.open(thread.clone(), Vec::new());
+        reopened
+            .conversation
+            .open(thread.clone(), LoadedThread::default());
         reopened.conversation.mark_focused_completion_seen();
         assert!(
             reopened
@@ -396,12 +399,15 @@ mod tests {
                 model: "unknown".to_owned(),
                 reasoning_effort: "default".to_owned(),
             },
-            vec![ThreadMessage {
-                id: "message-1".into(),
-                content: ThreadMessageContent::Assistant {
-                    text: "Saved answer".to_owned(),
-                },
-            }],
+            LoadedThread {
+                messages: vec![ThreadMessage {
+                    id: "message-1".into(),
+                    content: ThreadMessageContent::Assistant {
+                        text: "Saved answer".to_owned(),
+                    },
+                }],
+                context_usage: None,
+            },
         );
 
         assert_eq!(
@@ -517,7 +523,7 @@ mod tests {
         let mut app = App::new(app_working_dir, crate::Config::default());
         let mut thread = test_thread();
         thread.working_dir = Some(thread_working_dir.clone());
-        app.conversation.open(thread, Vec::new());
+        app.conversation.open(thread, LoadedThread::default());
         assert!(matches!(
             app.submit_prompt("hello".to_owned(), Vec::new(), &harness)
                 .await
@@ -786,7 +792,8 @@ mod tests {
                 ..crate::Config::default()
             },
         );
-        app.conversation.open(test_thread(), Vec::new());
+        app.conversation
+            .open(test_thread(), LoadedThread::default());
         let (event_tx, event_rx) = mpsc::channel(2);
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         {
@@ -841,7 +848,8 @@ mod tests {
             reasoning_effort: "default".to_owned(),
         };
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
-        app.conversation.open(thread_a.clone(), Vec::new());
+        app.conversation
+            .open(thread_a.clone(), LoadedThread::default());
         let session_a = app.conversation.focused_id().unwrap();
         let (events_a, receiver_a) = mpsc::channel(4);
         let (cmd_a, _cmd_rx_a) = mpsc::unbounded_channel();
@@ -857,7 +865,8 @@ mod tests {
             ));
         }
 
-        app.conversation.open(thread_b.clone(), Vec::new());
+        app.conversation
+            .open(thread_b.clone(), LoadedThread::default());
         let session_b = app.conversation.focused_id().unwrap();
         let (events_b, receiver_b) = mpsc::channel(4);
         let (cmd_b, _cmd_rx_b) = mpsc::unbounded_channel();
@@ -942,13 +951,15 @@ mod tests {
             reasoning_effort: "default".to_owned(),
         };
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
-        app.conversation.open(thread_a, Vec::new());
+        app.conversation
+            .open(thread_a, t2code_harness::LoadedThread::default());
         let (events_a, receiver_a) = mpsc::channel(2);
         let (commands_a, _) = mpsc::unbounded_channel();
         app.conversation.focused_session_mut().unwrap().session = SessionState::InTurn(
             SessionHandle::new(receiver_a, commands_a, CancellationToken::new()),
         );
-        app.conversation.open(thread_b, Vec::new());
+        app.conversation
+            .open(thread_b, t2code_harness::LoadedThread::default());
         let (events_b, receiver_b) = mpsc::channel(2);
         let (commands_b, _) = mpsc::unbounded_channel();
         app.conversation.focused_session_mut().unwrap().session = SessionState::InTurn(
@@ -1112,7 +1123,8 @@ mod tests {
         );
         assert!(app.conversation.focused_session().is_none());
 
-        app.conversation.open(test_thread(), Vec::new());
+        app.conversation
+            .open(test_thread(), LoadedThread::default());
         assert_eq!(
             app.submit_prompt(" \n ".to_owned(), Vec::new(), &harness)
                 .await
@@ -1251,21 +1263,24 @@ mod tests {
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation.open(
             test_thread(),
-            vec![
-                ThreadMessage {
-                    id: "user-1".into(),
-                    content: ThreadMessageContent::User {
-                        text: "Saved prompt".to_owned(),
-                        images: Vec::new(),
+            LoadedThread {
+                messages: vec![
+                    ThreadMessage {
+                        id: "user-1".into(),
+                        content: ThreadMessageContent::User {
+                            text: "Saved prompt".to_owned(),
+                            images: Vec::new(),
+                        },
                     },
-                },
-                ThreadMessage {
-                    id: "assistant-1".into(),
-                    content: ThreadMessageContent::Assistant {
-                        text: "Saved reply".to_owned(),
+                    ThreadMessage {
+                        id: "assistant-1".into(),
+                        content: ThreadMessageContent::Assistant {
+                            text: "Saved reply".to_owned(),
+                        },
                     },
-                },
-            ],
+                ],
+                context_usage: None,
+            },
         );
 
         assert!(matches!(
@@ -1516,7 +1531,7 @@ mod tests {
                 &self,
                 working_dir: &std::path::Path,
                 thread_id: &str,
-            ) -> anyhow::Result<Vec<ThreadMessage>> {
+            ) -> anyhow::Result<LoadedThread> {
                 self.0.load_thread(working_dir, thread_id).await
             }
 
