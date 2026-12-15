@@ -749,8 +749,8 @@ impl ModelPickerView {
                         let display_name = entry.model.display_name.as_str();
                         let id = (!id_restates_display_name(display_name, &entry.model.id))
                             .then_some(entry.model.id.as_str())
-                            .filter(|id| display_name.width() + id.width() + 2 <= budget);
-                        let id_width = id.map(|id| id.width() + 2).unwrap_or(0);
+                            .filter(|id| display_name.width() + id.width() + 1 <= budget);
+                        let id_width = id.map(|id| id.width() + 1).unwrap_or(0);
                         let name = truncate_with_ellipsis(
                             display_name,
                             budget.saturating_sub(id_width) as u16,
@@ -774,7 +774,7 @@ impl ModelPickerView {
                         };
                         let mut row_spans = vec![Span::styled(name, name_style)];
                         if let Some(id) = id {
-                            row_spans.push(Span::styled(format!("  {id}"), secondary_style));
+                            row_spans.push(Span::styled(format!(" {id}"), secondary_style));
                         }
                         row_spans.push(Span::raw(padding));
                         row_spans.push(Span::styled(harness, secondary_style));
