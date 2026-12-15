@@ -12,12 +12,13 @@ use t2code_harness::{
 };
 
 /// Maps an ACP `ToolCallStatus` into `t2code`'s `ActivityStatus`.
-pub(crate) fn tool_status(status: ToolCallStatus) -> ActivityStatus {
+pub(crate) fn tool_status(status: ToolCallStatus) -> Option<ActivityStatus> {
     match status {
-        ToolCallStatus::Pending | ToolCallStatus::InProgress => ActivityStatus::Running,
-        ToolCallStatus::Completed => ActivityStatus::Completed,
-        ToolCallStatus::Failed => ActivityStatus::Failed,
-        _ => ActivityStatus::Running,
+        ToolCallStatus::Pending => None,
+        ToolCallStatus::InProgress => Some(ActivityStatus::Running),
+        ToolCallStatus::Completed => Some(ActivityStatus::Completed),
+        ToolCallStatus::Failed => Some(ActivityStatus::Failed),
+        _ => Some(ActivityStatus::Running),
     }
 }
 
@@ -67,7 +68,7 @@ pub(crate) fn tool_call_activities(
     tool_call: &ToolCall,
     terminal_meta: &ToolCallTerminalMeta,
 ) -> Vec<(TranscriptMessageId, AgentActivity)> {
-    let status = Some(tool_status(tool_call.status));
+    let status = tool_status(tool_call.status);
 
     let diffs = tool_call
         .content
@@ -102,41 +103,60 @@ pub(crate) fn tool_call_activities(
 
     let output = extract_output(tool_call, terminal_meta);
 
-    if tool_call.kind == ToolKind::Execute {
-        let command = extract_command(tool_call);
-        return vec![(
-            tool_call.tool_call_id.to_string().into(),
-            AgentActivity {
-                status,
-                kind: AgentActivityKind::CommandExecution {
-                    display_command: display_command(&command),
-                    command,
-                    output,
-                    exit_code: extract_exit_code(
-                        tool_call.raw_output.as_ref(),
-                        terminal_meta.exit_code,
-                    ),
-                },
-            },
-        )];
-    }
-
-    let input = tool_call.raw_input.clone().unwrap_or(Value::Null);
-    if let Some((server, tool)) = tool_call.name.as_deref().and_then(parse_mcp_tool_name) {
-        return vec![(
-            tool_call.tool_call_id.to_string().into(),
-            AgentActivity {
-                status,
-                kind: AgentActivityKind::McpCall {
-                    server,
-                    tool,
+    let mcp = tool_call.name.as_deref().and_then(parse_mcp_tool_name);
+    let kind = match (tool_call.kind, mcp) {
+        (ToolKind::Execute, _) => {
+            let command = extract_command(tool_call);
+            AgentActivityKind::CommandExecution {
+                display_command: display_command(&command),
+                command,
+                output,
+                exit_code: extract_exit_code(
+                    tool_call.raw_output.as_ref(),
+                    terminal_meta.exit_code,
+                ),
+            }
+        }
+        (_, Some((server, tool))) => AgentActivityKind::McpCall {
+            server,
+            tool,
+            input: tool_call.raw_input.clone().unwrap_or(Value::Null),
+            output,
+        },
+        (kind, None) => {
+            let input = tool_call.raw_input.clone().unwrap_or(Value::Null);
+            let name = tool_display_name(tool_call, &input);
+            match kind {
+                ToolKind::Search => AgentActivityKind::Search {
+                    name,
                     input,
                     output,
                 },
-            },
-        )];
-    }
+                ToolKind::Read => AgentActivityKind::Read {
+                    name,
+                    input,
+                    output,
+                },
+                ToolKind::Fetch => AgentActivityKind::Fetch {
+                    name,
+                    input,
+                    output,
+                },
+                _ => AgentActivityKind::ToolCall {
+                    name,
+                    input,
+                    output,
+                },
+            }
+        }
+    };
+    vec![(
+        tool_call.tool_call_id.to_string().into(),
+        AgentActivity { status, kind },
+    )]
+}
 
+fn tool_display_name(tool_call: &ToolCall, input: &Value) -> String {
     let title = (!tool_call.title.trim().is_empty()).then(|| tool_call.title.clone());
     let tool_name = tool_call
         .name
@@ -144,24 +164,12 @@ pub(crate) fn tool_call_activities(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
-    let name = if input.is_null() {
+    if input.is_null() {
         title.or(tool_name)
     } else {
         tool_name.or(title)
     }
-    .unwrap_or_else(|| "Tool".to_owned());
-
-    vec![(
-        tool_call.tool_call_id.to_string().into(),
-        AgentActivity {
-            status,
-            kind: AgentActivityKind::ToolCall {
-                name,
-                input,
-                output,
-            },
-        },
-    )]
+    .unwrap_or_else(|| "Tool".to_owned())
 }
 
 /// Formats a human-readable approval prompt for an ACP permission request.
@@ -448,6 +456,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn pending_tool_calls_are_not_marked_as_running() {
+        let pending = ToolCall::new("call-1", "Run tests").status(ToolCallStatus::Pending);
+        let pending_activity = tool_call_activities(&pending, &ToolCallTerminalMeta::default());
+        assert_eq!(pending_activity[0].1.status, None);
+
+        let running = ToolCall::new("call-1", "Run tests").status(ToolCallStatus::InProgress);
+        let running_activity = tool_call_activities(&running, &ToolCallTerminalMeta::default());
+        assert_eq!(running_activity[0].1.status, Some(ActivityStatus::Running));
+    }
+
+    #[test]
     fn maps_execute_tool_call_with_shell_wrapper_and_exit_code() {
         let tool_call = ToolCall::new("call-1", "Run tests")
             .kind(ToolKind::Execute)
@@ -599,10 +618,11 @@ mod tests {
     }
 
     #[test]
-    fn maps_mcp_and_generic_tool_calls() {
+    fn maps_mcp_and_typed_tool_calls() {
         let empty_meta = ToolCallTerminalMeta::default();
         let mcp = ToolCall::new("mcp-1", "Search docs")
             .name("mcp__docs__search")
+            .kind(ToolKind::Search)
             .status(ToolCallStatus::Completed)
             .raw_input(json!({"query": "acp"}))
             .raw_output(json!("found"));
@@ -619,16 +639,16 @@ mod tests {
             }
         );
 
-        let generic = ToolCall::new("read-1", "Read Cargo.toml")
+        let read = ToolCall::new("read-1", "Read Cargo.toml")
             .name("read_file")
             .kind(ToolKind::Read)
             .status(ToolCallStatus::InProgress)
             .raw_input(json!({"path": "Cargo.toml"}));
         assert_eq!(
-            tool_call_activities(&generic, &empty_meta)[0].1,
+            tool_call_activities(&read, &empty_meta)[0].1,
             AgentActivity {
                 status: Some(ActivityStatus::Running),
-                kind: AgentActivityKind::ToolCall {
+                kind: AgentActivityKind::Read {
                     name: "read_file".to_owned(),
                     input: json!({"path": "Cargo.toml"}),
                     output: None,
@@ -647,13 +667,56 @@ mod tests {
             tool_call_activities(&title_only_read, &read_meta)[0].1,
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
-                kind: AgentActivityKind::ToolCall {
+                kind: AgentActivityKind::Read {
                     name: "Read file '/tmp/note.txt'".to_owned(),
                     input: Value::Null,
                     output: Some("alpha\nbeta\n".to_owned()),
                 },
             }
         );
+    }
+
+    #[test]
+    fn dispatches_search_fetch_and_other_by_kind() {
+        let call = ToolCall::new("tool-1", "Look up results")
+            .name("lookup")
+            .status(ToolCallStatus::InProgress)
+            .raw_input(json!({"query": "acp"}))
+            .raw_output(json!("found"));
+        for kind in [ToolKind::Search, ToolKind::Fetch, ToolKind::Other] {
+            let activities =
+                tool_call_activities(&call.clone().kind(kind), &ToolCallTerminalMeta::default());
+            let name = "lookup".to_owned();
+            let input = json!({"query": "acp"});
+            let output = Some("found".to_owned());
+            let expected = match kind {
+                ToolKind::Search => AgentActivityKind::Search {
+                    name,
+                    input,
+                    output,
+                },
+                ToolKind::Fetch => AgentActivityKind::Fetch {
+                    name,
+                    input,
+                    output,
+                },
+                _ => AgentActivityKind::ToolCall {
+                    name,
+                    input,
+                    output,
+                },
+            };
+            assert_eq!(
+                activities,
+                vec![(
+                    "tool-1".into(),
+                    AgentActivity {
+                        status: Some(ActivityStatus::Running),
+                        kind: expected,
+                    },
+                )]
+            );
+        }
     }
 
     #[test]

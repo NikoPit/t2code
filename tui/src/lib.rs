@@ -9,7 +9,12 @@ mod wrapping;
 #[cfg(test)]
 mod test_support;
 
-use std::{ops::ControlFlow, path::PathBuf, time::Duration};
+use std::{
+    hash::{Hash, Hasher},
+    ops::ControlFlow,
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::Result;
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -26,7 +31,9 @@ use ratatui::{DefaultTerminal, Terminal, backend::Backend};
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use conversation::{ConversationLocation, ConversationView};
+use conversation::{
+    ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
+};
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
 use t2code_harness::{HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
@@ -34,6 +41,29 @@ use threads::{ThreadListView, models::HarnessCatalogResult};
 const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 const THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[cfg(not(test))]
+fn notify_for_run_event(event: Option<&RunEvent>) {
+    let notification = match event {
+        Some(RunEvent::Finished(_)) => Some(("Thread completed", "An agent thread has finished.")),
+        Some(RunEvent::ApprovalRequired(_)) => {
+            Some(("Approval needed", "An agent is waiting for approval."))
+        }
+        Some(RunEvent::ElicitationRequired(_)) => {
+            Some(("Input needed", "An agent is waiting for your input."))
+        }
+        _ => None,
+    };
+    if let Some((title, message)) = notification {
+        tokio::task::spawn_blocking(move || {
+            let _ = notify_rust::Notification::new()
+                .appname("t2code")
+                .summary(title)
+                .body(message)
+                .show();
+        });
+    }
+}
 
 pub(crate) fn spinner_glyph(frame: usize) -> &'static str {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -67,11 +97,31 @@ struct Tui {
     screen: Screen,
     harnesses: Vec<HarnessDescriptor>,
     threads: ThreadListView,
+    pending_thread_refresh: Option<Vec<HarnessThreadListResult>>,
     conversation: ConversationView,
     toasts: toast::Toasts,
     image_picker: Option<Picker>,
+    clipboard_image_loader: ClipboardImageLoader,
     spinner_frame: usize,
     quit_deadline: Option<Instant>,
+}
+
+fn draft_path(working_dir: &std::path::Path, harness_id: &str, thread_id: &str) -> Option<PathBuf> {
+    let state_dir = std::env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    working_dir.hash(&mut hasher);
+    harness_id.hash(&mut hasher);
+    thread_id.hash(&mut hasher);
+    Some(
+        state_dir
+            .join("t2code/drafts")
+            .join(format!("{:016x}.txt", hasher.finish())),
+    )
 }
 
 impl Tui {
@@ -81,9 +131,11 @@ impl Tui {
             screen: Screen::Threads,
             harnesses,
             threads: ThreadListView::default(),
+            pending_thread_refresh: None,
             conversation: ConversationView::default(),
             toasts: toast::Toasts::default(),
             image_picker: None,
+            clipboard_image_loader: load_clipboard_image,
             spinner_frame: 0,
             quit_deadline: None,
         }
@@ -140,6 +192,10 @@ impl Tui {
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> ControlFlow<()> {
         self.reset_quit_on_input(&event);
+        if self.screen == Screen::Threads && self.threads.is_searching() {
+            self.handle_threads_event(event, harnesses).await;
+            return ControlFlow::Continue(());
+        }
         if let Event::Key(key) = &event {
             let picker_navigation = self.threads.models.is_open()
                 && key.kind == KeyEventKind::Repeat
@@ -209,6 +265,8 @@ impl Tui {
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
+        #[cfg(not(test))]
+        notify_for_run_event(update.event.as_ref());
         let mut selected_thread = (self.screen == Screen::Threads)
             .then(|| self.selected_thread().cloned())
             .flatten();
@@ -280,11 +338,65 @@ impl Tui {
         {
             return;
         }
+        if !self.conversation.pending_images.is_empty() {
+            return;
+        }
         let Some(pending) = self.app.take_failed_follow_up() else {
             return;
         };
+        if let Some(previews) = self
+            .app
+            .conversation()
+            .focused_id()
+            .and_then(|id| self.conversation.sent_image_previews.get_mut(&id))
+        {
+            previews.remove(&format!("accepted-{}", pending.id).into());
+        }
         self.conversation.input.insert_str(&pending.text);
+        for image in pending.images {
+            let preview = self
+                .image_picker
+                .as_ref()
+                .and_then(|picker| crate::conversation::image_preview(picker, &image));
+            self.conversation.add_pasted_image(image, preview);
+        }
         self.conversation.history_scroll = 0;
+    }
+
+    fn current_draft_path(&self) -> Option<PathBuf> {
+        let session = self.app.conversation().focused_session()?;
+        let thread = session.current_thread.as_ref()?;
+        let working_dir = thread
+            .working_dir
+            .as_deref()
+            .unwrap_or(self.app.working_dir());
+        draft_path(working_dir, thread.harness_id.as_ref(), &thread.id)
+    }
+
+    fn load_current_draft(&mut self) {
+        let Some(path) = self.current_draft_path() else {
+            return;
+        };
+        if let Ok(draft) = std::fs::read_to_string(path) {
+            self.conversation.restore_draft(&draft);
+        }
+    }
+
+    fn save_current_draft(&mut self) {
+        if self.screen != Screen::Conversation {
+            return;
+        }
+        let Some(path) = self.current_draft_path() else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        let result = std::fs::create_dir_all(parent)
+            .and_then(|()| std::fs::write(&path, self.conversation.input.lines().join("\n")));
+        if let Err(error) = result {
+            self.toasts.error(format!("Could not save draft: {error}"));
+        }
     }
 }
 
@@ -511,9 +623,11 @@ where
                 ui.threads.models.apply_catalogs(results, &mut ui.app);
             }
             RuntimeInput::ThreadsLoaded(results) => {
+                let initial_load = initial_thread_load_pending;
                 initial_thread_load_pending = false;
                 thread_load = None;
-                ui.apply_thread_refresh_results(results);
+                ui.threads.refresh_requested = false;
+                ui.finish_thread_refresh(results, !initial_load);
             }
             RuntimeInput::ThreadActionFinished(outcome) => {
                 pending_action = None;
@@ -544,8 +658,12 @@ where
                         thread_load = None;
                     }
                     pending_action = ui.start_thread_action(action, harnesses).await;
-                } else if ui.handle_terminal_event(event, harnesses).await.is_break() {
-                    break;
+                } else {
+                    let should_quit = ui.handle_terminal_event(event, harnesses).await.is_break();
+                    ui.save_current_draft();
+                    if should_quit {
+                        break;
+                    }
                 }
             }
             RuntimeInput::Terminal(Some(Err(error))) => return Err(error.into()),
@@ -742,6 +860,37 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
 
         assert_eq!(ui.screen, Screen::Threads);
+    }
+
+    #[test]
+    fn completed_refresh_waits_until_the_thread_menu_is_reopened() {
+        let initial_thread = test_thread();
+        let refreshed_thread = HarnessThread {
+            id: "refreshed-thread".to_owned(),
+            ..test_thread()
+        };
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.app
+            .apply_thread_refresh_results(test_refresh_results(Ok(vec![initial_thread.clone()])));
+        ui.threads.selected = 0;
+        ui.app.mark_threads_loading();
+
+        ui.finish_thread_refresh(
+            test_refresh_results(Ok(vec![refreshed_thread.clone()])),
+            true,
+        );
+
+        assert_eq!(ui.selected_thread(), Some(&initial_thread));
+        assert!(ui.app.threads().active_operation().is_none());
+
+        ui.screen = Screen::Conversation;
+        ui.show_threads();
+
+        assert_eq!(ui.selected_thread(), Some(&refreshed_thread));
     }
 
     #[tokio::test]
@@ -1173,7 +1322,8 @@ mod tests {
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &[""]);
 
-        ui.app.open_loaded_thread(test_thread(), Vec::new());
+        ui.app
+            .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
         let (events, receiver) = mpsc::channel(1);
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
@@ -1330,7 +1480,8 @@ mod tests {
                 .is_break()
         );
 
-        ui.app.open_loaded_thread(test_thread(), Vec::new());
+        ui.app
+            .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
         assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
     }

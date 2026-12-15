@@ -1,5 +1,7 @@
 //! Codex harness implemented as a thin wrapper over `t2code-harness-acp`.
 
+mod elicitation;
+
 t2code_harness_acp::define_acp_harness! {
     /// Codex exposed through its Agent Client Protocol (ACP) adapter (`codex-acp`).
     pub struct CodexHarness {
@@ -7,6 +9,11 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Codex",
         default_command: "codex-acp",
         default_args: [],
+        hidden_tool_call_id_prefixes: ["guardian_assessment:"],
+        elicitation_hooks: t2code_harness_acp::ElicitationHooks {
+            request_options: elicitation::request_options,
+            reply_text: elicitation::reply_text,
+        },
     }
 }
 
@@ -149,7 +156,7 @@ mod tests {
             assert_ne!(turnless.reasoning_effort, "default");
             let empty_history = harness.load_thread(dir.path(), &turnless.id).await.unwrap();
             assert!(
-                empty_history.is_empty(),
+                empty_history.messages.is_empty(),
                 "expected empty history for turnless thread, got {empty_history:?}"
             );
             harness
@@ -322,15 +329,16 @@ mod tests {
             .load_thread(dir.path(), &active_thread_id)
             .await
             .unwrap();
-        eprintln!("load_thread OK: {} messages", history.len());
+        eprintln!("load_thread OK: {} messages", history.messages.len());
         assert!(
             history
+                .messages
                 .iter()
                 .any(|m| matches!(&m.content, ThreadMessageContent::User { text, .. } if text.contains("PONG"))),
             "history missing Turn 1 user message: {history:?}"
         );
         assert!(
-            history.iter().any(|m| matches!(
+            history.messages.iter().any(|m| matches!(
                 &m.content,
                 ThreadMessageContent::Activity(activity)
                     if matches!(
@@ -345,7 +353,7 @@ mod tests {
             "replayed history missing CommandExecution with output and exit_code=0: {history:?}"
         );
         assert!(
-            history.iter().any(|m| matches!(
+            history.messages.iter().any(|m| matches!(
                 &m.content,
                 ThreadMessageContent::Activity(activity)
                     if matches!(

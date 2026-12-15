@@ -1,18 +1,18 @@
 use std::{future::Future, pin::Pin};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use t2code_app::threads::HarnessThreadListResult;
-use t2code_harness::{HarnessSet, HarnessThread, ThreadMessage};
+use t2code_harness::{HarnessSet, HarnessThread, LoadedThread};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
-use super::{ThreadAction, displayed_threads};
+use super::{ThreadAction, ThreadSearch, displayed_threads};
 
 pub(crate) enum ThreadActionOutcome {
     Created(anyhow::Result<HarnessThread>),
     Opened {
         thread: HarnessThread,
-        result: anyhow::Result<Vec<ThreadMessage>>,
+        result: anyhow::Result<LoadedThread>,
     },
     Deleted {
         thread: HarnessThread,
@@ -32,6 +32,14 @@ impl Tui {
         };
         if key.kind == KeyEventKind::Release {
             return None;
+        }
+        if self.threads.is_searching() {
+            return match (key.code, key.modifiers, key.kind) {
+                (KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press) => {
+                    self.selected_thread().cloned().map(ThreadAction::Open)
+                }
+                _ => None,
+            };
         }
         if key.kind == KeyEventKind::Repeat {
             if self.threads.pending_delete.is_some() {
@@ -118,7 +126,7 @@ impl Tui {
             }
             ThreadAction::Delete(thread) => {
                 self.threads.pending_delete = None;
-                self.app.prepare_thread_deletion(&thread).await;
+                let thread = self.app.prepare_thread_deletion(&thread).await;
                 let working_dir = thread
                     .working_dir
                     .clone()
@@ -215,6 +223,19 @@ impl Tui {
         }
     }
 
+    pub(crate) fn finish_thread_refresh(
+        &mut self,
+        results: Vec<HarnessThreadListResult>,
+        defer_while_threads_visible: bool,
+    ) {
+        if defer_while_threads_visible && self.screen == Screen::Threads {
+            self.app.finish_threads_loading();
+            self.pending_thread_refresh = Some(results);
+            return;
+        }
+        self.apply_thread_refresh_results(results);
+    }
+
     pub(crate) fn restore_thread_selection(&mut self, selected: Option<&HarnessThread>) {
         self.threads.selected = selected
             .and_then(|selected| {
@@ -229,7 +250,11 @@ impl Tui {
     }
 
     pub(crate) fn show_threads(&mut self) {
+        if let Some(results) = self.pending_thread_refresh.take() {
+            self.apply_thread_refresh_results(results);
+        }
         self.screen = Screen::Threads;
+        self.threads.search = None;
         if let Some(current) = self
             .app
             .conversation()
@@ -242,6 +267,49 @@ impl Tui {
         }
         self.app.mark_threads_loading();
         self.threads.refresh_requested = true;
+    }
+
+    fn edit_thread_search(&mut self, edit: impl FnOnce(&mut String)) {
+        let selected = self.selected_thread().cloned();
+        let search = self
+            .threads
+            .search
+            .as_mut()
+            .expect("thread search is active");
+        edit(&mut search.query);
+        self.threads.selected = 0;
+        self.restore_thread_selection(selected.as_ref());
+    }
+
+    fn handle_thread_search_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc, KeyModifiers::NONE)
+            | (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL)
+                if key.kind == KeyEventKind::Press =>
+            {
+                let search = self.threads.search.take().expect("thread search is active");
+                self.threads.selected = 0;
+                self.restore_thread_selection(search.previous_selection.as_ref());
+            }
+            (KeyCode::Up, KeyModifiers::NONE)
+            | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => self.threads.move_selection_up(),
+            (KeyCode::Down, KeyModifiers::NONE)
+            | (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => self
+                .threads
+                .move_selection_down(self.displayed_thread_count()),
+            (KeyCode::Backspace, KeyModifiers::NONE) => self.edit_thread_search(|query| {
+                query.pop();
+            }),
+            (KeyCode::Char(ch), modifiers)
+                if (modifiers - KeyModifiers::SHIFT).is_empty() && !ch.is_control() =>
+            {
+                self.edit_thread_search(|query| query.push(ch));
+            }
+            _ => {}
+        }
     }
 
     pub(crate) async fn handle_threads_event(
@@ -262,6 +330,12 @@ impl Tui {
         }
         let key = match event {
             Event::Key(key) => key,
+            Event::Paste(text) if self.threads.is_searching() => {
+                self.edit_thread_search(|query| {
+                    query.extend(text.chars().filter(|ch| !ch.is_control()))
+                });
+                return;
+            }
             Event::Mouse(mouse) => {
                 if self.threads.pending_delete.is_some() {
                     return;
@@ -282,6 +356,10 @@ impl Tui {
         if self.threads.pending_delete.is_some() {
             return;
         }
+        if self.threads.is_searching() {
+            self.handle_thread_search_key(key);
+            return;
+        }
         match key.code {
             KeyCode::Esc if key.modifiers.is_empty() => {
                 self.toasts.clear();
@@ -294,6 +372,12 @@ impl Tui {
                 );
             }
             KeyCode::Char('a') if key.modifiers.is_empty() => self.toggle_show_all_threads(),
+            KeyCode::Char('/') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                self.threads.search = Some(ThreadSearch {
+                    query: String::new(),
+                    previous_selection: self.selected_thread().cloned(),
+                });
+            }
             KeyCode::Up => self.threads.move_selection_up(),
             KeyCode::Down => self
                 .threads

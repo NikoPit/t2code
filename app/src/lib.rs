@@ -121,9 +121,9 @@ impl App {
     pub fn open_loaded_thread(
         &mut self,
         thread: t2code_harness::HarnessThread,
-        messages: Vec<t2code_harness::ThreadMessage>,
+        loaded_thread: t2code_harness::LoadedThread,
     ) {
-        self.conversation.open(thread, messages);
+        self.conversation.open(thread, loaded_thread);
         self.threads.active_operation = None;
     }
 

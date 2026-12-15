@@ -1,11 +1,13 @@
 use super::{HarnessDescriptor, Screen, Tui};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui_image::{picker::Picker, protocol::Protocol};
 use t2code_app::{
     conversation::{TranscriptContent, TranscriptEntry},
     threads::HarnessThreadListResult,
 };
 use t2code_harness::{
-    AgentActivityKind, HarnessId, HarnessSet, HarnessThread, RunEvent, test_support::test_thread,
+    AgentActivityKind, HarnessId, HarnessSet, HarnessThread, PromptImage, RunEvent,
+    test_support::test_thread,
 };
 
 pub(super) fn test_harnesses() -> Vec<HarnessDescriptor> {
@@ -31,7 +33,10 @@ pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
         TranscriptContent::Activity(activity) => match &activity.kind {
             AgentActivityKind::CommandExecution { command, .. } => command,
             AgentActivityKind::FileChange { change } => &change.path,
-            AgentActivityKind::ToolCall { name, .. } => name,
+            AgentActivityKind::Search { name, .. }
+            | AgentActivityKind::Read { name, .. }
+            | AgentActivityKind::Fetch { name, .. }
+            | AgentActivityKind::ToolCall { name, .. } => name,
             AgentActivityKind::McpCall { tool, .. } => tool,
         },
     }
@@ -45,9 +50,17 @@ pub(super) fn conversation_ui() -> Tui {
     );
     ui.app
         .apply_thread_refresh_results(test_refresh_results(Ok(vec![test_thread()])));
-    ui.app.open_loaded_thread(test_thread(), Vec::new());
+    ui.app
+        .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
+    ui.clipboard_image_loader = no_clipboard_image;
     ui.screen = Screen::Conversation;
     ui
+}
+
+fn no_clipboard_image(
+    _picker: Option<Picker>,
+) -> std::result::Result<(PromptImage, Option<Protocol>), String> {
+    Err("test clipboard has no image".to_owned())
 }
 
 pub(super) fn key(code: KeyCode) -> Event {

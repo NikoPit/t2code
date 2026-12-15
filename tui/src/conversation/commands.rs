@@ -2,6 +2,7 @@
 pub(super) enum Command {
     Fork,
     Model,
+    Context,
 }
 
 impl Command {
@@ -9,6 +10,7 @@ impl Command {
         match self {
             Self::Fork => "/fork",
             Self::Model => "/model",
+            Self::Context => "/context",
         }
     }
 
@@ -16,16 +18,18 @@ impl Command {
         match self {
             Self::Fork => "Fork this conversation",
             Self::Model => "Select model and reasoning effort",
+            Self::Context => "Show context usage",
         }
     }
 }
 
-const COMMANDS: [Command; 2] = [Command::Fork, Command::Model];
+const COMMANDS: [Command; 3] = [Command::Fork, Command::Model, Command::Context];
 
 pub(super) fn parse(input: &str) -> Option<Command> {
     match input.trim() {
         "/fork" => Some(Command::Fork),
         "/model" => Some(Command::Model),
+        "/context" => Some(Command::Context),
         _ => None,
     }
 }

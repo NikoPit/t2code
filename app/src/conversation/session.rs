@@ -4,9 +4,9 @@ use std::{
 };
 
 use t2code_harness::{
-    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, Harness, HarnessThread,
-    ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessage,
-    ThreadMessageContent,
+    ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ContextUsage,
+    ElicitationAction, ElicitationRequest, Harness, HarnessThread, LoadedThread, ModelSettings,
+    PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessageContent,
 };
 
 use super::{
@@ -77,10 +77,12 @@ pub struct ThreadSession {
     pub transcript: Vec<TranscriptEntry>,
     pub pending_follow_ups: Vec<PendingFollowUp>,
     pub session: SessionState,
+    pub context_usage: Option<ContextUsage>,
     active_run_transcript_start: usize,
     running_activity_ids: HashSet<TranscriptMessageId>,
     pub status: Option<AgentStatus>,
     pub approvals: VecDeque<ApprovalRequest>,
+    pub elicitations: VecDeque<ElicitationRequest>,
     next_local_entry_id: usize,
     next_follow_up_id: u64,
 }
@@ -95,19 +97,22 @@ impl ThreadSession {
             transcript: Vec::new(),
             pending_follow_ups: Vec::new(),
             session: SessionState::Disconnected,
+            context_usage: None,
             active_run_transcript_start: 0,
             running_activity_ids: HashSet::new(),
             status: None,
             approvals: VecDeque::new(),
+            elicitations: VecDeque::new(),
             next_local_entry_id: 0,
             next_follow_up_id: 0,
         }
     }
 
-    pub fn open(&mut self, thread: HarnessThread, messages: Vec<ThreadMessage>) {
+    pub fn open(&mut self, thread: HarnessThread, loaded_thread: LoadedThread) {
         self.thread_id_aliases.insert(thread.id.clone());
         self.current_thread = Some(thread);
-        self.transcript = messages
+        self.transcript = loaded_thread
+            .messages
             .into_iter()
             .map(|message| {
                 let content = match message.content {
@@ -129,8 +134,10 @@ impl ThreadSession {
             .collect();
         self.active_run_transcript_start = self.transcript.len();
         self.session = SessionState::Disconnected;
+        self.context_usage = loaded_thread.context_usage;
         self.running_activity_ids.clear();
         self.approvals.clear();
+        self.elicitations.clear();
         self.pending_follow_ups.clear();
         self.status = None;
     }
@@ -155,6 +162,7 @@ impl ThreadSession {
         self.session = SessionState::Disconnected;
         self.running_activity_ids.clear();
         self.approvals.clear();
+        self.elicitations.clear();
         self.sync_background_status();
     }
 
@@ -164,6 +172,7 @@ impl ThreadSession {
         }
         self.running_activity_ids.clear();
         self.approvals.clear();
+        self.elicitations.clear();
         self.sync_background_status();
     }
 
@@ -235,6 +244,9 @@ impl ThreadSession {
             RunEvent::Status(status) => {
                 self.status = Some(status);
             }
+            RunEvent::ContextUsageUpdate(usage) => {
+                self.context_usage = Some(usage);
+            }
             RunEvent::ThreadIdChanged(id) => {
                 self.thread_id_aliases.insert(id.clone());
                 if let Some(thread) = &mut self.current_thread {
@@ -251,6 +263,16 @@ impl ThreadSession {
                     content: TranscriptContent::Assistant { text },
                 });
             }
+            RunEvent::UserMessage { text } => {
+                self.push_local_entry(
+                    "user-message",
+                    TranscriptContent::User {
+                        text,
+                        images: Vec::new(),
+                    },
+                );
+                self.active_run_transcript_start = self.transcript.len();
+            }
             RunEvent::Activity { item_id, activity } => {
                 if self.session.is_connected() && activity.status == Some(ActivityStatus::Running) {
                     self.running_activity_ids.insert(item_id.clone());
@@ -261,7 +283,10 @@ impl ThreadSession {
                     id: item_id,
                     content: TranscriptContent::Activity(activity),
                 });
-                if !self.has_active_turn() && self.approvals.is_empty() {
+                if !self.has_active_turn()
+                    && self.approvals.is_empty()
+                    && self.elicitations.is_empty()
+                {
                     self.sync_background_status();
                 }
             }
@@ -275,7 +300,10 @@ impl ThreadSession {
                         self.active_run_transcript_start -= 1;
                     }
                 }
-                if !self.has_active_turn() && self.approvals.is_empty() {
+                if !self.has_active_turn()
+                    && self.approvals.is_empty()
+                    && self.elicitations.is_empty()
+                {
                     self.sync_background_status();
                 }
             }
@@ -313,14 +341,15 @@ impl ThreadSession {
                 self.approvals.push_back(request);
             }
             RunEvent::ApprovalResolved { id } => {
-                self.approvals.retain(|request| request.id != id);
-                if self.approvals.is_empty() {
-                    if self.has_active_turn() {
-                        self.status = Some(AgentStatus::Working);
-                    } else {
-                        self.sync_background_status();
-                    }
-                }
+                self.resolve_approval(&id);
+            }
+            RunEvent::ElicitationRequired(request) => {
+                self.elicitations.push_back(request);
+                self.sync_waiting_status();
+            }
+            RunEvent::ElicitationResolved { id } => {
+                self.elicitations.retain(|request| request.id != id);
+                self.sync_waiting_status();
             }
             RunEvent::Finished(outcome) => {
                 for pending in &mut self.pending_follow_ups {
@@ -356,6 +385,7 @@ impl ThreadSession {
                 }
                 self.active_run_transcript_start = self.transcript.len();
                 self.approvals.clear();
+                self.elicitations.clear();
             }
         }
     }
@@ -389,14 +419,46 @@ impl ThreadSession {
             return Ok(());
         }
         session.respond(id.clone(), decision).await?;
+        self.resolve_approval(&id);
+        Ok(())
+    }
+
+    pub(super) fn has_blocking_elicitation(&self) -> bool {
+        self.elicitations.iter().any(|request| request.blocks_turn)
+    }
+
+    fn resolve_approval(&mut self, id: &str) {
+        let previous_count = self.approvals.len();
         self.approvals.retain(|approval| approval.id != id);
+        if self.approvals.len() != previous_count {
+            self.sync_waiting_status();
+        }
+    }
+
+    fn sync_waiting_status(&mut self) {
         if !self.approvals.is_empty() {
             self.status = Some(AgentStatus::WaitingForApproval);
+        } else if self.has_blocking_elicitation() {
+            self.status = Some(AgentStatus::WaitingForInput);
         } else if self.has_active_turn() {
             self.status = Some(AgentStatus::Working);
         } else {
             self.status = None;
             self.sync_background_status();
+        }
+    }
+
+    pub(super) async fn respond_to_elicitation(
+        &mut self,
+        id: String,
+        action: ElicitationAction,
+    ) -> anyhow::Result<()> {
+        if let Some(session) = self.session.handle()
+            && self.elicitations.iter().any(|request| request.id == id)
+        {
+            session.respond_elicitation(id.clone(), action).await?;
+            self.elicitations.retain(|request| request.id != id);
+            self.sync_waiting_status();
         }
         Ok(())
     }
@@ -417,6 +479,9 @@ impl ThreadSession {
             return Ok(PromptSubmission::Ignored);
         }
 
+        if !self.elicitations.is_empty() {
+            anyhow::bail!("Resolve the pending question first");
+        }
         if self.has_active_turn() {
             if !self.approvals.is_empty() {
                 anyhow::bail!("Resolve the pending approval first");
@@ -445,6 +510,7 @@ impl ThreadSession {
         }
 
         self.approvals.clear();
+        self.elicitations.clear();
         self.status = Some(AgentStatus::Starting);
         if let Some(thread) = &mut self.current_thread
             && thread.preview.trim().is_empty()

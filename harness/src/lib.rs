@@ -1,9 +1,15 @@
+mod elicitation;
 mod error;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
 
+pub use elicitation::{
+    ElicitationAction, ElicitationCustomAnswer, ElicitationField, ElicitationFieldKind,
+    ElicitationForm, ElicitationMode, ElicitationOption, ElicitationRequest, ElicitationResponse,
+    ElicitationStringFormat, ElicitationUrl, ElicitationValue,
+};
 pub use error::HarnessError;
 
 use std::{
@@ -60,6 +66,25 @@ pub struct HarnessModel {
 pub struct ModelCatalog {
     pub models: Vec<HarnessModel>,
     pub default_settings: ModelSettings,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub size: u64,
+    pub cost: Option<ContextCost>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadedThread {
+    pub messages: Vec<ThreadMessage>,
+    pub context_usage: Option<ContextUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextCost {
+    pub amount: f64,
+    pub currency: String,
 }
 
 /// Identifies a registered harness (for example, `"codex"` or `"antigravity"`).
@@ -166,7 +191,21 @@ pub enum AgentActivityKind {
     FileChange {
         change: FileChange,
     },
-    // Named calls represent built-in tools such as Claude Code's Edit or Pi's read.
+    Search {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+    Read {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
+    Fetch {
+        name: String,
+        input: serde_json::Value,
+        output: Option<String>,
+    },
     #[allow(dead_code)]
     ToolCall {
         name: String,
@@ -228,6 +267,7 @@ pub enum AgentStatus {
     Working,
     RunningInBackground,
     WaitingForApproval,
+    WaitingForInput,
     Cancelling,
     Custom { text: String, show_spinner: bool },
 }
@@ -239,6 +279,7 @@ impl AgentStatus {
             Self::Working => "Working",
             Self::RunningInBackground => "Running in background",
             Self::WaitingForApproval => "Waiting for approval",
+            Self::WaitingForInput => "Waiting for input",
             Self::Cancelling => "Cancelling",
             Self::Custom { text, .. } => text,
         }
@@ -247,7 +288,7 @@ impl AgentStatus {
     pub fn show_spinner(&self) -> bool {
         match self {
             Self::Starting | Self::Working | Self::RunningInBackground | Self::Cancelling => true,
-            Self::WaitingForApproval => false,
+            Self::WaitingForApproval | Self::WaitingForInput => false,
             Self::Custom { show_spinner, .. } => *show_spinner,
         }
     }
@@ -256,6 +297,7 @@ impl AgentStatus {
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(AgentStatus),
+    ContextUsageUpdate(ContextUsage),
     ThreadIdChanged(String),
     /// Incremental assistant text that the consumer should append to the item.
     AssistantTextDelta {
@@ -265,6 +307,10 @@ pub enum RunEvent {
     /// Complete assistant text for an item, replacing any streamed text for that item.
     AssistantMessage {
         item_id: TranscriptMessageId,
+        text: String,
+    },
+    /// A user message to append without sending another prompt.
+    UserMessage {
         text: String,
     },
     Activity {
@@ -290,6 +336,10 @@ pub enum RunEvent {
     ApprovalResolved {
         id: String,
     },
+    ElicitationRequired(ElicitationRequest),
+    ElicitationResolved {
+        id: String,
+    },
     Finished(RunOutcome),
 }
 
@@ -310,6 +360,7 @@ pub enum SessionCommand {
     },
     FollowUp(FollowUpRequest),
     Approval(ApprovalResponse),
+    Elicitation(ElicitationResponse),
     CancelTurn,
     Close {
         done: oneshot::Sender<()>,
@@ -357,6 +408,13 @@ impl SessionHandle {
         self.events.recv().await
     }
 
+    pub fn poll_next_event(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<RunEvent>> {
+        self.events.poll_recv(context)
+    }
+
     /// Sends a prompt turn to this session and waits for the backend to accept it.
     pub async fn send_prompt(&self, input: PromptInput) -> Result<()> {
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -396,6 +454,16 @@ impl SessionHandle {
     pub async fn respond(&self, id: String, decision: ApprovalDecision) -> Result<()> {
         self.commands
             .send(SessionCommand::Approval(ApprovalResponse { id, decision }))
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))
+    }
+
+    /// Responds to a structured request from the backend.
+    pub async fn respond_elicitation(&self, id: String, action: ElicitationAction) -> Result<()> {
+        self.commands
+            .send(SessionCommand::Elicitation(ElicitationResponse {
+                id,
+                action,
+            }))
             .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 
@@ -444,7 +512,7 @@ pub trait Harness: Send + Sync {
 
     async fn delete_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
 
-    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>>;
+    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread>;
 
     /// Creates a new backend session by forking the given thread.
     async fn fork_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<String> {
@@ -591,12 +659,8 @@ mod tests {
             Ok(())
         }
 
-        async fn load_thread(
-            &self,
-            _working_dir: &Path,
-            _thread_id: &str,
-        ) -> Result<Vec<ThreadMessage>> {
-            Ok(Vec::new())
+        async fn load_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<LoadedThread> {
+            Ok(LoadedThread::default())
         }
 
         async fn open_session(
