@@ -40,7 +40,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
     ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness, HarnessError,
-    HarnessId, HarnessThread, ModelCatalog, ModelSettings, SessionHandle, ThreadMessage,
+    HarnessId, HarnessThread, LoadedThread, ModelCatalog, ModelSettings, SessionHandle,
 };
 use tokio::time::timeout;
 
@@ -698,7 +698,7 @@ impl Harness for AcpHarness {
         }
     }
 
-    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<Vec<ThreadMessage>> {
+    async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread> {
         if !self.is_installed() {
             return Err(HarnessError::NotInstalled.into());
         }
@@ -718,7 +718,7 @@ impl Harness for AcpHarness {
         let replayed_handler = Arc::clone(&replayed);
         let filter_session_id = target_session_id.clone();
 
-        let outcome = Arc::new(Mutex::new(None::<Result<Vec<ThreadMessage>>>));
+        let outcome = Arc::new(Mutex::new(None::<Result<LoadedThread>>));
         let outcome_slot = Arc::clone(&outcome);
 
         let connection_result = Client
@@ -746,7 +746,7 @@ impl Harness for AcpHarness {
                             .resume
                             .is_some()
                         {
-                            return Ok(Vec::new());
+                            return Ok(LoadedThread::default());
                         }
                         bail!("{display_name} does not support loading session history");
                     }
@@ -764,7 +764,7 @@ impl Harness for AcpHarness {
                             if is_turnless
                                 && (is_not_found(&error) || !is_fatal_session_error(&error)) =>
                         {
-                            return Ok(Vec::new());
+                            return Ok(LoadedThread::default());
                         }
                         Err(error) => {
                             return Err(error)
@@ -795,7 +795,10 @@ impl Harness for AcpHarness {
                     for update in updates {
                         reducer.apply_replay(update, &mut messages);
                     }
-                    Ok(messages)
+                    Ok(LoadedThread {
+                        messages,
+                        context_usage: reducer.context_usage,
+                    })
                 }
                 .await;
                 *outcome_slot.lock().expect("outcome lock poisoned") = Some(result);
@@ -1628,18 +1631,18 @@ mod tests {
     async fn loads_replayed_thread_history_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let harness = MockAgentState::full().harness();
-        let messages = harness.load_thread(dir.path(), "sess-1").await.unwrap();
+        let loaded_thread = harness.load_thread(dir.path(), "sess-1").await.unwrap();
 
-        assert_eq!(messages.len(), 2);
+        assert_eq!(loaded_thread.messages.len(), 2);
         assert_eq!(
-            messages[0].content,
+            loaded_thread.messages[0].content,
             ThreadMessageContent::User {
                 text: "Saved prompt".to_owned(),
                 images: Vec::new(),
             }
         );
         assert_eq!(
-            messages[1].content,
+            loaded_thread.messages[1].content,
             ThreadMessageContent::Assistant {
                 text: "Saved reply".to_owned(),
             }

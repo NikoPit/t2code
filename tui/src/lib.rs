@@ -42,6 +42,29 @@ const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 const THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[cfg(not(test))]
+fn notify_for_run_event(event: Option<&RunEvent>) {
+    let notification = match event {
+        Some(RunEvent::Finished(_)) => Some(("Thread completed", "An agent thread has finished.")),
+        Some(RunEvent::ApprovalRequired(_)) => {
+            Some(("Approval needed", "An agent is waiting for approval."))
+        }
+        Some(RunEvent::ElicitationRequired(_)) => {
+            Some(("Input needed", "An agent is waiting for your input."))
+        }
+        _ => None,
+    };
+    if let Some((title, message)) = notification {
+        tokio::task::spawn_blocking(move || {
+            let _ = notify_rust::Notification::new()
+                .appname("t2code")
+                .summary(title)
+                .body(message)
+                .show();
+        });
+    }
+}
+
 pub(crate) fn spinner_glyph(frame: usize) -> &'static str {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     SPINNER[frame % SPINNER.len()]
@@ -74,6 +97,7 @@ struct Tui {
     screen: Screen,
     harnesses: Vec<HarnessDescriptor>,
     threads: ThreadListView,
+    pending_thread_refresh: Option<Vec<HarnessThreadListResult>>,
     conversation: ConversationView,
     toasts: toast::Toasts,
     image_picker: Option<Picker>,
@@ -107,6 +131,7 @@ impl Tui {
             screen: Screen::Threads,
             harnesses,
             threads: ThreadListView::default(),
+            pending_thread_refresh: None,
             conversation: ConversationView::default(),
             toasts: toast::Toasts::default(),
             image_picker: None,
@@ -240,6 +265,8 @@ impl Tui {
     }
 
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
+        #[cfg(not(test))]
+        notify_for_run_event(update.event.as_ref());
         let mut selected_thread = (self.screen == Screen::Threads)
             .then(|| self.selected_thread().cloned())
             .flatten();
@@ -596,9 +623,11 @@ where
                 ui.threads.models.apply_catalogs(results, &mut ui.app);
             }
             RuntimeInput::ThreadsLoaded(results) => {
+                let initial_load = initial_thread_load_pending;
                 initial_thread_load_pending = false;
                 thread_load = None;
-                ui.apply_thread_refresh_results(results);
+                ui.threads.refresh_requested = false;
+                ui.finish_thread_refresh(results, !initial_load);
             }
             RuntimeInput::ThreadActionFinished(outcome) => {
                 pending_action = None;
@@ -831,6 +860,37 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Left), &harness).await;
 
         assert_eq!(ui.screen, Screen::Threads);
+    }
+
+    #[test]
+    fn completed_refresh_waits_until_the_thread_menu_is_reopened() {
+        let initial_thread = test_thread();
+        let refreshed_thread = HarnessThread {
+            id: "refreshed-thread".to_owned(),
+            ..test_thread()
+        };
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.app
+            .apply_thread_refresh_results(test_refresh_results(Ok(vec![initial_thread.clone()])));
+        ui.threads.selected = 0;
+        ui.app.mark_threads_loading();
+
+        ui.finish_thread_refresh(
+            test_refresh_results(Ok(vec![refreshed_thread.clone()])),
+            true,
+        );
+
+        assert_eq!(ui.selected_thread(), Some(&initial_thread));
+        assert!(ui.app.threads().active_operation().is_none());
+
+        ui.screen = Screen::Conversation;
+        ui.show_threads();
+
+        assert_eq!(ui.selected_thread(), Some(&refreshed_thread));
     }
 
     #[tokio::test]
@@ -1262,7 +1322,8 @@ mod tests {
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &[""]);
 
-        ui.app.open_loaded_thread(test_thread(), Vec::new());
+        ui.app
+            .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
         let (events, receiver) = mpsc::channel(1);
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
@@ -1419,7 +1480,8 @@ mod tests {
                 .is_break()
         );
 
-        ui.app.open_loaded_thread(test_thread(), Vec::new());
+        ui.app
+            .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
         assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
     }

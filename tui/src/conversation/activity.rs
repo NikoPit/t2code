@@ -105,6 +105,16 @@ pub(super) fn render_activity(
             format_activity_input(input, show_full),
             output.clone().unwrap_or_default(),
         ),
+        AgentActivityKind::ContextCompaction { summary, error } => {
+            let mut output = summary.clone();
+            if let Some(error) = error {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push_str(error);
+            }
+            (action.to_owned(), String::new(), output)
+        }
     };
     let heading = if input.is_empty() {
         label.clone()
@@ -201,6 +211,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Completed) => "Ran",
             Some(ActivityStatus::Failed) => "Failed to run",
             Some(ActivityStatus::Denied) => "Denied request to run",
+            Some(ActivityStatus::Cancelled) => "Cancelled command",
         },
         AgentActivityKind::FileChange { change } => match activity.status {
             None => "Edit",
@@ -213,6 +224,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             },
             Some(ActivityStatus::Failed) => "Failed to edit",
             Some(ActivityStatus::Denied) => "Denied request to edit",
+            Some(ActivityStatus::Cancelled) => "Cancelled edit",
         },
         AgentActivityKind::Search { .. } => match activity.status {
             None => "Search",
@@ -220,12 +232,14 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Completed) => "Searched",
             Some(ActivityStatus::Failed) => "Failed to search",
             Some(ActivityStatus::Denied) => "Denied request to search",
+            Some(ActivityStatus::Cancelled) => "Cancelled search",
         },
         AgentActivityKind::Read { .. } => match activity.status {
             None | Some(ActivityStatus::Completed) => "Read",
             Some(ActivityStatus::Running) => "Reading",
             Some(ActivityStatus::Failed) => "Failed to read",
             Some(ActivityStatus::Denied) => "Denied request to read",
+            Some(ActivityStatus::Cancelled) => "Cancelled read",
         },
         AgentActivityKind::Fetch { .. } => match activity.status {
             None => "Fetch",
@@ -233,6 +247,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Completed) => "Fetched",
             Some(ActivityStatus::Failed) => "Failed to fetch",
             Some(ActivityStatus::Denied) => "Denied request to fetch",
+            Some(ActivityStatus::Cancelled) => "Cancelled fetch",
         },
         AgentActivityKind::ToolCall { .. } | AgentActivityKind::McpCall { .. } => {
             match activity.status {
@@ -241,8 +256,16 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
                 Some(ActivityStatus::Completed) => "Called",
                 Some(ActivityStatus::Failed) => "Failed to call",
                 Some(ActivityStatus::Denied) => "Denied request to call",
+                Some(ActivityStatus::Cancelled) => "Cancelled call",
             }
         }
+        AgentActivityKind::ContextCompaction { .. } => match activity.status {
+            None | Some(ActivityStatus::Completed) => "Compacted",
+            Some(ActivityStatus::Running) => "Compacting",
+            Some(ActivityStatus::Failed) => "Failed to compact",
+            Some(ActivityStatus::Denied) => "Denied request to compact",
+            Some(ActivityStatus::Cancelled) => "Cancelled compaction",
+        },
     }
 }
 

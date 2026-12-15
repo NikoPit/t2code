@@ -12,12 +12,13 @@ use t2code_harness::{
 };
 
 /// Maps an ACP `ToolCallStatus` into `t2code`'s `ActivityStatus`.
-pub(crate) fn tool_status(status: ToolCallStatus) -> ActivityStatus {
+pub(crate) fn tool_status(status: ToolCallStatus) -> Option<ActivityStatus> {
     match status {
-        ToolCallStatus::Pending | ToolCallStatus::InProgress => ActivityStatus::Running,
-        ToolCallStatus::Completed => ActivityStatus::Completed,
-        ToolCallStatus::Failed => ActivityStatus::Failed,
-        _ => ActivityStatus::Running,
+        ToolCallStatus::Pending => None,
+        ToolCallStatus::InProgress => Some(ActivityStatus::Running),
+        ToolCallStatus::Completed => Some(ActivityStatus::Completed),
+        ToolCallStatus::Failed => Some(ActivityStatus::Failed),
+        _ => Some(ActivityStatus::Running),
     }
 }
 
@@ -67,7 +68,7 @@ pub(crate) fn tool_call_activities(
     tool_call: &ToolCall,
     terminal_meta: &ToolCallTerminalMeta,
 ) -> Vec<(TranscriptMessageId, AgentActivity)> {
-    let status = Some(tool_status(tool_call.status));
+    let status = tool_status(tool_call.status);
 
     let diffs = tool_call
         .content
@@ -455,6 +456,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn pending_tool_calls_are_not_marked_as_running() {
+        let pending = ToolCall::new("call-1", "Run tests").status(ToolCallStatus::Pending);
+        let pending_activity = tool_call_activities(&pending, &ToolCallTerminalMeta::default());
+        assert_eq!(pending_activity[0].1.status, None);
+
+        let running = ToolCall::new("call-1", "Run tests").status(ToolCallStatus::InProgress);
+        let running_activity = tool_call_activities(&running, &ToolCallTerminalMeta::default());
+        assert_eq!(running_activity[0].1.status, Some(ActivityStatus::Running));
+    }
+
+    #[test]
     fn maps_execute_tool_call_with_shell_wrapper_and_exit_code() {
         let tool_call = ToolCall::new("call-1", "Run tests")
             .kind(ToolKind::Execute)
@@ -668,6 +680,7 @@ mod tests {
     fn dispatches_search_fetch_and_other_by_kind() {
         let call = ToolCall::new("tool-1", "Look up results")
             .name("lookup")
+            .status(ToolCallStatus::InProgress)
             .raw_input(json!({"query": "acp"}))
             .raw_output(json!("found"));
         for kind in [ToolKind::Search, ToolKind::Fetch, ToolKind::Other] {
