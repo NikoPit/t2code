@@ -502,6 +502,12 @@ impl Tui {
         let prompt = self.conversation.input.lines().join("\n");
         if let Some(command) = super::commands::parse(&prompt) {
             match command {
+                super::commands::Command::Fork => {
+                    match self.app.fork_focused_thread(harnesses).await {
+                        Ok(()) => self.open_conversation(),
+                        Err(error) => self.toasts.error(format!("{error:#}")),
+                    }
+                }
                 super::commands::Command::Model => {
                     let current_thread = self
                         .app

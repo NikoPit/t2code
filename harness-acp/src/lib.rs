@@ -24,6 +24,7 @@ use std::{
 };
 
 pub use agent_client_protocol::AcpAgentConfig;
+use agent_client_protocol::v1::schema::ForkSessionRequest;
 use agent_client_protocol::{
     Agent, Client,
     v1::{
@@ -696,6 +697,50 @@ impl Harness for AcpHarness {
                 .into())
             }
         }
+    }
+
+    async fn fork_thread(&self, working_dir: &Path, thread_id: &str) -> Result<String> {
+        if !self.is_installed() {
+            return Err(HarnessError::NotInstalled.into());
+        }
+        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let session_id = SessionId::new(thread_id.to_owned());
+        let display_name = self.display_name;
+        let model_cache = Arc::clone(&self.model_cache);
+
+        self.with_connection(move |connection, initialize| async move {
+            if initialize
+                .agent_capabilities
+                .session_capabilities
+                .fork
+                .is_none()
+            {
+                bail!("{display_name} does not support forking sessions");
+            }
+
+            let response = send_request(
+                &connection,
+                ForkSessionRequest::new(session_id, cwd),
+                || format!("{display_name} session forking timed out"),
+                || format!("could not fork {display_name} session"),
+            )
+            .await?;
+
+            if let Some(options) = response.config_options {
+                model_cache
+                    .lock()
+                    .expect("model_cache lock poisoned")
+                    .record_session(
+                        response.session_id.0.as_ref(),
+                        &options,
+                        &ModelSettings::default(),
+                    );
+            }
+
+            Ok(response.session_id.to_string())
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
     }
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread> {
