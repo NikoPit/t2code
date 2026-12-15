@@ -105,6 +105,9 @@ pub(super) fn render_activity(
             format_activity_input(input, show_full),
             output.clone().unwrap_or_default(),
         ),
+        AgentActivityKind::Thinking { text } => {
+            return render_thinking(action, text, width, show_full);
+        }
         AgentActivityKind::ContextCompaction { summary, error } => {
             let mut output = summary.clone();
             if let Some(error) = error {
@@ -146,6 +149,26 @@ pub(super) fn render_activity(
         );
     }
 
+    lines
+}
+
+/// Renders a thought block: a muted heading followed by the reasoning text, all in
+/// the dim colour that sets it apart from the agent's actual output.
+fn render_thinking(action: &str, text: &str, width: u16, show_full: bool) -> Vec<Line<'static>> {
+    let style = Style::default().fg(Color::DarkGray);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(ACTIVITY_INDENT, style),
+        Span::styled(action.to_owned(), style.add_modifier(Modifier::BOLD)),
+    ])];
+    push_activity_body(
+        &mut lines,
+        text.lines(),
+        width,
+        show_full,
+        |_| style,
+        style,
+        style,
+    );
     lines
 }
 
@@ -259,6 +282,13 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
                 Some(ActivityStatus::Cancelled) => "Cancelled call",
             }
         }
+        AgentActivityKind::Thinking { .. } => match activity.status {
+            None | Some(ActivityStatus::Completed) => "Thought",
+            Some(ActivityStatus::Running) => "Thinking",
+            Some(ActivityStatus::Failed) => "Thought failed",
+            Some(ActivityStatus::Denied) => "Denied thought",
+            Some(ActivityStatus::Cancelled) => "Cancelled thought",
+        },
         AgentActivityKind::ContextCompaction { .. } => match activity.status {
             None | Some(ActivityStatus::Completed) => "Compacted",
             Some(ActivityStatus::Running) => "Compacting",

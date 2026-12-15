@@ -82,6 +82,37 @@ impl ToolCallState {
     }
 }
 
+/// One streamed reasoning block. Chunks append to `text` until the block is finished.
+struct ThoughtState {
+    item_id: TranscriptMessageId,
+    text: String,
+}
+
+impl ThoughtState {
+    fn activity(&self, status: ActivityStatus) -> AgentActivity {
+        AgentActivity {
+            status: Some(status),
+            kind: AgentActivityKind::Thinking {
+                text: self.text.clone(),
+            },
+        }
+    }
+
+    fn event(&self, status: ActivityStatus) -> RunEvent {
+        RunEvent::Activity {
+            item_id: self.item_id.clone(),
+            activity: self.activity(status),
+        }
+    }
+
+    fn message(&self, status: ActivityStatus) -> ThreadMessage {
+        ThreadMessage {
+            id: self.item_id.clone(),
+            content: ThreadMessageContent::Activity(self.activity(status)),
+        }
+    }
+}
+
 struct CompactionState {
     status: ActivityStatus,
     summary: String,
@@ -161,8 +192,10 @@ pub(crate) struct UpdateReducer {
     hidden_tool_call_id_prefixes: Vec<String>,
     next_user_id: u64,
     next_assistant_id: u64,
+    next_thought_id: u64,
     open_user_id: Option<TranscriptMessageId>,
     open_assistant_id: Option<TranscriptMessageId>,
+    open_thought: Option<ThoughtState>,
     showing_notice: bool,
 }
 
@@ -189,13 +222,54 @@ impl UpdateReducer {
         self.run_id = Some(run_id);
         self.open_user_id = None;
         self.open_assistant_id = None;
+        self.open_thought = None;
         self.showing_notice = false;
     }
 
-    pub(crate) fn finish_run(&mut self) {
+    /// Ends the current update stream and returns the events that close it, such as
+    /// finishing a thought block that is still streaming.
+    pub(crate) fn finish_run(&mut self) -> Vec<RunEvent> {
         self.open_user_id = None;
         self.open_assistant_id = None;
         self.showing_notice = false;
+        self.open_thought
+            .take()
+            .map(|thought| thought.event(ActivityStatus::Completed))
+            .into_iter()
+            .collect()
+    }
+
+    /// Closes a replayed thought block that the history ended without completing.
+    pub(crate) fn finish_replay(&mut self, messages: &mut Vec<ThreadMessage>) {
+        if let Some(thought) = self.open_thought.take() {
+            upsert_message(messages, thought.message(ActivityStatus::Completed));
+        }
+    }
+
+    /// Appends streamed reasoning to the open thought block, opening one when the
+    /// previous block already finished. Chunks without text are ignored.
+    fn append_thought(&mut self, chunk: ContentChunk) -> Option<&ThoughtState> {
+        let delta = chunk_text(&chunk.content)?;
+        if delta.is_empty() {
+            return None;
+        }
+        if self.open_thought.is_none() {
+            self.next_thought_id += 1;
+            let item_id = match self.run_id {
+                Some(run_id) => TranscriptMessageId::from(format!(
+                    "live-{run_id}-thought-{}",
+                    self.next_thought_id
+                )),
+                None => TranscriptMessageId::from(format!("thought-{}", self.next_thought_id)),
+            };
+            self.open_thought = Some(ThoughtState {
+                item_id,
+                text: String::new(),
+            });
+        }
+        let thought = self.open_thought.as_mut()?;
+        thought.text.push_str(&delta);
+        Some(thought)
     }
 
     pub(crate) fn tool_call(&self, id: &ToolCallId) -> Option<&ToolCall> {
@@ -209,8 +283,19 @@ impl UpdateReducer {
         if !is_notice && std::mem::take(&mut self.showing_notice) {
             events.push(RunEvent::Status(AgentStatus::Working));
         }
+        if !matches!(update, SessionUpdate::AgentThoughtChunk(_))
+            && let Some(thought) = self.open_thought.take()
+        {
+            events.push(thought.event(ActivityStatus::Completed));
+        }
 
         match update {
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                self.open_user_id = None;
+                if let Some(thought) = self.append_thought(chunk) {
+                    events.push(thought.event(ActivityStatus::Running));
+                }
+            }
             SessionUpdate::AgentMessageChunk(chunk) => {
                 self.open_user_id = None;
                 if let Some(delta) = chunk_text(&chunk.content)
@@ -289,11 +374,23 @@ impl UpdateReducer {
         update: SessionUpdate,
         messages: &mut Vec<ThreadMessage>,
     ) {
+        if !matches!(update, SessionUpdate::AgentThoughtChunk(_))
+            && let Some(thought) = self.open_thought.take()
+        {
+            upsert_message(messages, thought.message(ActivityStatus::Completed));
+        }
+
         match update {
             SessionUpdate::UserMessageChunk(chunk) => {
                 self.open_assistant_id = None;
                 let item_id = self.user_item_id(chunk.message_id.as_ref());
                 push_user_chunk(messages, item_id, chunk);
+            }
+            SessionUpdate::AgentThoughtChunk(chunk) => {
+                self.open_user_id = None;
+                if let Some(thought) = self.append_thought(chunk) {
+                    upsert_message(messages, thought.message(ActivityStatus::Running));
+                }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
                 self.open_user_id = None;
@@ -791,6 +888,121 @@ mod tests {
                             ..
                         } if command == "echo hi" && output == "line 1\nline 2\n"
                     )
+        ));
+    }
+
+    #[test]
+    fn streams_thought_chunks_into_one_activity_per_block() {
+        let mut live = UpdateReducer::for_live_run(7);
+        let first = live.apply_live(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("Check the ")),
+        )));
+        assert!(matches!(
+            first.as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "live-7-thought-1"
+                    && activity.status == Some(ActivityStatus::Running)
+                    && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "Check the ")
+        ));
+
+        let second = live.apply_live(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("reducer.")),
+        )));
+        assert!(matches!(
+            second.as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "live-7-thought-1"
+                    && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "Check the reducer.")
+        ));
+
+        let completed = live.apply_live(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("Done")),
+        )));
+        assert!(matches!(
+            completed.as_slice(),
+            [
+                RunEvent::Activity {
+                    item_id,
+                    activity
+                },
+                RunEvent::AssistantTextDelta { .. }
+            ] if item_id.as_str() == "live-7-thought-1"
+                && activity.status == Some(ActivityStatus::Completed)
+                && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "Check the reducer.")
+        ));
+
+        let reopened = live.apply_live(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("Another thought")),
+        )));
+        assert!(matches!(
+            reopened.as_slice(),
+            [RunEvent::Activity { item_id, .. }] if item_id.as_str() == "live-7-thought-2"
+        ));
+    }
+
+    #[test]
+    fn finishing_a_run_completes_the_open_thought() {
+        let mut live = UpdateReducer::for_live_run(3);
+        live.apply_live(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("Half-formed")),
+        )));
+        assert!(matches!(
+            live.finish_run().as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "live-3-thought-1"
+                    && activity.status == Some(ActivityStatus::Completed)
+        ));
+        assert!(live.finish_run().is_empty());
+    }
+
+    #[test]
+    fn replays_thought_chunks_as_a_completed_activity() {
+        let mut reducer = UpdateReducer::default();
+        let mut messages = Vec::new();
+        for text in ["Look at ", "the diff."] {
+            reducer.apply_replay(
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(text),
+                ))),
+                &mut messages,
+            );
+        }
+        reducer.finish_replay(&mut messages);
+
+        assert!(matches!(
+            messages.as_slice(),
+            [ThreadMessage { id, content: ThreadMessageContent::Activity(activity) }]
+                if id.as_str() == "thought-1"
+                    && activity.status == Some(ActivityStatus::Completed)
+                    && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "Look at the diff.")
+        ));
+    }
+
+    #[test]
+    fn replays_thought_chunks_before_the_next_message() {
+        let mut reducer = UpdateReducer::default();
+        let mut messages = Vec::new();
+        reducer.apply_replay(
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Read the file"),
+            ))),
+            &mut messages,
+        );
+        reducer.apply_replay(
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("All good."),
+            ))),
+            &mut messages,
+        );
+
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                ThreadMessage { id, content: ThreadMessageContent::Activity(activity) },
+                ThreadMessage { content: ThreadMessageContent::Assistant { text }, .. }
+            ] if id.as_str() == "thought-1"
+                && activity.status == Some(ActivityStatus::Completed)
+                && text == "All good."
         ));
     }
 

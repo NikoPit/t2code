@@ -100,6 +100,7 @@ impl TranscriptEntry {
                 | AgentActivityKind::Fetch { name, .. }
                 | AgentActivityKind::ToolCall { name, .. } => name,
                 AgentActivityKind::McpCall { tool, .. } => tool,
+                AgentActivityKind::Thinking { text } => text,
                 AgentActivityKind::ContextCompaction { .. } => "Compacted",
             },
         }
