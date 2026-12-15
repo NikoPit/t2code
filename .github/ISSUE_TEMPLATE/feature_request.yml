@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest a change or a new capability for t2code
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is the problem
+      description: What you cannot do today, or what feels wrong about how it works now.
+      placeholder: |
+        Model names are shown as `Harness Model ReasoningLevel`, so the footer is
+        wider than it needs to be for something you usually do not care about.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like instead
+      description: The behaviour you want. A sketch or a mockup is fine, it does not need to be a full design.
+      placeholder: |
+        Show `Model ReasoningLevel`, and only add the harness name while choosing a model.
+    validations:
+      required: true
