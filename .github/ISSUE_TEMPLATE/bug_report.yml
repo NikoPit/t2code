@@ -1,6 +1,6 @@
 name: Bug report
 description: Something in t2code does not behave the way it should
-labels: [bug]
+type: Bug
 body:
   - type: textarea
     id: happened
