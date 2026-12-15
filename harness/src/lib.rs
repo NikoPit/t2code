@@ -115,12 +115,16 @@ impl PartialEq<&str> for HarnessId {
     }
 }
 
+/// Title shown for a thread the harness has not named yet.
+pub const UNTITLED_THREAD_TITLE: &str = "Untitled";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessThread {
     pub id: String,
     pub harness_id: HarnessId,
     pub updated_at: Option<SystemTime>,
     pub name: Option<String>,
+    /// First user message, matched by thread search.
     pub preview: String,
     pub working_dir: Option<PathBuf>,
     pub model: String,
@@ -128,6 +132,14 @@ pub struct HarnessThread {
 }
 
 impl HarnessThread {
+    /// Title to display: the name the harness gave the thread, or a placeholder until it names one.
+    pub fn title(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(UNTITLED_THREAD_TITLE)
+    }
+
     /// Returns `true` when two thread records refer to the same harness thread and working directory.
     pub fn same_thread(&self, other: &Self) -> bool {
         self.harness_id == other.harness_id
