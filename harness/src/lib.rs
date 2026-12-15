@@ -387,6 +387,9 @@ pub enum SessionCommand {
     Approval(ApprovalResponse),
     Elicitation(ElicitationResponse),
     CancelTurn,
+    Fork {
+        ack: oneshot::Sender<Result<String>>,
+    },
     Close {
         done: oneshot::Sender<()>,
     },
@@ -492,6 +495,17 @@ impl SessionHandle {
             .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 
+    /// Forks this session on its own connection and returns the new thread ID.
+    pub async fn fork(&self) -> Result<String> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.commands
+            .send(SessionCommand::Fork { ack: ack_tx })
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("the session has already ended"))?
+    }
+
     /// Gracefully closes the session and waits briefly for backend cleanup.
     pub async fn close(self) {
         let (done_tx, done_rx) = oneshot::channel();
@@ -538,11 +552,6 @@ pub trait Harness: Send + Sync {
     async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
 
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread>;
-
-    /// Creates a new backend session by forking the given thread.
-    async fn fork_thread(&self, _working_dir: &Path, _thread_id: &str) -> Result<String> {
-        anyhow::bail!("{} does not support forking sessions", self.display_name());
-    }
 
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;

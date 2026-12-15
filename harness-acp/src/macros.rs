@@ -130,14 +130,6 @@ macro_rules! define_acp_harness {
                 self.inner.load_thread(working_dir, thread_id).await
             }
 
-            async fn fork_thread(
-                &self,
-                working_dir: &::std::path::Path,
-                thread_id: &str,
-            ) -> $crate::__private::anyhow::Result<::std::string::String> {
-                self.inner.fork_thread(working_dir, thread_id).await
-            }
-
             async fn open_session(
                 &self,
                 working_dir: &::std::path::Path,

@@ -23,6 +23,8 @@ pub struct TestHarness {
     pub model_catalog: Option<ModelCatalog>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub archived_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+    pub session_forks: Arc<Mutex<Vec<String>>>,
+    pub closed_sessions: Arc<Mutex<Vec<String>>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
@@ -173,6 +175,8 @@ impl Harness for TestHarness {
         let started_threads = Arc::clone(&self.started_threads);
         let started_prompts = Arc::clone(&self.started_prompts);
         let started_working_dirs = Arc::clone(&self.started_working_dirs);
+        let session_forks = Arc::clone(&self.session_forks);
+        let closed_sessions = Arc::clone(&self.closed_sessions);
         let working_dir = working_dir.to_owned();
         let thread_id = thread_id.to_owned();
         let (event_tx, events) = mpsc::channel(1);
@@ -192,7 +196,12 @@ impl Harness for TestHarness {
                             started_working_dirs.lock().unwrap().push(working_dir.clone());
                             let _ = ack.send(Ok(()));
                         }
+                        Some(SessionCommand::Fork { ack }) => {
+                            session_forks.lock().unwrap().push(thread_id.clone());
+                            let _ = ack.send(Ok(format!("{thread_id}-fork")));
+                        }
                         Some(SessionCommand::Close { done }) => {
+                            closed_sessions.lock().unwrap().push(thread_id.clone());
                             let _ = done.send(());
                             break;
                         }

@@ -498,7 +498,23 @@ impl crate::App {
             .unwrap_or_else(|| self.working_dir.clone());
         let harness = harnesses.resolve_harness(Some(&source_thread.harness_id))?;
 
-        let thread_id = harness.fork_thread(&working_dir, &source_thread.id).await?;
+        // Fork through the session this conversation already has open. A thread that is only
+        // open is attached just for the fork, so every backend forks a session it holds.
+        let thread_id = match self
+            .conversation
+            .session(source_session_id)
+            .and_then(|session| session.session.handle())
+        {
+            Some(handle) => handle.fork().await?,
+            None => {
+                let handle = harness
+                    .open_session(&working_dir, &source_thread.id)
+                    .await?;
+                let forked = handle.fork().await;
+                handle.close().await;
+                forked?
+            }
+        };
         let loaded_thread = harness.load_thread(&working_dir, &thread_id).await?;
 
         let mut forked_thread = source_thread;
@@ -735,6 +751,67 @@ mod tests {
             .unwrap()
             .path();
         assert!(worktree.join("file.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn forking_uses_the_open_session_and_keeps_it_connected() {
+        let harness = TestHarness::default();
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        app.create_thread(&harness).await.unwrap();
+        let source = app.threads.items[0].clone();
+        assert!(
+            app.submit_prompt("work".to_owned(), Vec::new(), &harness)
+                .await
+                .unwrap()
+                .entry_id()
+                .is_some()
+        );
+
+        app.fork_focused_thread(&harness).await.unwrap();
+
+        assert_eq!(
+            harness.session_forks.lock().unwrap().as_slice(),
+            std::slice::from_ref(&source.id)
+        );
+        assert!(harness.closed_sessions.lock().unwrap().is_empty());
+        let forked = app
+            .conversation
+            .focused_session()
+            .and_then(|session| session.current_thread.clone())
+            .expect("the fork is focused");
+        assert_eq!(forked.id, format!("{}-fork", source.id));
+        let source_session = app
+            .conversation
+            .sessions
+            .values()
+            .find(|session| session.matches_thread(&source))
+            .expect("the source conversation stays open");
+        assert!(source_session.session.is_connected());
+    }
+
+    #[tokio::test]
+    async fn forking_a_thread_without_an_open_session_attaches_it_for_the_fork() {
+        let harness = TestHarness::default();
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        app.create_thread(&harness).await.unwrap();
+        let source = app.threads.items[0].clone();
+
+        app.fork_focused_thread(&harness).await.unwrap();
+
+        assert_eq!(
+            harness.session_forks.lock().unwrap().as_slice(),
+            std::slice::from_ref(&source.id)
+        );
+        assert_eq!(
+            harness.closed_sessions.lock().unwrap().as_slice(),
+            std::slice::from_ref(&source.id)
+        );
+        let forked = app
+            .conversation
+            .focused_session()
+            .and_then(|session| session.current_thread.clone())
+            .expect("the fork is focused");
+        assert_eq!(forked.id, format!("{}-fork", source.id));
     }
 
     #[tokio::test]
