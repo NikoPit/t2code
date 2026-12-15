@@ -36,6 +36,7 @@
                 ./harness-antigravity
                 ./harness-claude-code
                 ./harness-codex
+                ./harness-dsh
                 ./harness-command-code
                 ./harness-hermes
                 ./harness-mistral-vibe
