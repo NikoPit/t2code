@@ -689,7 +689,7 @@ impl ModelPickerView {
             })
             .unwrap_or("Unknown");
         let label = if self.loading {
-            format!("{fallback_harness_name} loading models")
+            "Loading models".to_owned()
         } else {
             let matched = settings
                 .model
