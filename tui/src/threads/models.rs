@@ -735,9 +735,13 @@ impl ModelPickerView {
         let (items, selected) = match stage {
             Stage::Models { selected } => {
                 let row_width = usize::from(areas[0].width).saturating_sub(2);
+                let selected = selected
+                    .filter(|&index| self.is_model_enabled(index))
+                    .and_then(|sel| visible.iter().position(|&index| index == sel));
                 let items = visible
                     .iter()
-                    .map(|&index| {
+                    .enumerate()
+                    .map(|(row, &index)| {
                         let entry = &self.models[index];
                         let harness = format!("({})", entry.harness_name);
                         let harness_width = harness.width();
@@ -746,10 +750,12 @@ impl ModelPickerView {
                             truncate_with_ellipsis(&entry.model.display_name, name_width as u16);
                         let padding =
                             " ".repeat(row_width.saturating_sub(name.width() + harness_width));
-                        let name_style = if self.is_model_enabled(index) {
-                            Style::default()
-                        } else {
-                            Style::default().fg(Color::DarkGray)
+                        let name_style = match (self.is_model_enabled(index), selected) {
+                            (false, _) => Style::default().fg(Color::DarkGray),
+                            (true, Some(selected)) if selected == row => Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                            (true, _) => Style::default().fg(Color::White),
                         };
                         ListItem::new(Line::from(vec![
                             Span::styled(name, name_style),
@@ -758,9 +764,6 @@ impl ModelPickerView {
                         ]))
                     })
                     .collect::<Vec<_>>();
-                let selected = selected
-                    .filter(|&index| self.is_model_enabled(index))
-                    .and_then(|sel| visible.iter().position(|&index| index == sel));
                 (items, selected)
             }
             Stage::Efforts { model, selected } => {
@@ -780,7 +783,14 @@ impl ModelPickerView {
                             let padding = " ".repeat(effort_width - option.effort.width() + 2);
                             format!("{}{padding}{}", option.effort, option.description)
                         };
-                        ListItem::new(label)
+                        let style = if index == selected {
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default()
+                        };
+                        ListItem::new(Span::styled(label, style))
                     })
                     .collect();
                 (items, visible.iter().position(|&index| index == selected))
@@ -809,18 +819,12 @@ impl ModelPickerView {
                 areas[0],
             );
         } else {
-            let list = List::new(items)
-                .highlight_symbol(Line::from(Span::styled(
-                    "› ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )))
-                .highlight_style(
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                );
+            let list = List::new(items).highlight_symbol(Line::from(Span::styled(
+                "› ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
             frame.render_stateful_widget(
                 list,
                 areas[0],
@@ -1265,6 +1269,29 @@ mod tests {
         assert_eq!(buffer[(harness_col, harness_row)].fg, Color::DarkGray);
         assert!(
             !buffer[(harness_col, harness_row)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+
+        // The selected row keeps its highlighted model name, but not the harness.
+        let selected_row = rows
+            .iter()
+            .position(|row| row.contains("›") && row.contains("(Codex)"))
+            .unwrap() as u16;
+        let selected_harness_col = rows[usize::from(selected_row)].find("(Codex)").unwrap() as u16;
+        let name_col = rows[usize::from(selected_row)].find("GPT-5").unwrap() as u16;
+        assert_eq!(buffer[(name_col, selected_row)].fg, Color::White);
+        assert!(
+            buffer[(name_col, selected_row)]
+                .modifier
+                .contains(Modifier::BOLD)
+        );
+        assert_eq!(
+            buffer[(selected_harness_col, selected_row)].fg,
+            Color::DarkGray
+        );
+        assert!(
+            !buffer[(selected_harness_col, selected_row)]
                 .modifier
                 .contains(Modifier::BOLD)
         );
