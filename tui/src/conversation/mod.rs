@@ -1514,6 +1514,54 @@ mod tests {
     }
 
     #[test]
+    fn thinking_renders_as_dim_text_without_a_heading_inside_the_group() {
+        let mut ui = conversation_ui();
+        let transcript = &mut focused_session_mut(&mut ui.app).unwrap().transcript;
+        transcript.push(TranscriptEntry {
+            id: "thought-1".into(),
+            content: TranscriptContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::Thinking {
+                    text: "Weigh the two approaches.".to_owned(),
+                },
+            }),
+        });
+        transcript.push(TranscriptEntry {
+            id: "activity-1".into(),
+            content: TranscriptContent::Activity(command_activity("cargo test")),
+        });
+        let session = ui.app.conversation().focused_session().unwrap();
+
+        let collapsed = render_transcript(session, 80, false, false, &HashMap::new(), &[])
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert!(collapsed.contains("▸ 2 actions (Ctrl+Shift+T to expand)"));
+
+        let expanded = render_transcript(session, 80, false, true, &HashMap::new(), &[]);
+        let text = expanded
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert!(text.contains("Weigh the two approaches."));
+        assert!(!text.contains("Thought"));
+        let thought = expanded
+            .lines
+            .iter()
+            .find(|line| line.to_string().contains("Weigh the two approaches."))
+            .expect("thinking text is rendered");
+        assert_eq!(thought.to_string(), "  Weigh the two approaches.");
+        assert!(
+            thought
+                .spans
+                .iter()
+                .all(|span| span.style.fg == Some(Color::DarkGray))
+        );
+    }
+
+    #[test]
     fn activity_groups_collapse_without_losing_expanded_details() {
         let mut ui = conversation_ui();
         focused_session_mut(&mut ui.app)

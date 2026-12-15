@@ -219,6 +219,10 @@ pub enum AgentActivityKind {
         input: serde_json::Value,
         output: Option<String>,
     },
+    /// Reasoning the agent streamed while working on a turn.
+    Thinking {
+        text: String,
+    },
     ContextCompaction {
         summary: String,
         error: Option<String>,

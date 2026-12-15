@@ -951,7 +951,9 @@ async fn run_turn(
 
     elicitations.cancel(events).await;
     cancel_pending_approvals(pending_approvals, events).await;
-    reducer.finish_run();
+    for event in reducer.finish_run() {
+        let _ = events.send(event).await;
+    }
 
     let outcome = match run_result {
         Ok(outcome) => outcome,

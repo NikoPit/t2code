@@ -858,6 +858,7 @@ impl Harness for AcpHarness {
                     for update in updates {
                         reducer.apply_replay(update, &mut messages);
                     }
+                    reducer.finish_replay(&mut messages);
                     Ok(LoadedThread {
                         messages,
                         context_usage: reducer.context_usage,
@@ -1332,6 +1333,13 @@ mod tests {
                         let cancel_notify = Arc::clone(&prompt_cancel);
                         let connection = cx.clone();
                         cx.spawn(async move {
+                            connection.send_notification(SessionNotification::new(
+                                req.session_id.clone(),
+                                SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                    ContentBlock::Text(TextContent::new("Weighing options.")),
+                                )),
+                            ))?;
+
                             let mut chunk = ContentChunk::new(ContentBlock::Text(
                                 TextContent::new("Working on it."),
                             ));
@@ -1999,6 +2007,15 @@ mod tests {
             event,
             RunEvent::AssistantTextDelta { item_id, delta }
                 if item_id.as_str() == "msg-1" && delta == "Working on it."
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::Activity { activity, .. }
+                if activity.status == Some(ActivityStatus::Completed)
+                    && matches!(
+                        &activity.kind,
+                        AgentActivityKind::Thinking { text } if text == "Weighing options."
+                    )
         )));
         assert!(events.iter().any(|event| matches!(
             event,

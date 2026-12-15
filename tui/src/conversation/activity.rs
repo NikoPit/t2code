@@ -21,7 +21,7 @@ pub(super) fn render_activity(
     width: u16,
     show_full: bool,
 ) -> Vec<Line<'static>> {
-    let action = activity_action(activity);
+    let action = activity_action(activity).unwrap_or_default();
     let (label, input, output) = match &activity.kind {
         AgentActivityKind::CommandExecution {
             command,
@@ -105,6 +105,9 @@ pub(super) fn render_activity(
             format_activity_input(input, show_full),
             output.clone().unwrap_or_default(),
         ),
+        AgentActivityKind::Thinking { text } => {
+            return render_thinking(text, width, show_full);
+        }
         AgentActivityKind::ContextCompaction { summary, error } => {
             let mut output = summary.clone();
             if let Some(error) = error {
@@ -146,6 +149,23 @@ pub(super) fn render_activity(
         );
     }
 
+    lines
+}
+
+/// Renders a thought block as its reasoning text alone, in the dim colour that sets it
+/// apart from the agent's actual output.
+fn render_thinking(text: &str, width: u16, show_full: bool) -> Vec<Line<'static>> {
+    let style = Style::default().fg(Color::DarkGray);
+    let mut lines = Vec::new();
+    push_activity_body(
+        &mut lines,
+        text.lines(),
+        width,
+        show_full,
+        |_| style,
+        style,
+        style,
+    );
     lines
 }
 
@@ -203,8 +223,10 @@ fn diff_line_style(line: &str) -> Style {
     }
 }
 
-fn activity_action(activity: &AgentActivity) -> &'static str {
-    match &activity.kind {
+/// Returns the label shown in front of an activity's input, or `None` for activities
+/// that render without one.
+fn activity_action(activity: &AgentActivity) -> Option<&'static str> {
+    Some(match &activity.kind {
         AgentActivityKind::CommandExecution { .. } => match activity.status {
             None => "Run",
             Some(ActivityStatus::Running) => "Running",
@@ -259,6 +281,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
                 Some(ActivityStatus::Cancelled) => "Cancelled call",
             }
         }
+        AgentActivityKind::Thinking { .. } => return None,
         AgentActivityKind::ContextCompaction { .. } => match activity.status {
             None | Some(ActivityStatus::Completed) => "Compacted",
             Some(ActivityStatus::Running) => "Compacting",
@@ -266,7 +289,7 @@ fn activity_action(activity: &AgentActivity) -> &'static str {
             Some(ActivityStatus::Denied) => "Denied request to compact",
             Some(ActivityStatus::Cancelled) => "Cancelled compaction",
         },
-    }
+    })
 }
 
 fn format_activity_input(input: &serde_json::Value, show_full: bool) -> String {
