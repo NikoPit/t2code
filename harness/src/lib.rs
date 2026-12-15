@@ -176,6 +176,7 @@ pub enum ActivityStatus {
     Completed,
     Failed,
     Denied,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,6 +218,10 @@ pub enum AgentActivityKind {
         tool: String,
         input: serde_json::Value,
         output: Option<String>,
+    },
+    ContextCompaction {
+        summary: String,
+        error: Option<String>,
     },
 }
 
