@@ -1,0 +1,59 @@
+name: Bug report
+description: Something in t2code does not behave the way it should
+labels: [bug]
+body:
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead. Paste what was on screen if the TUI is involved.
+      placeholder: |
+        Pressing enter on a question prints "select an answer and press enter to choose".
+        Expected: the selected answer is submitted.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Leave this empty if you cannot reproduce it reliably.
+      placeholder: |
+        1. Start t2code
+        2. Ask the agent something that makes it ask two questions
+        3. Press enter without moving the selection
+
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Harness
+      description: Which harness was the thread running?
+      options:
+        - Codex
+        - Claude Code
+        - Antigravity
+        - OpenCode
+        - omp
+        - Hermes
+        - Command Code
+        - Mistral Vibe
+        - dsh
+        - Not harness specific
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: t2code version
+      description: The output of `t2code --version`.
+      placeholder: t2code 0.1.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Error output, a panic, or any log lines that look relevant.
+      render: text
