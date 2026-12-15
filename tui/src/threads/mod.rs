@@ -1825,6 +1825,61 @@ mod tests {
         assert_eq!(buffer[(79, 0)].fg, Color::Cyan);
     }
 
+    #[test]
+    fn thread_refresh_with_threads_keeps_the_menu_visible() {
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        threads_mut(&mut ui.app).items.push(test_thread());
+        ui.app.mark_threads_loading();
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let text = (0..8)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.starts_with("Threads "));
+        assert!(text.contains("Loading threads ⠋"));
+        assert!(text.contains("Test thread"));
+        assert!(text.contains("Worktree"));
+    }
+
+    #[tokio::test]
+    async fn thread_keys_are_ignored_while_the_initial_load_is_in_flight() {
+        let repository = git_repository();
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(
+            repository.path().to_owned(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.screen = Screen::Loading;
+
+        for character in ['n', 'm', 'w', '/'] {
+            dispatch(&mut ui, key(KeyCode::Char(character)), &harness).await;
+        }
+
+        assert_eq!(ui.screen, Screen::Loading);
+        assert_eq!(ui.app.worktree_mode(), WorktreeMode::Off);
+        assert!(!ui.threads.models.is_open());
+        assert!(!ui.threads.is_searching());
+        assert!(harness.created_settings.lock().unwrap().is_empty());
+        assert!(
+            ui.handle_terminal_event(key(KeyCode::Char('q')), &harness)
+                .await
+                .is_break()
+        );
+
+        ui.finish_thread_refresh(test_refresh_results(Ok(vec![test_thread()])), false);
+        assert_eq!(ui.screen, Screen::Threads);
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        assert!(ui.threads.models.is_open());
+    }
+
     #[tokio::test]
     async fn slow_thread_operation_redraws_the_list_with_a_spinner() {
         let harness = TestHarness::default();

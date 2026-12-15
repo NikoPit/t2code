@@ -1,5 +1,6 @@
 mod conversation;
 mod footer;
+mod loading;
 mod markdown;
 mod selection;
 mod threads;
@@ -72,6 +73,8 @@ pub(crate) fn spinner_glyph(frame: usize) -> &'static str {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
+    /// The first thread listing is in flight and there is nothing to show yet.
+    Loading,
     Threads,
     Conversation,
 }
@@ -148,8 +151,14 @@ impl Tui {
             .unwrap_or_else(|| HarnessId::from("test"))
     }
 
+    /// Shows the screen drawn while the initial thread listing is in flight.
+    fn show_loading(&mut self) {
+        self.screen = Screen::Loading;
+    }
+
     fn spinner_active(&self) -> bool {
         match self.screen {
+            Screen::Loading => true,
             Screen::Threads => self.app.threads().active_operation().is_some(),
             Screen::Conversation => matches!(
                 self.app
@@ -238,7 +247,7 @@ impl Tui {
                 }
                 return ControlFlow::Continue(());
             }
-            if self.screen == Screen::Threads
+            if matches!(self.screen, Screen::Threads | Screen::Loading)
                 && !self.threads.models.is_open()
                 && key.code == KeyCode::Char('q')
                 && key.modifiers.is_empty()
@@ -248,6 +257,7 @@ impl Tui {
         }
 
         match self.screen {
+            Screen::Loading => {}
             Screen::Threads => self.handle_threads_event(event, harnesses).await,
             Screen::Conversation => self.handle_conversation_event(event, harnesses).await,
         }
@@ -421,6 +431,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
     let quit_pending = ui.quit_deadline.is_some();
     let has_toast = quit_pending || !ui.toasts.is_empty();
     let reserved_top_left_width = match ui.screen {
+        Screen::Loading => {
+            loading::draw(frame, ui.spinner_frame);
+            0
+        }
         Screen::Threads => {
             ui.threads
                 .draw(frame, &ui.app, ui.spinner_frame, has_toast, &ui.harnesses);
@@ -545,7 +559,6 @@ async fn run_terminal(
         .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
     ui.app.load_state(&harnesses)?;
     ui.threads.models.request_refresh();
-    terminal.draw(|frame| draw(frame, &mut ui))?;
     let mut input_events = EventStream::new();
     let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
     ui.app.shutdown().await;
@@ -565,6 +578,9 @@ where
     H: HarnessSet + ?Sized,
     S: Stream<Item = std::io::Result<Event>> + Unpin,
 {
+    if load_initial_threads {
+        ui.show_loading();
+    }
     let mut thread_load = load_initial_threads
         .then(|| Box::pin(load_threads(ui.app.working_dir().to_path_buf(), harnesses)));
     let mut initial_thread_load_pending = load_initial_threads;
@@ -649,11 +665,6 @@ where
                     continue;
                 }
                 if let Some(action) = ui.thread_action_for_event(&event) {
-                    if initial_thread_load_pending
-                        && !matches!(action, threads::ThreadAction::ToggleWorktrees)
-                    {
-                        continue;
-                    }
                     if matches!(action, threads::ThreadAction::Archive(_)) {
                         thread_load = None;
                     }

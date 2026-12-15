@@ -228,6 +228,9 @@ impl Tui {
         results: Vec<HarnessThreadListResult>,
         defer_while_threads_visible: bool,
     ) {
+        if self.screen == Screen::Loading {
+            self.screen = Screen::Threads;
+        }
         if defer_while_threads_visible && self.screen == Screen::Threads {
             self.app.finish_threads_loading();
             self.pending_thread_refresh = Some(results);
