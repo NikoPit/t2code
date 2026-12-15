@@ -745,11 +745,19 @@ impl ModelPickerView {
                         let entry = &self.models[index];
                         let harness = format!("({})", entry.harness_name);
                         let harness_width = harness.width();
-                        let name_width = row_width.saturating_sub(harness_width + 1);
-                        let name =
-                            truncate_with_ellipsis(&entry.model.display_name, name_width as u16);
-                        let padding =
-                            " ".repeat(row_width.saturating_sub(name.width() + harness_width));
+                        let budget = row_width.saturating_sub(harness_width + 1);
+                        let display_name = entry.model.display_name.as_str();
+                        let id = (!id_restates_display_name(display_name, &entry.model.id))
+                            .then_some(entry.model.id.as_str())
+                            .filter(|id| display_name.width() + id.width() + 2 <= budget);
+                        let id_width = id.map(|id| id.width() + 2).unwrap_or(0);
+                        let name = truncate_with_ellipsis(
+                            display_name,
+                            budget.saturating_sub(id_width) as u16,
+                        );
+                        let padding = " ".repeat(
+                            row_width.saturating_sub(name.width() + id_width + harness_width),
+                        );
                         let name_style = match (self.is_model_enabled(index), selected) {
                             (false, _) => Style::default().fg(Color::DarkGray),
                             (true, Some(selected)) if selected == row => Style::default()
@@ -757,18 +765,20 @@ impl ModelPickerView {
                                 .add_modifier(Modifier::BOLD),
                             (true, _) => Style::default().fg(Color::White),
                         };
-                        let harness_style = if selected == Some(row) {
+                        let secondary_style = if selected == Some(row) {
                             Style::default()
                                 .fg(Color::DarkGray)
                                 .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(Color::DarkGray)
                         };
-                        ListItem::new(Line::from(vec![
-                            Span::styled(name, name_style),
-                            Span::raw(padding),
-                            Span::styled(harness, harness_style),
-                        ]))
+                        let mut row_spans = vec![Span::styled(name, name_style)];
+                        if let Some(id) = id {
+                            row_spans.push(Span::styled(format!("  {id}"), secondary_style));
+                        }
+                        row_spans.push(Span::raw(padding));
+                        row_spans.push(Span::styled(harness, secondary_style));
+                        ListItem::new(Line::from(row_spans))
                     })
                     .collect::<Vec<_>>();
                 (items, selected)
@@ -839,6 +849,17 @@ impl ModelPickerView {
             );
         }
     }
+}
+
+/// Reports whether a model id only restates its display name, so showing both adds nothing.
+fn id_restates_display_name(display_name: &str, id: &str) -> bool {
+    fn squash(text: &str) -> String {
+        text.chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    squash(display_name) == squash(id)
 }
 
 fn navigate_selection(
@@ -1302,6 +1323,59 @@ mod tests {
                 .modifier
                 .contains(Modifier::BOLD)
         );
+    }
+
+    #[test]
+    fn model_id_restates_its_display_name_only_when_spelling_alone_matches() {
+        assert!(id_restates_display_name("GPT-5", "gpt-5"));
+        assert!(id_restates_display_name("Test model", "test-model"));
+        assert!(id_restates_display_name(
+            "Mistral Large 4",
+            "Mistral-Large-4"
+        ));
+
+        assert!(!id_restates_display_name("6.3 Astra", "gpt-6.3-astra"));
+        assert!(!id_restates_display_name("Opus 5.5", "opus"));
+        assert!(!id_restates_display_name(
+            "Default (recommended)",
+            "default"
+        ));
+    }
+
+    #[tokio::test]
+    async fn model_picker_shows_the_id_only_when_it_adds_information() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        let mut astra = ui.threads.models.models[0].clone();
+        astra.model.id = "gpt-6.3-astra".to_owned();
+        astra.model.display_name = "6.3 Astra".to_owned();
+        ui.threads.models.models.push(astra);
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..14)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+
+        let astra_row = rows
+            .iter()
+            .position(|row| row.contains("6.3 Astra"))
+            .unwrap() as u16;
+        assert!(rows[usize::from(astra_row)].contains("gpt-6.3-astra"));
+        let id_col = rows[usize::from(astra_row)].find("gpt-6.3-astra").unwrap() as u16;
+        assert_eq!(buffer[(id_col, astra_row)].fg, Color::DarkGray);
+
+        let restating_row = rows
+            .iter()
+            .position(|row| row.contains("Test model"))
+            .unwrap() as u16;
+        assert!(!rows[usize::from(restating_row)].contains("test-model"));
     }
 
     #[tokio::test]
