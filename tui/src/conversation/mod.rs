@@ -12,6 +12,7 @@ use rusty_money::{LocalFormat, Money, iso};
 use t2code_app::conversation::{SessionId, ThreadSession, TranscriptContent};
 use t2code_harness::{
     AgentStatus, ContextUsage, HarnessThread, ModelSettings, PromptImage, TranscriptMessageId,
+    UNTITLED_THREAD_TITLE,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -1149,15 +1150,7 @@ fn draw_footer(
     model_settings: &ModelSettings,
     model_display_name: Option<&str>,
 ) {
-    let thread_name = thread
-        .and_then(|thread| thread.name.as_deref())
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| {
-            thread.and_then(|thread| {
-                (!thread.preview.trim().is_empty()).then_some(thread.preview.as_str())
-            })
-        })
-        .unwrap_or("New thread");
+    let thread_name = thread.map_or(UNTITLED_THREAD_TITLE, HarnessThread::title);
 
     let left = harness_footer(thread, model_settings, model_display_name, harness_name);
     let mut right = vec![display_path(working_dir)];
@@ -1757,7 +1750,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains("~/projects/t2code · New thread"));
+        assert!(text.contains("~/projects/t2code · Untitled"));
     }
 
     #[tokio::test]
@@ -2299,7 +2292,6 @@ mod tests {
             .as_mut()
             .unwrap();
         thread.name = None;
-        thread.preview.clear();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
         let text = terminal
             .backend()
@@ -2308,7 +2300,8 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains(" · New thread"));
+        assert!(text.contains(" · Untitled"));
+        assert!(!text.contains("First prompt"));
     }
 
     #[test]

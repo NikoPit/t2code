@@ -1192,7 +1192,8 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(text.contains("first message"));
+        assert!(text.contains("Untitled"));
+        assert!(!text.contains("first message"));
 
         let mut refresh = Box::pin(load_threads(ui.app.working_dir().to_path_buf(), &harness));
         assert!(refresh.as_mut().now_or_never().is_none());

@@ -108,8 +108,11 @@ impl ThreadSession {
         }
     }
 
-    pub fn open(&mut self, thread: HarnessThread, loaded_thread: LoadedThread) {
+    pub fn open(&mut self, mut thread: HarnessThread, loaded_thread: LoadedThread) {
         self.thread_id_aliases.insert(thread.id.clone());
+        if let Some(title) = &loaded_thread.title {
+            thread.name = Some(title.clone());
+        }
         self.current_thread = Some(thread);
         self.transcript = loaded_thread
             .messages
@@ -252,6 +255,11 @@ impl ThreadSession {
                 if let Some(thread) = &mut self.current_thread {
                     self.pending_listing |= thread.id != id;
                     thread.id = id;
+                }
+            }
+            RunEvent::ThreadTitleChanged(title) => {
+                if let Some(thread) = &mut self.current_thread {
+                    thread.name = title;
                 }
             }
             RunEvent::AssistantTextDelta { item_id, delta } => {

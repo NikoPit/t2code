@@ -125,6 +125,9 @@ impl App {
     ) {
         self.conversation.open(thread, loaded_thread);
         self.threads.active_operation = None;
+        if let Some(session) = self.conversation.focused_session() {
+            self.threads.upsert_session_thread(session);
+        }
     }
 
     pub fn take_unread_thread_store_error(&mut self) -> Option<anyhow::Error> {

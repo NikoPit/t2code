@@ -64,6 +64,7 @@ impl App {
             return;
         };
         let thread_id_changed = matches!(event, Some(RunEvent::ThreadIdChanged(_)));
+        let thread_title_changed = matches!(event, Some(RunEvent::ThreadTitleChanged(_)));
         let new_content = matches!(
             event,
             Some(
@@ -88,7 +89,7 @@ impl App {
         }
         let background_finished =
             !session.has_active_turn() && was_running && !session.is_running();
-        if thread_id_changed {
+        if thread_id_changed || thread_title_changed {
             self.threads.upsert_session_thread(session);
         } else if new_content {
             self.threads.record_activity(session);

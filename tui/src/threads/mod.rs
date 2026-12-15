@@ -178,7 +178,7 @@ impl ThreadListView {
                 let title_width = areas[1].width.saturating_sub(
                     prefix_width + if status.is_some() { label_width + 2 } else { 0 },
                 );
-                let title = truncate_with_ellipsis(thread_title(thread), title_width);
+                let title = truncate_with_ellipsis(thread.title(), title_width);
                 let title_width = UnicodeWidthStr::width(title.as_str()) as u16;
                 let mut row = vec![
                     Span::raw("  "),
@@ -327,13 +327,11 @@ fn thread_groups(app: &App, view: &ThreadListView) -> Vec<ThreadGroup> {
     });
     for index in indices {
         let thread = &app.threads().items()[index];
-        if !query.is_empty() {
-            let title = thread_title(thread);
-            if !title.to_lowercase().contains(&query)
-                && (title == thread.preview || !thread.preview.to_lowercase().contains(&query))
-            {
-                continue;
-            }
+        if !query.is_empty()
+            && !thread.title().to_lowercase().contains(&query)
+            && !thread.preview.to_lowercase().contains(&query)
+        {
+            continue;
         }
         let directory = thread.working_dir.as_ref().map(|directory| {
             app.worktree_source_directory(directory)
@@ -445,7 +443,7 @@ fn draw_archive_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread:
     frame.render_widget(block, dialog);
 
     let title_width = inner.width.saturating_sub(10);
-    let title = truncate_with_ellipsis(thread_title(thread), title_width);
+    let title = truncate_with_ellipsis(thread.title(), title_width);
     let prompt = Line::from(vec![
         Span::raw("Archive "),
         Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
@@ -473,15 +471,6 @@ fn draw_archive_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread:
             .wrap(Wrap { trim: true }),
         inner,
     );
-}
-
-fn thread_title(thread: &HarnessThread) -> &str {
-    thread
-        .name
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| (!thread.preview.trim().is_empty()).then_some(thread.preview.as_str()))
-        .unwrap_or("New thread")
 }
 
 #[cfg(test)]
@@ -1754,6 +1743,43 @@ mod tests {
 
         assert_eq!(row_text(2), "  › I trac...");
         assert!(row_text(3).is_empty());
+    }
+
+    #[test]
+    fn unnamed_threads_use_a_placeholder_instead_of_the_first_message() {
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        let working_dir = std::env::temp_dir();
+        threads_mut(&mut ui.app).items = vec![
+            HarnessThread {
+                id: "thread-1".to_owned(),
+                name: None,
+                preview: "Fix the compiler error".to_owned(),
+                working_dir: Some(working_dir.clone()),
+                ..test_thread()
+            },
+            HarnessThread {
+                id: "thread-2".to_owned(),
+                name: Some("Named by the harness".to_owned()),
+                working_dir: Some(working_dir),
+                ..test_thread()
+            },
+        ];
+
+        let rows = screen_text(&mut ui, 40, 10);
+        assert!(rows.iter().any(|row| row.ends_with("› Untitled")));
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with("  Named by the harness"))
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("Fix the compiler error"))
+        );
     }
 
     #[test]

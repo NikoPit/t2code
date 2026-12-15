@@ -134,15 +134,6 @@ pub async fn list_harness_threads(
     .await
 }
 
-fn thread_title(thread: &HarnessThread) -> &str {
-    thread
-        .name
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| (!thread.preview.trim().is_empty()).then_some(thread.preview.as_str()))
-        .unwrap_or("New thread")
-}
-
 impl crate::App {
     /// Records the loading operation before a caller starts listing threads.
     pub fn mark_threads_loading(&mut self) {
@@ -374,7 +365,7 @@ impl crate::App {
             true
         } else {
             self.threads.active_operation = Some(ThreadOperation::Opening {
-                title: thread_title(thread).to_owned(),
+                title: thread.title().to_owned(),
             });
             false
         }
@@ -513,7 +504,7 @@ impl crate::App {
         let mut forked_thread = source_thread;
         forked_thread.id = thread_id;
         forked_thread.updated_at = Some(std::time::SystemTime::now());
-        forked_thread.name = Some(format!("{} (fork)", thread_title(&forked_thread)));
+        forked_thread.name = Some(format!("{} (fork)", forked_thread.title()));
 
         self.conversation.open(forked_thread, loaded_thread);
         if let Some(session) = self.conversation.focused_session_mut() {
@@ -963,6 +954,7 @@ mod tests {
                     },
                 }],
                 context_usage: None,
+                title: None,
             },
         );
 

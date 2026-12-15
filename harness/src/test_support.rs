@@ -160,6 +160,7 @@ impl Harness for TestHarness {
                 },
             }],
             context_usage: None,
+            title: None,
         })
     }
 
