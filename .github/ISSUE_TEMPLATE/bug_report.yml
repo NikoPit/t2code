@@ -13,16 +13,6 @@ body:
     validations:
       required: true
 
-  - type: textarea
-    id: steps
-    attributes:
-      label: Steps to reproduce
-      description: Leave this empty if you cannot reproduce it reliably.
-      placeholder: |
-        1. Start t2code
-        2. Ask the agent something that makes it ask two questions
-        3. Press enter without moving the selection
-
   - type: dropdown
     id: harness
     attributes:
@@ -52,8 +42,8 @@ body:
       required: true
 
   - type: textarea
-    id: logs
+    id: context
     attributes:
-      label: Logs
-      description: Error output, a panic, or any log lines that look relevant.
+      label: Extra context
+      description: The error message, log lines, a screenshot, or anything else that helps.
       render: text
