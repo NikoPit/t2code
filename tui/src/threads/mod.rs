@@ -1,3 +1,4 @@
+use crossterm::event::{Event, KeyCode};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -13,6 +14,10 @@ use t2code_harness::HarnessId;
 use t2code_harness::HarnessThread;
 
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
+use crate::{
+    effects::Effect,
+    overlay::{Outcome, Overlay, OverlayContext},
+};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum ThreadAction {
@@ -30,7 +35,7 @@ pub(crate) mod models;
 #[cfg(test)]
 use crate::{Screen, Tui};
 #[cfg(test)]
-use crossterm::event::{KeyCode, KeyEventKind, MouseEventKind};
+use crossterm::event::{KeyEventKind, MouseEventKind};
 
 struct ThreadSearch {
     query: String,
@@ -64,7 +69,7 @@ impl ThreadListView {
     }
 
     pub(super) fn draw(
-        &mut self,
+        &self,
         frame: &mut ratatui::Frame<'_>,
         app: &App,
         spinner_frame: usize,
@@ -229,11 +234,6 @@ impl ThreadListView {
         } else {
             self.draw_footer(frame, areas[2], app);
         }
-        if let Some(thread) = &self.pending_archive {
-            let area = frame.area();
-            draw_archive_confirmation(frame, area, thread);
-        }
-        self.models.draw(frame);
     }
 
     fn draw_footer(&self, frame: &mut ratatui::Frame<'_>, area: Rect, app: &App) {
@@ -461,6 +461,40 @@ fn draw_archive_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread:
             .wrap(Wrap { trim: true }),
         inner,
     );
+}
+
+/// The confirmation that asks before a thread is archived.
+///
+/// It is drawn centred over the whole frame and owns every event while it asks, so the thread
+/// menu behind it cannot act on the same key.
+pub(crate) struct ArchiveOverlay;
+
+impl Overlay for ArchiveOverlay {
+    fn handle(&mut self, event: &Event, ctx: &mut OverlayContext<'_>) -> Outcome {
+        let Some(thread) = ctx.threads.pending_archive.clone() else {
+            return Outcome::Ignored;
+        };
+        let effect = match event {
+            Event::Key(key) => match (key.code, key.modifiers.is_empty()) {
+                (KeyCode::Char('y' | 'Y'), true) => {
+                    Some(Effect::ThreadAction(ThreadAction::Archive(thread)))
+                }
+                (KeyCode::Esc, _) => Some(Effect::ThreadAction(ThreadAction::CancelArchive)),
+                _ => None,
+            },
+            // Scrolling would move the selection away from the thread that is asked about,
+            // and a paste would land in the search box.
+            _ => None,
+        };
+        ctx.effects.extend(effect);
+        Outcome::Consumed
+    }
+
+    fn draw(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, ctx: &mut OverlayContext<'_>) {
+        if let Some(thread) = &ctx.threads.pending_archive {
+            draw_archive_confirmation(frame, area, thread);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1025,22 +1059,18 @@ mod tests {
         assert!(ui.threads.pending_archive.as_ref() == Some(&thread));
         assert_eq!(ui.threads.selected, 0);
         assert!(ui.app.threads().active_operation.is_none());
+        // The confirmation owns Ctrl+C, so it never arms the quit hint behind it.
         let quit = Event::Key(crossterm::event::KeyEvent::new(
             KeyCode::Char('c'),
             KeyModifiers::CONTROL,
         ));
-        assert!(
-            ui.thread_action_for_event(&quit, &InputContext::default())
-                .is_none()
-        );
-        dispatch(&mut ui, quit.clone(), &harness).await;
-        dispatch_quit(&mut ui, quit, &harness).await;
+        assert!(!dispatch_quit(&mut ui, quit.clone(), &harness).await);
+        assert!(!dispatch_quit(&mut ui, quit, &harness).await);
+        assert!(ui.quit_deadline.is_none());
+        assert!(ui.threads.pending_archive.as_ref() == Some(&thread));
 
-        let cancel = key(KeyCode::Esc);
-        let action = ui
-            .thread_action_for_event(&cancel, &InputContext::default())
-            .unwrap();
-        ui.run_thread_action(action, &harness).await;
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(ui.threads.pending_archive.is_none());
         assert_eq!(
             ui.app.threads().items.as_slice(),
             &[
@@ -1053,16 +1083,9 @@ mod tests {
         );
         assert!(ui.app.threads().active_operation.is_none());
 
-        let request = key(KeyCode::Char('a'));
-        let action = ui
-            .thread_action_for_event(&request, &InputContext::default())
-            .unwrap();
-        ui.run_thread_action(action, &harness).await;
-        let confirm = key(KeyCode::Char('y'));
-        let action = ui
-            .thread_action_for_event(&confirm, &InputContext::default())
-            .unwrap();
-        ui.run_thread_action(action, &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert!(ui.threads.pending_archive.is_some());
+        dispatch(&mut ui, key(KeyCode::Char('y')), &harness).await;
 
         assert_eq!(
             ui.app.threads().items,

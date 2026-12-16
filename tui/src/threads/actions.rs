@@ -45,6 +45,9 @@ impl Tui {
     }
 
     fn matching_thread_action(&self, event: &Event) -> Option<ThreadAction> {
+        // Thread actions only exist on the thread menu, and the picker owns every key while
+        // it is open. The repeat filter in `handle_terminal_event` asks before the popups see
+        // the event, which is why the picker is checked here as well.
         if self.screen != Screen::Threads || self.threads.models.is_open() {
             return None;
         }
@@ -63,9 +66,6 @@ impl Tui {
             };
         }
         if key.kind == KeyEventKind::Repeat {
-            if self.threads.pending_archive.is_some() {
-                return None;
-            }
             return match key.code {
                 KeyCode::Enter | KeyCode::Right => {
                     self.selected_thread().cloned().map(ThreadAction::Open)
@@ -73,13 +73,6 @@ impl Tui {
                 KeyCode::Char('l') if key.modifiers.is_empty() => {
                     self.selected_thread().cloned().map(ThreadAction::Open)
                 }
-                _ => None,
-            };
-        }
-        if let Some(thread) = &self.threads.pending_archive {
-            return match (key.code, key.modifiers.is_empty()) {
-                (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Archive(thread.clone())),
-                (KeyCode::Esc, _) => Some(ThreadAction::CancelArchive),
                 _ => None,
             };
         }
@@ -344,9 +337,6 @@ impl Tui {
         event: Event,
         context: &InputContext,
     ) -> Vec<Effect> {
-        if self.threads.models.is_open() {
-            return self.threads.models.handle_event(event, &mut self.app);
-        }
         if let Some(action) = self.thread_action_for_event(&event, context) {
             return vec![Effect::ThreadAction(action)];
         }
@@ -359,9 +349,6 @@ impl Tui {
                 return Vec::new();
             }
             Event::Mouse(mouse) => {
-                if self.threads.pending_archive.is_some() {
-                    return Vec::new();
-                }
                 for _ in 0..3 {
                     match mouse.kind {
                         MouseEventKind::ScrollUp => self.threads.move_selection_up(),
@@ -375,9 +362,6 @@ impl Tui {
             }
             _ => return Vec::new(),
         };
-        if self.threads.pending_archive.is_some() {
-            return Vec::new();
-        }
         if self.threads.is_searching() {
             self.handle_thread_search_key(key);
             return Vec::new();

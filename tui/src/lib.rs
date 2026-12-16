@@ -3,6 +3,7 @@ mod effects;
 mod footer;
 mod loading;
 mod markdown;
+mod overlay;
 mod selection;
 mod threads;
 mod toast;
@@ -29,7 +30,7 @@ use crossterm::{
     execute,
 };
 use futures_util::{Stream, StreamExt, future::join_all};
-use ratatui::{DefaultTerminal, Terminal, backend::Backend};
+use ratatui::{DefaultTerminal, Terminal, backend::Backend, layout::Rect};
 use ratatui_image::picker::{Picker, ProtocolType};
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -40,8 +41,6 @@ use effects::{Effect, InputContext, Slots, WorkOutcome};
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
 use t2code_harness::{HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
-
-const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 
 const THREAD_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -179,30 +178,6 @@ impl Tui {
         }
     }
 
-    fn reset_quit_on_input(&mut self, event: &Event) {
-        match event {
-            Event::Key(key)
-                if key.kind != KeyEventKind::Release
-                    && !(is_copy_key(key.code, key.modifiers)
-                        && key.modifiers == KeyModifiers::CONTROL) =>
-            {
-                self.quit_deadline = None;
-            }
-            Event::Paste(_) => self.quit_deadline = None,
-            _ => {}
-        }
-    }
-
-    /// Returns `true` when Ctrl+C was pressed twice within the confirmation window.
-    fn confirm_quit(&mut self) -> bool {
-        let now = Instant::now();
-        if self.quit_deadline.is_some_and(|deadline| now < deadline) {
-            return true;
-        }
-        self.quit_deadline = Some(now + QUIT_CONFIRMATION_TIMEOUT);
-        false
-    }
-
     /// Writes `text` to the terminal clipboard, wrapped for tmux when it is in use.
     pub(crate) fn copy_to_clipboard(&mut self, text: &str) {
         let payload = BASE64_STANDARD.encode(text);
@@ -230,22 +205,21 @@ impl Tui {
         if self.screen == Screen::Threads && self.threads.is_searching() {
             return self.handle_threads_event(event, context);
         }
+        // Repeats and releases only reach the thread menu's open keys and the picker's
+        // navigation; every other key waits for a press.
+        if let Event::Key(key) = &event
+            && key.kind != KeyEventKind::Press
+            && self.thread_action_for_event(&event, context).is_none()
+            && !self.threads.models.accepts_repeat(*key)
+        {
+            return Vec::new();
+        }
+        // An open popup owns the input: nothing below it, including the keys that act on the
+        // whole app, sees the event.
+        if let Some(effects) = self.handle_overlay_event(&event) {
+            return effects;
+        }
         if let Event::Key(key) = &event {
-            let picker_navigation = self.threads.models.is_open()
-                && key.kind == KeyEventKind::Repeat
-                && self.threads.models.accepts_repeat(*key);
-            if key.kind != KeyEventKind::Press
-                && self.thread_action_for_event(&event, context).is_none()
-                && !picker_navigation
-            {
-                return Vec::new();
-            }
-            if self.threads.models.is_open()
-                && key.code == KeyCode::Char('c')
-                && key.modifiers == KeyModifiers::CONTROL
-            {
-                return self.threads.models.handle_event(event, &mut self.app);
-            }
             if is_copy_key(key.code, key.modifiers) {
                 if self.screen == Screen::Conversation
                     && let Some(text) = self.conversation.selection.text()
@@ -254,16 +228,11 @@ impl Tui {
                     return vec![Effect::CopyToClipboard(text.to_owned())];
                 }
                 if key.modifiers == KeyModifiers::CONTROL {
-                    return if self.confirm_quit() {
-                        vec![Effect::Quit]
-                    } else {
-                        Vec::new()
-                    };
+                    self.arm_quit();
                 }
                 return Vec::new();
             }
             if matches!(self.screen, Screen::Threads | Screen::Loading)
-                && !self.threads.models.is_open()
                 && key.code == KeyCode::Char('q')
                 && key.modifiers.is_empty()
             {
@@ -428,7 +397,7 @@ impl Tui {
     }
 }
 
-fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
+pub(crate) fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
     matches!(code, KeyCode::Char('c' | 'C'))
         && (modifiers == KeyModifiers::CONTROL
             || modifiers == KeyModifiers::SUPER
@@ -436,15 +405,16 @@ fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
-    let quit_pending = ui.quit_deadline.is_some();
-    let has_toast = quit_pending || !ui.toasts.is_empty();
+    // The screen keeps the top-left corner free for the notification column.
+    let has_notification = ui.quit_deadline.is_some() || !ui.toasts.is_empty();
     let reserved_top_left_width = match ui.screen {
         Screen::Loading => {
             loading::draw(frame, ui.spinner_frame);
             0
         }
         Screen::Threads => {
-            ui.threads.draw(frame, &ui.app, ui.spinner_frame, has_toast);
+            ui.threads
+                .draw(frame, &ui.app, ui.spinner_frame, has_notification);
             "Threads ".len() as u16
         }
         Screen::Conversation => {
@@ -487,11 +457,20 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
                 ui.app.focused_model_settings(),
                 model_display_name,
             );
-            ui.threads.models.draw(frame);
             0
         }
     };
-    ui.toasts.draw(frame, quit_pending, reserved_top_left_width);
+    let area = frame.area();
+    ui.toasts.draw(
+        frame,
+        Rect::new(
+            area.x.saturating_add(reserved_top_left_width),
+            area.y,
+            area.width.saturating_sub(reserved_top_left_width),
+            area.height,
+        ),
+    );
+    ui.draw_overlays(frame);
 }
 
 enum RuntimeInput {
@@ -706,8 +685,9 @@ mod tests {
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        ActivityStatus, AgentActivity, AgentActivityKind, HarnessThread, RunOutcome,
-        SessionCommand, SessionHandle,
+        ActivityStatus, AgentActivity, AgentActivityKind, ElicitationAction, ElicitationForm,
+        ElicitationMode, ElicitationRequest, HarnessThread, RunOutcome, SessionCommand,
+        SessionHandle,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -1461,6 +1441,74 @@ mod tests {
             .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
         dispatch(&mut ui, quit, &harness).await;
+    }
+
+    #[tokio::test]
+    async fn an_open_confirmation_keeps_q_from_quitting() {
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
+        threads_mut(&mut ui.app).active_operation = None;
+        threads_mut(&mut ui.app).items.push(test_thread());
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+        assert!(ui.threads.pending_archive.is_some());
+
+        // The confirmation owns the key, so the global quit binding never runs and nothing
+        // is archived behind it.
+        assert!(!dispatch_quit(&mut ui, key(KeyCode::Char('q')), &harness).await);
+        assert!(ui.threads.pending_archive.is_some());
+        assert_eq!(ui.app.threads().items.len(), 1);
+
+        // Once it closes, the same key quits again.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(ui.threads.pending_archive.is_none());
+        assert!(dispatch_quit(&mut ui, key(KeyCode::Char('q')), &harness).await);
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_dismisses_an_elicitation_instead_of_asking_to_quit() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let (_events, receiver) = mpsc::channel(1);
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        {
+            let session = focused_session_mut(&mut ui.app).expect("thread is open");
+            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+                receiver,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
+        apply_run_event(
+            &mut ui,
+            RunEvent::ElicitationRequired(ElicitationRequest {
+                id: "elicitation".to_owned(),
+                blocks_turn: true,
+                message: "Continue?".to_owned(),
+                mode: ElicitationMode::Form(ElicitationForm {
+                    custom_answers: Default::default(),
+                    title: None,
+                    description: None,
+                    fields: Vec::new(),
+                }),
+            }),
+        );
+
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!dispatch_quit(&mut ui, quit, &harness).await);
+        assert!(ui.quit_deadline.is_none());
+        let Ok(SessionCommand::Elicitation(response)) = commands.try_recv() else {
+            panic!("expected Elicitation command");
+        };
+        assert_eq!(response.id, "elicitation");
+        assert!(matches!(response.action, ElicitationAction::Cancel));
+        assert!(
+            ui.app
+                .conversation()
+                .focused_session()
+                .expect("thread is open")
+                .elicitations
+                .is_empty()
+        );
     }
 
     #[tokio::test]

@@ -17,7 +17,12 @@ use t2code_harness::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::{effects::Effect, toast::Toast, wrapping::truncate_with_ellipsis};
+use crate::{
+    effects::Effect,
+    overlay::{Outcome, Overlay, OverlayContext},
+    toast::Toast,
+    wrapping::truncate_with_ellipsis,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PickerModel {
@@ -695,14 +700,13 @@ impl ModelPickerView {
         ])
     }
 
-    pub(crate) fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
+    pub(crate) fn draw(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let visible = self.visible_indices();
         let Some(stage) = self.stage else { return };
         let rows = match stage {
             Stage::Models { .. } => visible.len(),
             Stage::Efforts { model, .. } => self.efforts(model).len(),
         };
-        let area = frame.area();
         let width = area.width.min(76);
         let show_search = self.search().active;
         let show_harness_errors =
@@ -836,6 +840,24 @@ impl ModelPickerView {
                 &mut ListState::default().with_selected(selected),
             );
         }
+    }
+}
+
+/// The picker for the model and reasoning effort of a new or the open thread.
+///
+/// It is drawn centred over the whole frame and owns every event while it is open, so the
+/// screen below it never acts on a key it binds.
+pub(crate) struct ModelPickerOverlay;
+
+impl Overlay for ModelPickerOverlay {
+    fn handle(&mut self, event: &Event, ctx: &mut OverlayContext<'_>) -> Outcome {
+        let effects = ctx.threads.models.handle_event(event.clone(), ctx.app);
+        ctx.effects.extend(effects);
+        Outcome::Consumed
+    }
+
+    fn draw(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, ctx: &mut OverlayContext<'_>) {
+        ctx.threads.models.draw(frame, area);
     }
 }
 

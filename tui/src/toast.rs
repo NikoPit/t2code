@@ -109,82 +109,80 @@ impl Toasts {
         &self.items
     }
 
-    pub(crate) fn draw(
-        &self,
-        frame: &mut ratatui::Frame<'_>,
-        quit_pending: bool,
-        reserved_top_left_width: u16,
-    ) {
-        let area = frame.area();
-        if area.height == 0 {
-            return;
-        }
+    /// Draws the toasts right-aligned in `area`, newest first.
+    pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let mut cursor_y = area.y;
-        let max_box_width = area
-            .width
-            .saturating_sub(reserved_top_left_width)
-            .min(MAX_TOAST_WIDTH);
-        if max_box_width < 6 {
-            return;
-        }
-
-        let entries = quit_pending
-            .then_some((ToastKind::Warning, "Press Ctrl+C again to quit"))
-            .into_iter()
-            .chain(
-                self.items
-                    .iter()
-                    .rev()
-                    .map(|toast| (toast.kind, toast.message.as_str())),
-            )
-            .take(MAX_VISIBLE_TOASTS);
-
-        for (kind, message) in entries {
-            // Layout per line: " " + message + padding + " 🮈"
-            let chrome_width = 3;
-            let max_text_width = max_box_width.saturating_sub(chrome_width).max(1);
-            let wrapped = wrap_toast_message(message, max_text_width);
-            let text_width = wrapped
-                .iter()
-                .map(|line| UnicodeWidthStr::width(line.as_str()) as u16)
-                .max()
-                .unwrap_or(0);
-            let box_width = text_width.saturating_add(chrome_width).min(max_box_width);
-            let box_height = wrapped.len() as u16;
-            if cursor_y.saturating_add(box_height) > area.bottom() {
+        for toast in self.items.iter().rev().take(MAX_VISIBLE_TOASTS) {
+            let height = draw_box(frame, area, cursor_y, toast.kind, &toast.message);
+            if height == 0 {
                 break;
             }
-            let rect = Rect::new(
-                area.right().saturating_sub(box_width),
-                cursor_y,
-                box_width,
-                box_height,
-            );
-            frame.render_widget(Clear, rect);
-            let color = match kind {
-                ToastKind::Error => Color::Red,
-                ToastKind::Warning => Color::Yellow,
-            };
-            let accent_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
-            let text_style = Style::default().fg(color);
-            let lines = wrapped
-                .into_iter()
-                .map(|line| {
-                    let line_width = UnicodeWidthStr::width(line.as_str()) as u16;
-                    let pad = usize::from(text_width.saturating_sub(line_width));
-                    let mut spans = vec![Span::raw(" "), Span::styled(line, text_style)];
-                    if pad > 0 {
-                        spans.push(Span::raw(" ".repeat(pad)));
-                    }
-                    spans.push(Span::raw(" "));
-                    spans.push(Span::styled("🮈", accent_style));
-                    Line::from(spans)
-                })
-                .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(Text::from(lines)), rect);
-            cursor_y = cursor_y.saturating_add(box_height + 1);
+            cursor_y = cursor_y.saturating_add(height + 1);
         }
     }
+}
+
+/// Draws one notification box of `kind` right-aligned in `area`, starting at row `y`.
+///
+/// Returns the number of rows the box used, or 0 when it does not fit.
+pub(crate) fn draw_box(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    y: u16,
+    kind: ToastKind,
+    message: &str,
+) -> u16 {
+    if area.height == 0 {
+        return 0;
+    }
+    let max_box_width = area.width.min(MAX_TOAST_WIDTH);
+    if max_box_width < 6 {
+        return 0;
+    }
+
+    // Layout per line: " " + message + padding + " 🮈"
+    let chrome_width = 3;
+    let max_text_width = max_box_width.saturating_sub(chrome_width).max(1);
+    let wrapped = wrap_toast_message(message, max_text_width);
+    let text_width = wrapped
+        .iter()
+        .map(|line| UnicodeWidthStr::width(line.as_str()) as u16)
+        .max()
+        .unwrap_or(0);
+    let box_width = text_width.saturating_add(chrome_width).min(max_box_width);
+    let box_height = wrapped.len() as u16;
+    if y.saturating_add(box_height) > area.bottom() {
+        return 0;
+    }
+    let rect = Rect::new(
+        area.right().saturating_sub(box_width),
+        y,
+        box_width,
+        box_height,
+    );
+    frame.render_widget(Clear, rect);
+    let color = match kind {
+        ToastKind::Error => Color::Red,
+        ToastKind::Warning => Color::Yellow,
+    };
+    let accent_style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+    let text_style = Style::default().fg(color);
+    let lines = wrapped
+        .into_iter()
+        .map(|line| {
+            let line_width = UnicodeWidthStr::width(line.as_str()) as u16;
+            let pad = usize::from(text_width.saturating_sub(line_width));
+            let mut spans = vec![Span::raw(" "), Span::styled(line, text_style)];
+            if pad > 0 {
+                spans.push(Span::raw(" ".repeat(pad)));
+            }
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled("🮈", accent_style));
+            Line::from(spans)
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(Text::from(lines)), rect);
+    box_height
 }
 
 fn wrap_toast_message(message: &str, width: u16) -> Vec<String> {
@@ -242,7 +240,39 @@ mod tests {
         let mut toasts = Toasts::default();
         toasts.error("Could not create thread. The worktree was kept at /tmp/example/worktree");
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        terminal.draw(|frame| toasts.draw(frame, true, 0)).unwrap();
+        terminal
+            .draw(|frame| toasts.draw(frame, frame.area()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let text = (0..12)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Could not create thread. The worktree was kept at 🮈"));
+        assert!(text.contains("/tmp/example/worktree"));
+        assert_eq!(buffer[(79, 0)].symbol(), "🮈");
+        assert_eq!(buffer[(79, 0)].fg, Color::Red);
+        assert_eq!(buffer[(79, 1)].symbol(), "🮈");
+        assert_eq!(buffer[(79, 1)].fg, Color::Red);
+    }
+
+    #[test]
+    fn warning_boxes_render_in_the_given_row() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                let height = draw_box(
+                    frame,
+                    area,
+                    2,
+                    ToastKind::Warning,
+                    "Press Ctrl+C again to quit",
+                );
+                assert_eq!(height, 1);
+            })
+            .unwrap();
 
         let buffer = terminal.backend().buffer();
         let text = (0..12)
@@ -250,14 +280,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Press Ctrl+C again to quit 🮈"));
-        assert!(text.contains("Could not create thread. The worktree was kept at 🮈"));
-        assert!(text.contains("/tmp/example/worktree"));
-        assert_eq!(buffer[(79, 0)].symbol(), "🮈");
-        assert_eq!(buffer[(79, 0)].fg, Color::Yellow);
         assert_eq!(buffer[(79, 2)].symbol(), "🮈");
-        assert_eq!(buffer[(79, 2)].fg, Color::Red);
-        assert_eq!(buffer[(79, 3)].symbol(), "🮈");
-        assert_eq!(buffer[(79, 3)].fg, Color::Red);
+        assert_eq!(buffer[(79, 2)].fg, Color::Yellow);
+        assert_eq!(buffer[(79, 0)].symbol(), " ");
     }
 
     #[test]
@@ -265,6 +290,8 @@ mod tests {
         let mut toasts = Toasts::default();
         toasts.error("boom");
         let mut terminal = Terminal::new(TestBackend::new(4, 2)).unwrap();
-        terminal.draw(|frame| toasts.draw(frame, true, 0)).unwrap();
+        terminal
+            .draw(|frame| toasts.draw(frame, frame.area()))
+            .unwrap();
     }
 }

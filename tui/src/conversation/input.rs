@@ -7,9 +7,17 @@ use ratatui::style::Style;
 use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
-use t2code_harness::{ApprovalDecision, ElicitationRequest, HarnessSet, PromptImage};
+use t2code_harness::{
+    ApprovalDecision, ElicitationAction, ElicitationRequest, HarnessSet, PromptImage,
+};
 
-use super::super::{Screen, Tui, effects::Effect, toast::Toast};
+use super::super::{
+    Screen, Tui,
+    effects::Effect,
+    is_copy_key,
+    overlay::{Outcome, Overlay, OverlayContext},
+    toast::Toast,
+};
 use super::{ConversationView, ElicitationCommand, PendingImage};
 
 pub(crate) type ClipboardImageLoader =
@@ -134,9 +142,6 @@ impl Tui {
 
     /// Applies `event` to the conversation and returns the effects the loop has to perform.
     pub(crate) fn handle_conversation_event(&mut self, event: Event) -> Vec<Effect> {
-        if self.threads.models.is_open() {
-            return self.threads.models.handle_event(event, &mut self.app);
-        }
         match event {
             Event::Key(key) => self.handle_conversation_key(key),
             Event::Mouse(mouse) => {
@@ -169,20 +174,6 @@ impl Tui {
                 Vec::new()
             }
             Event::Paste(text) => {
-                let session = self
-                    .app
-                    .conversation()
-                    .focused_session()
-                    .expect("thread is open");
-                if !session.approvals.is_empty() {
-                    return Vec::new();
-                }
-                if let Some(request) = session.elicitations.front().cloned() {
-                    if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
-                        state.handle_paste(&request, &text);
-                    }
-                    return Vec::new();
-                }
                 if text.is_empty() {
                     return self.paste_image();
                 }
@@ -195,29 +186,11 @@ impl Tui {
     }
 
     fn handle_conversation_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        if self.conversation.context_open {
-            if key.code == KeyCode::Esc
-                || (key.code == KeyCode::Char('q') && key.modifiers.is_empty())
-            {
-                self.conversation.context_open = false;
-            }
-            return Vec::new();
-        }
         if key.code == KeyCode::Esc && self.conversation.selection.active() {
             self.conversation.selection.clear();
             return Vec::new();
         }
-        let session = self
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open");
-        let has_approval = !session.approvals.is_empty();
-        let has_elicitation = !session.elicitations.is_empty();
         if key.code == KeyCode::Esc {
-            if !has_approval && has_elicitation {
-                return self.handle_elicitation_key(key);
-            }
             if !self.app.cancel_run() && !self.toasts.clear() {
                 return self.show_threads();
             }
@@ -243,8 +216,7 @@ impl Tui {
             return Vec::new();
         }
 
-        if !has_elicitation
-            && key.code == KeyCode::Left
+        if key.code == KeyCode::Left
             && key.modifiers.is_empty()
             && self
                 .conversation
@@ -254,14 +226,6 @@ impl Tui {
                 .all(|line| line.is_empty())
         {
             return self.show_threads();
-        }
-
-        if has_approval {
-            return self.handle_approval_key(key);
-        }
-
-        if has_elicitation {
-            return self.handle_elicitation_key(key);
         }
 
         let input = self.conversation.input.lines().join("\n");
@@ -433,64 +397,6 @@ impl Tui {
         }
     }
 
-    fn handle_approval_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        if self.handle_history_scroll_key(key.code) {
-            return Vec::new();
-        }
-        let decision = match key.code {
-            KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Allow),
-            KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),
-            _ => None,
-        };
-        if let (Some(decision), Some(approval)) = (
-            decision,
-            self.app
-                .conversation()
-                .focused_session()
-                .expect("thread is open")
-                .approvals
-                .front(),
-        ) {
-            return vec![Effect::RespondToApproval {
-                id: approval.id.clone(),
-                decision,
-            }];
-        }
-        Vec::new()
-    }
-
-    fn handle_elicitation_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        if self.handle_history_scroll_key(key.code) {
-            return Vec::new();
-        }
-        let Some(request) = self
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open")
-            .elicitations
-            .front()
-            .cloned()
-        else {
-            return Vec::new();
-        };
-        let command = self
-            .conversation
-            .sync_elicitation(Some(&request))
-            .and_then(|state| state.handle_key(&request, key));
-        match command {
-            Some(ElicitationCommand::Respond(action)) => vec![Effect::RespondToElicitation {
-                id: request.id,
-                action,
-            }],
-            Some(ElicitationCommand::OpenUrl(url)) => vec![Effect::OpenUrl {
-                url,
-                elicitation: Some(request),
-            }],
-            None => Vec::new(),
-        }
-    }
-
     /// Opens `url`, reporting the outcome to `elicitation`'s prompt or as an error toast.
     pub(crate) fn open_url(&mut self, url: &str, elicitation: Option<&ElicitationRequest>) {
         let result = open::that(url).map_err(|error| error.to_string());
@@ -592,6 +498,147 @@ impl Tui {
         }
         effects
     }
+}
+
+/// The request an agent is blocked on.
+///
+/// The conversation layout reserves the composer's rows for this prompt, because its height
+/// drives that layout, and draws it there. Being on the stack is what gives it the keys
+/// first: answering the request always wins over the composer below it.
+pub(crate) struct ApprovalOverlay;
+
+impl Overlay for ApprovalOverlay {
+    fn handle(&mut self, event: &Event, ctx: &mut OverlayContext<'_>) -> Outcome {
+        match event {
+            Event::Key(key) => handle_approval_key(*key, ctx),
+            // The composer is blocked while an approval waits.
+            Event::Paste(_) => Outcome::Consumed,
+            // Mouse clicks and scrolling still act on the transcript.
+            _ => Outcome::Ignored,
+        }
+    }
+}
+
+fn handle_approval_key(key: KeyEvent, ctx: &mut OverlayContext<'_>) -> Outcome {
+    // Esc cancels the run, Ctrl+T toggles activity detail, a bare Left leaves the
+    // conversation and Ctrl+C copies or confirms a quit. Those act on the conversation rather
+    // than on the approval, so they keep falling through.
+    if key.code == KeyCode::Esc
+        || (key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL))
+        || (key.code == KeyCode::Left
+            && key.modifiers.is_empty()
+            && ctx
+                .conversation
+                .input
+                .lines()
+                .iter()
+                .all(|line| line.is_empty()))
+        || is_copy_key(key.code, key.modifiers)
+    {
+        return Outcome::Ignored;
+    }
+    if scroll_history(key.code, ctx) {
+        return Outcome::Consumed;
+    }
+    let decision = match key.code {
+        KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Allow),
+        KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),
+        _ => None,
+    };
+    if let Some(decision) = decision
+        && let Some(approval) = ctx
+            .app
+            .conversation()
+            .focused_session()
+            .and_then(|session| session.approvals.front())
+    {
+        ctx.effects.push(Effect::RespondToApproval {
+            id: approval.id.clone(),
+            decision,
+        });
+    }
+    Outcome::Consumed
+}
+
+/// The form or URL an agent is blocked on.
+///
+/// Like an approval it is drawn by the conversation layout, which reserves the composer's
+/// rows for it, and owns the keys first while it waits.
+pub(crate) struct ElicitationOverlay;
+
+impl Overlay for ElicitationOverlay {
+    fn handle(&mut self, event: &Event, ctx: &mut OverlayContext<'_>) -> Outcome {
+        let Some(request) = ctx
+            .app
+            .conversation()
+            .focused_session()
+            .and_then(|session| session.elicitations.front().cloned())
+        else {
+            return Outcome::Ignored;
+        };
+        match event {
+            Event::Key(key) => {
+                // A selection keeps the copy shortcut and Esc clears it, exactly as they do
+                // without a prompt.
+                if is_copy_key(key.code, key.modifiers)
+                    && ctx.conversation.selection.text().is_some()
+                {
+                    return Outcome::Ignored;
+                }
+                if key.code == KeyCode::Esc && ctx.conversation.selection.active() {
+                    return Outcome::Ignored;
+                }
+                if scroll_history(key.code, ctx) {
+                    return Outcome::Consumed;
+                }
+                // Ctrl+C dismisses the prompt instead of asking to quit t2code.
+                let dismiss = matches!(key.code, KeyCode::Char('c' | 'C'))
+                    && key.modifiers == KeyModifiers::CONTROL;
+                let command = if dismiss {
+                    Some(ElicitationCommand::Respond(ElicitationAction::Cancel))
+                } else {
+                    ctx.conversation
+                        .sync_elicitation(Some(&request))
+                        .and_then(|state| state.handle_key(&request, *key))
+                };
+                match command {
+                    Some(ElicitationCommand::Respond(action)) => {
+                        ctx.effects.push(Effect::RespondToElicitation {
+                            id: request.id,
+                            action,
+                        });
+                    }
+                    Some(ElicitationCommand::OpenUrl(url)) => {
+                        ctx.effects.push(Effect::OpenUrl {
+                            url,
+                            elicitation: Some(request),
+                        });
+                    }
+                    None => {}
+                }
+                Outcome::Consumed
+            }
+            Event::Paste(text) => {
+                if let Some(state) = ctx.conversation.sync_elicitation(Some(&request)) {
+                    state.handle_paste(&request, text);
+                }
+                Outcome::Consumed
+            }
+            // Mouse clicks and scrolling still act on the transcript.
+            _ => Outcome::Ignored,
+        }
+    }
+}
+
+/// Scrolls the transcript for a page key and reports whether the key was one.
+fn scroll_history(code: KeyCode, ctx: &mut OverlayContext<'_>) -> bool {
+    let lines = match code {
+        KeyCode::PageUp => 5,
+        KeyCode::PageDown => -5,
+        _ => return false,
+    };
+    ctx.conversation.scroll_history_lines(lines);
+    true
 }
 
 pub(super) fn is_image_paste_key(code: KeyCode, modifiers: KeyModifiers) -> bool {

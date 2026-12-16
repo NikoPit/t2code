@@ -1,5 +1,6 @@
 use std::{collections::HashMap, path::Path, rc::Rc};
 
+use crossterm::event::{Event, KeyCode};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
@@ -29,7 +30,9 @@ use self::elicitation::{
     ELICITATION_MARKER_COLOR, ElicitationCommand, ElicitationPrompt, ElicitationState,
 };
 use self::input::prompt_editor;
+pub(crate) use self::input::{ApprovalOverlay, ElicitationOverlay};
 pub(super) use self::input::{ClipboardImageLoader, load_clipboard_image};
+use super::overlay::{Outcome, Overlay, OverlayContext};
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
 pub(super) struct ConversationLocation<'a> {
@@ -366,9 +369,6 @@ impl ConversationView {
             .map(|_| Line::from(Span::styled("▎ ", marker_style)))
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(Text::from(marker_lines)), area);
-        if self.context_open {
-            draw_context_popup(frame, conversation.context_usage.as_ref());
-        }
     }
 
     fn draw_transcript(
@@ -573,14 +573,42 @@ impl ConversationView {
     }
 }
 
-fn draw_context_popup(frame: &mut ratatui::Frame<'_>, usage: Option<&ContextUsage>) {
+/// The token usage and cost of the open thread.
+///
+/// It is drawn centred over the whole frame and owns every key while it is open.
+pub(crate) struct ContextPopupOverlay;
+
+impl Overlay for ContextPopupOverlay {
+    fn handle(&mut self, event: &Event, ctx: &mut OverlayContext<'_>) -> Outcome {
+        let Event::Key(key) = event else {
+            // Mouse clicks and scrolling still act on the transcript below it.
+            return Outcome::Ignored;
+        };
+        if key.code == KeyCode::Esc || (key.code == KeyCode::Char('q') && key.modifiers.is_empty())
+        {
+            ctx.conversation.context_open = false;
+        }
+        Outcome::Consumed
+    }
+
+    fn draw(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, ctx: &mut OverlayContext<'_>) {
+        let usage = ctx
+            .app
+            .conversation()
+            .focused_session()
+            .and_then(|session| session.context_usage.as_ref());
+        draw_context_popup(frame, area, usage);
+    }
+}
+
+fn draw_context_popup(frame: &mut ratatui::Frame<'_>, area: Rect, usage: Option<&ContextUsage>) {
     let accent = Color::Rgb(137, 180, 250);
     let muted = Style::default().fg(Color::Rgb(147, 153, 178));
     let content_height = match usage {
         Some(usage) => 2 + u16::from(usage.cost.is_some()),
         None => 1,
     };
-    let popup = centered_rect(42, content_height + 2, frame.area());
+    let popup = centered_rect(42, content_height + 2, area);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Block::default()
