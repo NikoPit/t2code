@@ -474,6 +474,45 @@ impl crate::App {
         self.apply_thread_open_result(thread, result)
     }
 
+    /// Renames the focused thread and applies the title the harness stored to the open session.
+    pub async fn rename_focused_thread(
+        &mut self,
+        title: &str,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) -> Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            anyhow::bail!("Enter a new title");
+        }
+        let session_id = self
+            .conversation
+            .focused_id()
+            .context("no conversation is focused")?;
+        let thread = self
+            .conversation
+            .session(session_id)
+            .and_then(|session| session.current_thread.clone())
+            .context("focused conversation has no thread")?;
+        let working_dir = thread
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| self.working_dir.clone());
+        let harness = harnesses.resolve_harness(Some(&thread.harness_id))?;
+        let title = harness
+            .rename_thread(&working_dir, &thread.id, title)
+            .await?;
+
+        if let Some(session) = self.conversation.session_mut(session_id)
+            && let Some(current) = &mut session.current_thread
+        {
+            current.name = Some(title);
+        }
+        if let Some(session) = self.conversation.session(session_id) {
+            self.threads.upsert_session_thread(session);
+        }
+        Ok(())
+    }
+
     /// Forks the focused thread and opens the resulting conversation.
     pub async fn fork_focused_thread(
         &mut self,
@@ -549,6 +588,7 @@ mod tests {
         Create,
         Archive,
         Load,
+        Rename,
     }
 
     struct FailingHarness {
@@ -593,6 +633,20 @@ mod tests {
                 anyhow::bail!("archive failed");
             }
             self.inner.archive_thread(working_dir, thread_id).await
+        }
+
+        async fn rename_thread(
+            &self,
+            working_dir: &Path,
+            thread_id: &str,
+            title: &str,
+        ) -> Result<String> {
+            if matches!(self.failure, Failure::Rename) {
+                anyhow::bail!("rename failed");
+            }
+            self.inner
+                .rename_thread(working_dir, thread_id, title)
+                .await
         }
 
         async fn load_thread(
@@ -812,6 +866,76 @@ mod tests {
             .and_then(|session| session.current_thread.clone())
             .expect("the fork is focused");
         assert_eq!(forked.id, format!("{}-fork", source.id));
+    }
+
+    #[tokio::test]
+    async fn renaming_the_focused_thread_updates_it_and_the_thread_list() {
+        let harness = TestHarness::default();
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        app.create_thread(&harness).await.unwrap();
+        let thread = app.threads.items[0].clone();
+
+        app.rename_focused_thread("  New title  ", &harness)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            harness.renamed_threads.lock().unwrap().as_slice(),
+            [(
+                thread.working_dir.clone().unwrap(),
+                thread.id.clone(),
+                "New title".to_owned()
+            )]
+        );
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .and_then(|session| session.current_thread.as_ref())
+                .and_then(|thread| thread.name.as_deref()),
+            Some("New title")
+        );
+        assert_eq!(app.threads.items[0].title(), "New title");
+    }
+
+    #[tokio::test]
+    async fn renaming_requires_a_title() {
+        let harness = TestHarness::default();
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        app.create_thread(&harness).await.unwrap();
+
+        let error = app
+            .rename_focused_thread("   ", &harness)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("Enter a new title"));
+        assert!(harness.renamed_threads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rename_failures_keep_the_existing_title() {
+        let harness = FailingHarness {
+            failure: Failure::Rename,
+            inner: TestHarness::default(),
+        };
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        app.create_thread(&harness).await.unwrap();
+        let title = app.threads.items[0].title().to_owned();
+
+        let error = app
+            .rename_focused_thread("New title", &harness)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("rename failed"));
+        assert_eq!(app.threads.items[0].title(), title);
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .and_then(|session| session.current_thread.as_ref())
+                .and_then(|thread| thread.name.as_deref()),
+            Some(title.as_str())
+        );
     }
 
     #[tokio::test]

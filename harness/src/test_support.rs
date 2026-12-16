@@ -23,6 +23,7 @@ pub struct TestHarness {
     pub model_catalog: Option<ModelCatalog>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub archived_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+    pub renamed_threads: Mutex<Vec<(std::path::PathBuf, String, String)>>,
     pub session_forks: Arc<Mutex<Vec<String>>>,
     pub closed_sessions: Arc<Mutex<Vec<String>>>,
     pub listed_threads: Option<Vec<HarnessThread>>,
@@ -142,6 +143,20 @@ impl Harness for TestHarness {
             .unwrap()
             .push((working_dir.to_owned(), thread_id.to_owned()));
         Ok(())
+    }
+
+    async fn rename_thread(
+        &self,
+        working_dir: &std::path::Path,
+        thread_id: &str,
+        title: &str,
+    ) -> Result<String> {
+        self.renamed_threads.lock().unwrap().push((
+            working_dir.to_owned(),
+            thread_id.to_owned(),
+            title.to_owned(),
+        ));
+        Ok(title.to_owned())
     }
 
     async fn load_thread(

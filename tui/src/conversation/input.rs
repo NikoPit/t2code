@@ -535,6 +535,12 @@ impl Tui {
                     self.conversation.clear_prompt();
                     self.conversation.context_open = true;
                 }
+                super::commands::Command::Rename { title } => {
+                    match self.app.rename_focused_thread(&title, harnesses).await {
+                        Ok(()) => self.conversation.clear_prompt(),
+                        Err(error) => self.toasts.error(format!("{error:#}")),
+                    }
+                }
             }
             return;
         }

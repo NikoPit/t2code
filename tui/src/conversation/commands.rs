@@ -1,44 +1,64 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Command {
     Fork,
     Model,
     Context,
+    Rename { title: String },
 }
 
 impl Command {
-    pub(super) fn name(self) -> &'static str {
+    pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Fork => "/fork",
             Self::Model => "/model",
             Self::Context => "/context",
+            Self::Rename { .. } => "/rename",
         }
     }
 
-    fn description(self) -> &'static str {
+    fn description(&self) -> &'static str {
         match self {
             Self::Fork => "Fork this conversation",
             Self::Model => "Select model and reasoning effort",
             Self::Context => "Show context usage",
+            Self::Rename { .. } => "Rename this conversation",
         }
     }
 }
 
-const COMMANDS: [Command; 3] = [Command::Fork, Command::Model, Command::Context];
+static COMMANDS: [Command; 4] = [
+    Command::Fork,
+    Command::Model,
+    Command::Context,
+    Command::Rename {
+        title: String::new(),
+    },
+];
 
 pub(super) fn parse(input: &str) -> Option<Command> {
-    match input.trim() {
+    let input = input.trim();
+    match input {
         "/fork" => Some(Command::Fork),
         "/model" => Some(Command::Model),
         "/context" => Some(Command::Context),
-        _ => None,
+        _ => {
+            let rest = input.strip_prefix("/rename")?;
+            (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| Command::Rename {
+                title: rest.trim().to_owned(),
+            })
+        }
     }
 }
 
 pub(super) fn suggestions(input: &str) -> impl Iterator<Item = (Command, &'static str)> + '_ {
     let input = input.trim_start();
-    COMMANDS.iter().copied().filter_map(move |command| {
-        (input.starts_with('/') && command.name().starts_with(input) && input != command.name())
-            .then_some((command, command.description()))
+    COMMANDS.iter().cloned().filter_map(move |command| {
+        let name = command.name();
+        if !input.starts_with('/') || !name.starts_with(input) || input == name {
+            return None;
+        }
+        let description: &'static str = command.description();
+        Some((command, description))
     })
 }
 
@@ -58,12 +78,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_rename_command_with_and_without_a_title() {
+        assert_eq!(
+            parse("/rename Investigate OAuth timeout"),
+            Some(Command::Rename {
+                title: "Investigate OAuth timeout".to_owned()
+            })
+        );
+        assert_eq!(
+            parse("  /rename   Trimmed title  "),
+            Some(Command::Rename {
+                title: "Trimmed title".to_owned()
+            })
+        );
+        assert_eq!(
+            parse("/rename"),
+            Some(Command::Rename {
+                title: String::new()
+            })
+        );
+        assert_eq!(parse("/renamed later"), None);
+    }
+
+    #[test]
     fn suggests_and_completes_matching_commands() {
         assert_eq!(
             suggestions("/mo").collect::<Vec<_>>(),
             [(Command::Model, "Select model and reasoning effort")]
         );
+        assert_eq!(
+            suggestions("/re").collect::<Vec<_>>(),
+            [(
+                Command::Rename {
+                    title: String::new()
+                },
+                "Rename this conversation"
+            )]
+        );
         assert_eq!(complete("/mo"), Some("/model"));
+        assert_eq!(complete("/re"), Some("/rename"));
         assert_eq!(complete("/model"), None);
         assert_eq!(complete("/unknown"), None);
     }

@@ -542,6 +542,23 @@ pub trait Harness: Send + Sync {
 
     async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
 
+    /// Sets the title of a thread and returns the title the backend stored, which may differ
+    /// from `title` when the backend normalizes it.
+    ///
+    /// Harnesses that cannot rename threads keep this default and return an unsupported error.
+    async fn rename_thread(
+        &self,
+        _working_dir: &Path,
+        _thread_id: &str,
+        _title: &str,
+    ) -> Result<String> {
+        Err(HarnessError::Other(format!(
+            "{} does not support renaming threads",
+            self.display_name()
+        ))
+        .into())
+    }
+
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread>;
 
     /// Opens a persistent session handle for the given thread.
@@ -732,5 +749,23 @@ mod tests {
 
         let other = anyhow::Error::from(HarnessError::Timeout);
         assert!(!HarnessError::is_not_installed(&other));
+    }
+
+    #[tokio::test]
+    async fn rename_thread_is_unsupported_by_default() {
+        let harness = StubHarness {
+            id: "stub",
+            installed: true,
+        };
+        let error = harness
+            .rename_thread(Path::new("."), "thread-1", "New title")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<HarnessError>(),
+            Some(&HarnessError::Other(
+                "stub does not support renaming threads".to_owned()
+            ))
+        );
     }
 }

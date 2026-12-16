@@ -32,6 +32,7 @@ use agent_client_protocol::{
             ArchiveSessionRequest, CreateElicitationRequest, InitializeResponse,
             ListSessionsRequest, LoadSessionRequest, Meta, NewSessionRequest, SessionArchiveFilter,
             SessionId, SessionNotification, SessionOptionsRequest, SessionUpdate,
+            SetSessionTitleRequest,
         },
     },
 };
@@ -714,6 +715,37 @@ impl Harness for AcpHarness {
         result
     }
 
+    async fn rename_thread(
+        &self,
+        _working_dir: &Path,
+        thread_id: &str,
+        title: &str,
+    ) -> Result<String> {
+        let thread_id = thread_id.to_owned();
+        let title = title.to_owned();
+        let display_name = self.display_name;
+        self.with_connection(move |connection, initialize| async move {
+            if initialize
+                .agent_capabilities
+                .session_capabilities
+                .title
+                .is_none()
+            {
+                bail!("{display_name} does not support renaming sessions");
+            }
+            let response = send_request(
+                &connection,
+                SetSessionTitleRequest::new(thread_id, title),
+                || format!("{display_name} session renaming timed out"),
+                || format!("could not rename {display_name} session"),
+            )
+            .await?;
+            Ok(response.title)
+        })
+        .await
+        .map_err(|error| error::normalize(error).into())
+    }
+
     async fn load_thread(&self, working_dir: &Path, thread_id: &str) -> Result<LoadedThread> {
         if !self.is_installed() {
             return Err(HarnessError::NotInstalled.into());
@@ -885,10 +917,10 @@ mod tests {
             SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
             SessionConfigOptionCategory, SessionConfigSelectOption, SessionForkCapabilities,
             SessionInfo, SessionListCapabilities, SessionOptionsCapabilities,
-            SessionOptionsResponse, SessionResumeCapabilities, SetSessionConfigOptionRequest,
-            SetSessionConfigOptionResponse, StopReason, StringPropertySchema, TextContent,
-            ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-            ToolKind,
+            SessionOptionsResponse, SessionResumeCapabilities, SessionTitleCapabilities,
+            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionTitleRequest,
+            SetSessionTitleResponse, StopReason, StringPropertySchema, TextContent, ToolCall,
+            ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         },
     };
     use serde_json::json;
@@ -971,6 +1003,7 @@ mod tests {
         supports_resume: bool,
         supports_close: bool,
         supports_fork: bool,
+        supports_title: bool,
         supports_images: bool,
         steering_outcome: Option<&'static str>,
         steers: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -994,6 +1027,7 @@ mod tests {
         resumed_sessions: Arc<Mutex<Vec<String>>>,
         open_sessions: Arc<Mutex<Vec<String>>>,
         forked_sessions: Arc<Mutex<Vec<String>>>,
+        retitled_sessions: Arc<Mutex<Vec<(String, String)>>>,
         fork_requires_open_session: bool,
         permission_outcomes: Arc<Mutex<Vec<RequestPermissionOutcome>>>,
         cancelled: Arc<AtomicBool>,
@@ -1014,6 +1048,7 @@ mod tests {
                 supports_resume: true,
                 supports_close: true,
                 supports_fork: true,
+                supports_title: true,
                 supports_images: true,
                 ..Self::default()
             }
@@ -1040,6 +1075,7 @@ mod tests {
             let options_state = state.clone();
             let new_state = state.clone();
             let fork_state = state.clone();
+            let title_state = state.clone();
             let new_model = Arc::clone(&current_model);
             let new_effort = Arc::clone(&current_effort);
             let set_state = state.clone();
@@ -1101,6 +1137,9 @@ mod tests {
                         }
                         if init_state.supports_fork {
                             session_caps = session_caps.fork(SessionForkCapabilities::new());
+                        }
+                        if init_state.supports_title {
+                            session_caps = session_caps.title(SessionTitleCapabilities::new());
                         }
                         let caps = AgentCapabilities::new()
                             .load_session(init_state.supports_load)
@@ -1292,6 +1331,17 @@ mod tests {
                         }
                         fork_state.forked_sessions.lock().unwrap().push(session_id);
                         responder.respond(ForkSessionResponse::new("sess-forked"))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: SetSessionTitleRequest, responder, _cx| {
+                        title_state
+                            .retitled_sessions
+                            .lock()
+                            .unwrap()
+                            .push((req.session_id.to_string(), req.title.clone()));
+                        responder.respond(SetSessionTitleResponse::new(req.title))
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -1793,6 +1843,43 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn renames_sessions_when_the_agent_advertises_title_support() {
+        let state = MockAgentState::full();
+        let title = state
+            .harness()
+            .rename_thread(Path::new("."), "sess-1", "Investigate OAuth timeout")
+            .await
+            .unwrap();
+
+        assert_eq!(title, "Investigate OAuth timeout");
+        assert_eq!(
+            state.retitled_sessions.lock().unwrap().as_slice(),
+            &[("sess-1".to_owned(), "Investigate OAuth timeout".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_thread_reports_unsupported_without_title_capability() {
+        let state = MockAgentState {
+            supports_title: false,
+            ..MockAgentState::full()
+        };
+
+        let error = state
+            .harness()
+            .rename_thread(Path::new("."), "sess-1", "Investigate OAuth timeout")
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("does not support renaming sessions")
+        );
+        assert!(state.retitled_sessions.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
