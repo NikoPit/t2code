@@ -1,6 +1,7 @@
 mod conversation;
 mod effects;
 mod footer;
+mod keys;
 mod loading;
 mod markdown;
 mod overlay;
@@ -24,8 +25,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
 };
@@ -38,6 +39,7 @@ use conversation::{
     ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
 };
 use effects::{Effect, InputContext, Slots, WorkOutcome};
+use keys::{Binding, Key};
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
 use t2code_harness::{HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
@@ -79,6 +81,50 @@ enum Screen {
     Threads,
     Conversation,
 }
+
+/// The keys that act on the whole app rather than on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppIntent {
+    /// Leaves the app.
+    Quit,
+    /// Asks for the second Ctrl+C that quits.
+    ArmQuit,
+    /// The copy shortcut with nothing to copy. It belongs to the app, so the screen below does
+    /// not type it.
+    Ignore,
+}
+
+/// The state an app-wide binding depends on.
+struct AppContext {
+    screen: Screen,
+}
+
+/// Whether quitting from the keys that only make sense outside a conversation.
+fn on_menu_screen(context: &AppContext) -> bool {
+    context.screen != Screen::Conversation
+}
+
+/// The app-wide keys, resolved after the screen's own bindings.
+const APP_BINDINGS: &[Binding<AppIntent, AppContext>] = &[
+    // Copying the transcript selection is a conversation binding, so the copy shortcut only
+    // reaches this table when there is nothing to copy.
+    Binding::new(
+        Key::Exact(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        AppIntent::ArmQuit,
+    ),
+    Binding::new(
+        Key::Exact(KeyCode::Char('c'), KeyModifiers::SUPER),
+        AppIntent::Ignore,
+    ),
+    Binding::new(
+        Key::Exact(
+            KeyCode::Char('C'),
+            KeyModifiers::SUPER.union(KeyModifiers::SHIFT),
+        ),
+        AppIntent::Ignore,
+    ),
+    Binding::new(Key::plain(KeyCode::Char('q')), AppIntent::Quit).when(on_menu_screen),
+];
 
 /// Display metadata for a registered harness.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,17 +246,15 @@ impl Tui {
     }
 
     /// Applies `event` and returns the effects the event loop has to perform for it.
+    ///
+    /// Resolution runs top-down: the popups above the screen, then the screen's own bindings,
+    /// then the app-wide keys, then whatever the screen leaves unclaimed.
     fn handle_terminal_event(&mut self, event: Event, context: &InputContext) -> Vec<Effect> {
         self.reset_quit_on_input(&event);
-        if self.screen == Screen::Threads && self.threads.is_searching() {
-            return self.handle_threads_event(event, context);
-        }
-        // Repeats and releases only reach the thread menu's open keys and the picker's
-        // navigation; every other key waits for a press.
+        // A release never acts. A repeat only reaches bindings that opt into it, which
+        // `keys::resolve` decides for every table.
         if let Event::Key(key) = &event
-            && key.kind != KeyEventKind::Press
-            && self.thread_action_for_event(&event, context).is_none()
-            && !self.threads.models.accepts_repeat(*key)
+            && key.kind == KeyEventKind::Release
         {
             return Vec::new();
         }
@@ -219,29 +263,11 @@ impl Tui {
         if let Some(effects) = self.handle_overlay_event(&event) {
             return effects;
         }
-        if let Event::Key(key) = &event {
-            if is_copy_key(key.code, key.modifiers) {
-                if self.screen == Screen::Conversation
-                    && let Some(text) = self.conversation.selection.text()
-                {
-                    self.quit_deadline = None;
-                    return vec![Effect::CopyToClipboard(text.to_owned())];
-                }
-                if key.modifiers == KeyModifiers::CONTROL {
-                    self.arm_quit();
-                }
-                return Vec::new();
-            }
-            if matches!(self.screen, Screen::Threads | Screen::Loading)
-                && key.code == KeyCode::Char('q')
-                && key.modifiers.is_empty()
-            {
-                return vec![Effect::Quit];
-            }
-        }
-
         let mut effects = match self.screen {
-            Screen::Loading => Vec::new(),
+            Screen::Loading => match &event {
+                Event::Key(key) => self.handle_app_key(*key).unwrap_or_default(),
+                _ => Vec::new(),
+            },
             Screen::Threads => self.handle_threads_event(event, context),
             Screen::Conversation => self.handle_conversation_event(event),
         };
@@ -249,6 +275,28 @@ impl Tui {
             effects.push(Effect::SaveDraft);
         }
         effects
+    }
+
+    /// Applies a key that acts on the whole app rather than on the screen.
+    ///
+    /// Returns `None` when no such binding claims the key, so the screen below can still see
+    /// it as unclaimed.
+    fn handle_app_key(&mut self, key: KeyEvent) -> Option<Vec<Effect>> {
+        let intent = keys::resolve(
+            APP_BINDINGS,
+            key,
+            &AppContext {
+                screen: self.screen,
+            },
+        )?;
+        Some(match intent {
+            AppIntent::Quit => vec![Effect::Quit],
+            AppIntent::ArmQuit => {
+                self.arm_quit();
+                Vec::new()
+            }
+            AppIntent::Ignore => Vec::new(),
+        })
     }
 
     #[cfg(test)]
@@ -401,7 +449,12 @@ pub(crate) fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
     matches!(code, KeyCode::Char('c' | 'C'))
         && (modifiers == KeyModifiers::CONTROL
             || modifiers == KeyModifiers::SUPER
-            || modifiers == (KeyModifiers::SUPER | KeyModifiers::SHIFT))
+            || modifiers == (KeyModifiers::SUPER.union(KeyModifiers::SHIFT)))
+}
+
+/// [`is_copy_key`] for a whole key event, for the tables that declare the copy shortcut.
+pub(crate) fn is_copy_event(key: KeyEvent) -> bool {
+    is_copy_key(key.code, key.modifiers)
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
@@ -685,9 +738,9 @@ mod tests {
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        ActivityStatus, AgentActivity, AgentActivityKind, ElicitationAction, ElicitationForm,
-        ElicitationMode, ElicitationRequest, HarnessThread, RunOutcome, SessionCommand,
-        SessionHandle,
+        ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, ApprovalRequest,
+        ElicitationAction, ElicitationForm, ElicitationMode, ElicitationRequest, HarnessThread,
+        RunOutcome, SessionCommand, SessionHandle,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
@@ -699,7 +752,7 @@ mod tests {
         assert!(is_copy_key(KeyCode::Char('c'), KeyModifiers::SUPER));
         assert!(is_copy_key(
             KeyCode::Char('C'),
-            KeyModifiers::SUPER | KeyModifiers::SHIFT
+            KeyModifiers::SUPER.union(KeyModifiers::SHIFT)
         ));
         assert!(!is_copy_key(KeyCode::Char('c'), KeyModifiers::ALT));
     }
@@ -1591,5 +1644,182 @@ mod tests {
                 .iter()
                 .any(|row| row.contains("Next reply"))
         );
+    }
+
+    #[test]
+    fn app_bindings_claim_the_copy_shortcut_and_the_quit_key_per_screen() {
+        let menu = AppContext {
+            screen: Screen::Threads,
+        };
+        let conversation = AppContext {
+            screen: Screen::Conversation,
+        };
+        let resolve =
+            |key: KeyEvent, context: &AppContext| keys::resolve(APP_BINDINGS, key, context);
+
+        for context in [&menu, &conversation] {
+            // The copy shortcut asks to quit when it has nothing to copy.
+            for (code, modifiers, expected) in [
+                (
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL,
+                    AppIntent::ArmQuit,
+                ),
+                (KeyCode::Char('c'), KeyModifiers::SUPER, AppIntent::Ignore),
+                (
+                    KeyCode::Char('C'),
+                    KeyModifiers::SUPER.union(KeyModifiers::SHIFT),
+                    AppIntent::Ignore,
+                ),
+            ] {
+                assert_eq!(
+                    resolve(KeyEvent::new(code, modifiers), context),
+                    Some(expected),
+                    "{code:?} {modifiers:?}"
+                );
+            }
+        }
+        let quit = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert_eq!(resolve(quit, &menu), Some(AppIntent::Quit));
+        assert_eq!(resolve(quit, &conversation), None);
+    }
+
+    #[tokio::test]
+    async fn escape_resolves_the_popup_the_selection_the_run_the_toasts_then_the_screen() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+        use t2code_app::conversation::TranscriptEntry;
+
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let (_events, receiver) = mpsc::channel(1);
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+            receiver,
+            cmd_tx,
+            CancellationToken::new(),
+        ));
+        ui.apply_run_update(Some(RunEvent::Activity {
+            item_id: "tool-1".into(),
+            activity: AgentActivity {
+                status: Some(ActivityStatus::Running),
+                kind: AgentActivityKind::CommandExecution {
+                    command: "cargo test".to_owned(),
+                    display_command: None,
+                    output: None,
+                    exit_code: None,
+                },
+            },
+        }));
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .transcript
+            .push(TranscriptEntry {
+                id: "selection-test".into(),
+                content: t2code_app::conversation::TranscriptContent::System {
+                    text: "hello 你好".into(),
+                },
+            });
+        ui.toasts.error("Could not load threads");
+        ui.conversation.context_open = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
+        for (kind, column) in [
+            (MouseEventKind::Down(MouseButton::Left), 0),
+            (MouseEventKind::Drag(MouseButton::Left), 5),
+            (MouseEventKind::Up(MouseButton::Left), 5),
+        ] {
+            dispatch(
+                &mut ui,
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row: 0,
+                    modifiers: KeyModifiers::empty(),
+                }),
+                &harness,
+            )
+            .await;
+        }
+        assert!(ui.conversation.selection.active());
+
+        // The popup above the screen takes Esc first.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(!ui.conversation.context_open);
+        assert!(ui.conversation.selection.active());
+        assert!(commands.try_recv().is_err());
+        assert_eq!(ui.toasts.items().len(), 1);
+
+        // Then the selection.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(!ui.conversation.selection.active());
+        assert!(commands.try_recv().is_err());
+        assert_eq!(ui.toasts.items().len(), 1);
+
+        // Then the running turn.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::CancelTurn)
+        ));
+        assert_eq!(ui.toasts.items().len(), 1);
+        assert_eq!(ui.screen, Screen::Conversation);
+
+        // Then the notifications.
+        ui.apply_run_update(Some(RunEvent::Finished(RunOutcome::Cancelled)));
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(ui.toasts.is_empty());
+        assert_eq!(ui.screen, Screen::Conversation);
+
+        // And only then the screen.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert_eq!(ui.screen, Screen::Threads);
+    }
+
+    #[tokio::test]
+    async fn a_release_never_acts_and_a_repeat_only_reaches_bindings_that_opt_in() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        let x = |kind| {
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+                kind,
+            ))
+        };
+        // The composer only takes presses.
+        dispatch(&mut ui, x(KeyEventKind::Repeat), &harness).await;
+        dispatch(&mut ui, x(KeyEventKind::Release), &harness).await;
+        assert!(ui.conversation.input.lines()[0].is_empty());
+        dispatch(&mut ui, key(KeyCode::Char('x')), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["x"]);
+
+        // An approval prompt waits for a press as well.
+        ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval".to_owned(),
+            description: "cargo test".to_owned(),
+        })));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let effects = ui.handle_terminal_event(
+                Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('y'),
+                    KeyModifiers::NONE,
+                    kind,
+                )),
+                &InputContext::default(),
+            );
+            assert!(effects.is_empty(), "{kind:?}");
+        }
+        let effects = ui.handle_terminal_event(key(KeyCode::Char('y')), &InputContext::default());
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::RespondToApproval {
+                decision: ApprovalDecision::Allow,
+                ..
+            }]
+        ));
     }
 }

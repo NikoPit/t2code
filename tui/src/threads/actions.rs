@@ -1,12 +1,13 @@
 use std::{future::Future, pin::Pin};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
 use t2code_app::threads::HarnessThreadListResult;
 use t2code_harness::{HarnessSet, HarnessThread, LoadedThread};
 
 use super::super::{
     Screen, Tui,
     effects::{Effect, InputContext},
+    keys::{self, Binding, Key},
 };
 use super::models::ModelPickerTarget;
 use super::{ThreadAction, ThreadSearch, displayed_threads};
@@ -25,71 +26,228 @@ pub(crate) enum ThreadActionOutcome {
 
 pub(crate) type PendingThreadAction<'a> = Pin<Box<dyn Future<Output = ThreadActionOutcome> + 'a>>;
 
-impl ThreadAction {
-    /// Whether performing the action waits on a harness, which makes the loop busy.
-    fn waits_on_harness(&self) -> bool {
-        matches!(self, Self::Create | Self::Open(_) | Self::Archive(_))
-    }
+/// What a key on the thread menu asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadsIntent {
+    /// Opens the selected thread.
+    Open,
+    /// Creates a thread with the settings the model picker shows.
+    Create,
+    ToggleWorktrees,
+    /// Asks before archiving the selected thread.
+    RequestArchive,
+    OpenModels,
+    StartSearch,
+    ToggleShowAll,
+    SelectionUp,
+    SelectionDown,
+    /// Adds the character the key carries to the search query.
+    PushSearchChar,
+    /// Deletes the last character of the search query.
+    PopSearchChar,
+    /// Closes the search field, or clears the notifications when it is closed already.
+    Cancel,
 }
 
+/// The state a thread menu binding depends on.
+#[derive(Debug, Clone, Copy, Default)]
+struct ThreadsContext {
+    /// The search field is open, so keys type into it instead of acting on the menu.
+    searching: bool,
+    /// A thread is selected, so the keys that act on one have something to act on.
+    selected: bool,
+    /// A thread action that waits on a harness is running, so no second one may start.
+    busy: bool,
+}
+
+fn searching(context: &ThreadsContext) -> bool {
+    context.searching
+}
+
+fn menu(context: &ThreadsContext) -> bool {
+    !context.searching
+}
+
+/// The search field is open and the entry it would act on exists.
+fn opening_from_search(context: &ThreadsContext) -> bool {
+    context.searching && context.selected && !context.busy
+}
+
+/// The menu itself is showing and the entry it would open exists.
+fn opening(context: &ThreadsContext) -> bool {
+    !context.searching && context.selected && !context.busy
+}
+
+fn creating(context: &ThreadsContext) -> bool {
+    !context.searching && !context.busy
+}
+
+fn archiving(context: &ThreadsContext) -> bool {
+    !context.searching && context.selected
+}
+
+/// The thread menu's keys, in priority order.
+///
+/// The search field comes first: while it is open it takes the letters the menu would use.
+/// Holding a key repeats the search field, the keys that move the selection while searching
+/// and the keys that open a thread; every other binding waits for a press.
+const THREADS_BINDINGS: &[Binding<ThreadsIntent, ThreadsContext>] = &[
+    Binding::new(Key::Character, ThreadsIntent::PushSearchChar)
+        .when(searching)
+        .repeat(),
+    Binding::new(Key::plain(KeyCode::Backspace), ThreadsIntent::PopSearchChar)
+        .when(searching)
+        .repeat(),
+    // Ctrl+C closes the search field instead of asking to quit t2code.
+    Binding::new(
+        Key::Exact(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ThreadsIntent::Cancel,
+    )
+    .when(searching),
+    Binding::new(
+        Key::Exact(KeyCode::Char('C'), KeyModifiers::CONTROL),
+        ThreadsIntent::Cancel,
+    )
+    .when(searching),
+    Binding::new(Key::plain(KeyCode::Up), ThreadsIntent::SelectionUp)
+        .when(searching)
+        .repeat(),
+    Binding::new(Key::plain(KeyCode::Down), ThreadsIntent::SelectionDown)
+        .when(searching)
+        .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        ThreadsIntent::SelectionUp,
+    )
+    .when(searching)
+    .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        ThreadsIntent::SelectionUp,
+    )
+    .when(searching)
+    .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('n'), KeyModifiers::CONTROL),
+        ThreadsIntent::SelectionDown,
+    )
+    .when(searching)
+    .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        ThreadsIntent::SelectionDown,
+    )
+    .when(searching)
+    .repeat(),
+    Binding::new(Key::plain(KeyCode::Enter), ThreadsIntent::Open).when(opening_from_search),
+    Binding::new(Key::plain(KeyCode::Enter), ThreadsIntent::Open)
+        .when(opening)
+        .repeat(),
+    Binding::new(Key::plain(KeyCode::Right), ThreadsIntent::Open)
+        .when(opening)
+        .repeat(),
+    Binding::new(Key::plain(KeyCode::Char('l')), ThreadsIntent::Open)
+        .when(opening)
+        .repeat(),
+    Binding::new(Key::plain(KeyCode::Char('n')), ThreadsIntent::Create).when(creating),
+    Binding::new(
+        Key::plain(KeyCode::Char('w')),
+        ThreadsIntent::ToggleWorktrees,
+    )
+    .when(menu),
+    Binding::new(
+        Key::plain(KeyCode::Char('a')),
+        ThreadsIntent::RequestArchive,
+    )
+    .when(archiving),
+    Binding::new(Key::plain(KeyCode::Char('m')), ThreadsIntent::OpenModels).when(menu),
+    Binding::new(Key::plain(KeyCode::Char('/')), ThreadsIntent::StartSearch).when(menu),
+    Binding::new(
+        Key::Exact(KeyCode::Char('/'), KeyModifiers::SHIFT),
+        ThreadsIntent::StartSearch,
+    )
+    .when(menu),
+    Binding::new(Key::plain(KeyCode::Char('f')), ThreadsIntent::ToggleShowAll).when(menu),
+    Binding::new(Key::AnyModifiers(KeyCode::Up), ThreadsIntent::SelectionUp).when(menu),
+    Binding::new(Key::plain(KeyCode::Char('k')), ThreadsIntent::SelectionUp).when(menu),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Down),
+        ThreadsIntent::SelectionDown,
+    )
+    .when(menu),
+    Binding::new(Key::plain(KeyCode::Char('j')), ThreadsIntent::SelectionDown).when(menu),
+    Binding::new(Key::plain(KeyCode::Esc), ThreadsIntent::Cancel),
+];
+
 impl Tui {
-    /// Returns the action `event` asks for, or `None` when it asks for nothing or would start a
-    /// second action while one is already running.
-    pub(crate) fn thread_action_for_event(
-        &self,
-        event: &Event,
-        context: &InputContext,
-    ) -> Option<ThreadAction> {
-        let action = self.matching_thread_action(event)?;
-        (!context.busy || !action.waits_on_harness()).then_some(action)
+    /// The state the thread menu's bindings read.
+    fn threads_context(&self, context: &InputContext) -> ThreadsContext {
+        ThreadsContext {
+            searching: self.threads.is_searching(),
+            selected: self.selected_thread().is_some(),
+            busy: context.busy,
+        }
     }
 
-    fn matching_thread_action(&self, event: &Event) -> Option<ThreadAction> {
-        // Thread actions only exist on the thread menu, and the picker owns every key while
-        // it is open. The repeat filter in `handle_terminal_event` asks before the popups see
-        // the event, which is why the picker is checked here as well.
-        if self.screen != Screen::Threads || self.threads.models.is_open() {
-            return None;
-        }
-        let Event::Key(key) = event else {
-            return None;
-        };
-        if key.kind == KeyEventKind::Release {
-            return None;
-        }
-        if self.threads.is_searching() {
-            return match (key.code, key.modifiers, key.kind) {
-                (KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press) => {
-                    self.selected_thread().cloned().map(ThreadAction::Open)
-                }
-                _ => None,
-            };
-        }
-        if key.kind == KeyEventKind::Repeat {
-            return match key.code {
-                KeyCode::Enter | KeyCode::Right => {
-                    self.selected_thread().cloned().map(ThreadAction::Open)
-                }
-                KeyCode::Char('l') if key.modifiers.is_empty() => {
-                    self.selected_thread().cloned().map(ThreadAction::Open)
-                }
-                _ => None,
-            };
-        }
-        match key.code {
-            KeyCode::Enter | KeyCode::Right => {
-                self.selected_thread().cloned().map(ThreadAction::Open)
-            }
-            KeyCode::Char('l') if key.modifiers.is_empty() => {
-                self.selected_thread().cloned().map(ThreadAction::Open)
-            }
-            KeyCode::Char('n') if key.modifiers.is_empty() => Some(ThreadAction::Create),
-            KeyCode::Char('w') if key.modifiers.is_empty() => Some(ThreadAction::ToggleWorktrees),
-            KeyCode::Char('a') if key.modifiers.is_empty() => self
+    /// Applies the intent a key on the thread menu carries and returns the effects the loop
+    /// has to perform for it.
+    fn apply_threads_intent(&mut self, intent: ThreadsIntent, key: KeyEvent) -> Vec<Effect> {
+        match intent {
+            ThreadsIntent::Open => self
                 .selected_thread()
                 .cloned()
-                .map(ThreadAction::RequestArchive),
-            _ => None,
+                .map(|thread| vec![Effect::ThreadAction(ThreadAction::Open(thread))])
+                .unwrap_or_default(),
+            ThreadsIntent::Create => vec![Effect::ThreadAction(ThreadAction::Create)],
+            ThreadsIntent::ToggleWorktrees => {
+                vec![Effect::ThreadAction(ThreadAction::ToggleWorktrees)]
+            }
+            ThreadsIntent::RequestArchive => self
+                .selected_thread()
+                .cloned()
+                .map(|thread| vec![Effect::ThreadAction(ThreadAction::RequestArchive(thread))])
+                .unwrap_or_default(),
+            ThreadsIntent::OpenModels => self.threads.models.open(
+                self.app.new_thread_harness_id(),
+                self.app.new_thread_settings(),
+                ModelPickerTarget::NewThread,
+            ),
+            ThreadsIntent::StartSearch => {
+                self.threads.search = Some(ThreadSearch {
+                    query: String::new(),
+                    previous_selection: self.selected_thread().cloned(),
+                });
+                Vec::new()
+            }
+            ThreadsIntent::ToggleShowAll => {
+                self.toggle_show_all_threads();
+                Vec::new()
+            }
+            ThreadsIntent::SelectionUp => {
+                self.threads.move_selection_up();
+                Vec::new()
+            }
+            ThreadsIntent::SelectionDown => {
+                self.threads
+                    .move_selection_down(self.displayed_thread_count());
+                Vec::new()
+            }
+            ThreadsIntent::PushSearchChar => {
+                if let KeyCode::Char(ch) = key.code {
+                    self.edit_thread_search(|query| query.push(ch));
+                }
+                Vec::new()
+            }
+            ThreadsIntent::PopSearchChar => {
+                self.edit_thread_search(|query| {
+                    query.pop();
+                });
+                Vec::new()
+            }
+            ThreadsIntent::Cancel => {
+                self.cancel_threads();
+                Vec::new()
+            }
         }
     }
 
@@ -300,35 +458,14 @@ impl Tui {
         self.restore_thread_selection(selected.as_ref());
     }
 
-    fn handle_thread_search_key(&mut self, key: KeyEvent) {
-        if key.kind == KeyEventKind::Release {
+    /// Closes the search field when it is open, and clears the notifications when it is not.
+    fn cancel_threads(&mut self) {
+        if let Some(search) = self.threads.search.take() {
+            self.threads.selected = 0;
+            self.restore_thread_selection(search.previous_selection.as_ref());
             return;
         }
-        match (key.code, key.modifiers) {
-            (KeyCode::Esc, KeyModifiers::NONE)
-            | (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL)
-                if key.kind == KeyEventKind::Press =>
-            {
-                let search = self.threads.search.take().expect("thread search is active");
-                self.threads.selected = 0;
-                self.restore_thread_selection(search.previous_selection.as_ref());
-            }
-            (KeyCode::Up, KeyModifiers::NONE)
-            | (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => self.threads.move_selection_up(),
-            (KeyCode::Down, KeyModifiers::NONE)
-            | (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => self
-                .threads
-                .move_selection_down(self.displayed_thread_count()),
-            (KeyCode::Backspace, KeyModifiers::NONE) => self.edit_thread_search(|query| {
-                query.pop();
-            }),
-            (KeyCode::Char(ch), modifiers)
-                if (modifiers - KeyModifiers::SHIFT).is_empty() && !ch.is_control() =>
-            {
-                self.edit_thread_search(|query| query.push(ch));
-            }
-            _ => {}
-        }
+        self.toasts.clear();
     }
 
     /// Applies `event` to the thread menu and returns the effects the loop has to perform.
@@ -337,16 +474,20 @@ impl Tui {
         event: Event,
         context: &InputContext,
     ) -> Vec<Effect> {
-        if let Some(action) = self.thread_action_for_event(&event, context) {
-            return vec![Effect::ThreadAction(action)];
-        }
-        let key = match event {
-            Event::Key(key) => key,
+        match event {
+            Event::Key(key) => {
+                let context = self.threads_context(context);
+                match keys::resolve(THREADS_BINDINGS, key, &context) {
+                    Some(intent) => self.apply_threads_intent(intent, key),
+                    // The app-wide keys act on the whole app, not on the menu.
+                    None => self.handle_app_key(key).unwrap_or_default(),
+                }
+            }
             Event::Paste(text) if self.threads.is_searching() => {
                 self.edit_thread_search(|query| {
                     query.extend(text.chars().filter(|ch| !ch.is_control()))
                 });
-                return Vec::new();
+                Vec::new()
             }
             Event::Mouse(mouse) => {
                 for _ in 0..3 {
@@ -358,43 +499,247 @@ impl Tui {
                         _ => break,
                     }
                 }
-                return Vec::new();
+                Vec::new()
             }
-            _ => return Vec::new(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEventKind;
+
+    /// The menu, with a thread to act on.
+    fn menu() -> ThreadsContext {
+        ThreadsContext {
+            searching: false,
+            selected: true,
+            busy: false,
+        }
+    }
+
+    /// The open search field, with a match to open.
+    fn search() -> ThreadsContext {
+        ThreadsContext {
+            searching: true,
+            selected: true,
+            busy: false,
+        }
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn resolve(key: KeyEvent, context: &ThreadsContext) -> Option<ThreadsIntent> {
+        keys::resolve(THREADS_BINDINGS, key, context)
+    }
+
+    #[test]
+    fn thread_menu_bindings_resolve_to_their_intents() {
+        for (key, context, expected) in [
+            (press(KeyCode::Enter), menu(), Some(ThreadsIntent::Open)),
+            (press(KeyCode::Right), menu(), Some(ThreadsIntent::Open)),
+            (press(KeyCode::Char('l')), menu(), Some(ThreadsIntent::Open)),
+            (
+                press(KeyCode::Char('n')),
+                menu(),
+                Some(ThreadsIntent::Create),
+            ),
+            (
+                press(KeyCode::Char('w')),
+                menu(),
+                Some(ThreadsIntent::ToggleWorktrees),
+            ),
+            (
+                press(KeyCode::Char('a')),
+                menu(),
+                Some(ThreadsIntent::RequestArchive),
+            ),
+            (
+                press(KeyCode::Char('m')),
+                menu(),
+                Some(ThreadsIntent::OpenModels),
+            ),
+            (
+                press(KeyCode::Char('/')),
+                menu(),
+                Some(ThreadsIntent::StartSearch),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::SHIFT),
+                menu(),
+                Some(ThreadsIntent::StartSearch),
+            ),
+            (
+                press(KeyCode::Char('f')),
+                menu(),
+                Some(ThreadsIntent::ToggleShowAll),
+            ),
+            (press(KeyCode::Up), menu(), Some(ThreadsIntent::SelectionUp)),
+            (
+                press(KeyCode::Char('k')),
+                menu(),
+                Some(ThreadsIntent::SelectionUp),
+            ),
+            (
+                press(KeyCode::Down),
+                menu(),
+                Some(ThreadsIntent::SelectionDown),
+            ),
+            (
+                press(KeyCode::Char('j')),
+                menu(),
+                Some(ThreadsIntent::SelectionDown),
+            ),
+            (press(KeyCode::Esc), menu(), Some(ThreadsIntent::Cancel)),
+            // The app-wide keys and the keys of other screens are not the menu's.
+            (press(KeyCode::Char('q')), menu(), None),
+            (
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                menu(),
+                None,
+            ),
+            (press(KeyCode::Char('x')), menu(), None),
+        ] {
+            assert_eq!(resolve(key, &context), expected, "{key:?} in {context:?}");
+        }
+    }
+
+    #[test]
+    fn the_search_field_takes_the_letters_the_menu_would_use() {
+        for (key, expected) in [
+            (
+                press(KeyCode::Char('x')),
+                Some(ThreadsIntent::PushSearchChar),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+                Some(ThreadsIntent::PushSearchChar),
+            ),
+            (
+                press(KeyCode::Backspace),
+                Some(ThreadsIntent::PopSearchChar),
+            ),
+            (press(KeyCode::Enter), Some(ThreadsIntent::Open)),
+            (
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                Some(ThreadsIntent::Cancel),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+                Some(ThreadsIntent::Cancel),
+            ),
+            (press(KeyCode::Esc), Some(ThreadsIntent::Cancel)),
+            (press(KeyCode::Up), Some(ThreadsIntent::SelectionUp)),
+            (press(KeyCode::Down), Some(ThreadsIntent::SelectionDown)),
+            (
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                Some(ThreadsIntent::SelectionUp),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                Some(ThreadsIntent::SelectionUp),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+                Some(ThreadsIntent::SelectionDown),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                Some(ThreadsIntent::SelectionDown),
+            ),
+            // Letters that act on the menu type into the search instead.
+            (
+                press(KeyCode::Char('n')),
+                Some(ThreadsIntent::PushSearchChar),
+            ),
+            (
+                press(KeyCode::Char('a')),
+                Some(ThreadsIntent::PushSearchChar),
+            ),
+            (
+                press(KeyCode::Char('w')),
+                Some(ThreadsIntent::PushSearchChar),
+            ),
+            (
+                press(KeyCode::Char('q')),
+                Some(ThreadsIntent::PushSearchChar),
+            ),
+            (
+                press(KeyCode::Char('/')),
+                Some(ThreadsIntent::PushSearchChar),
+            ),
+        ] {
+            assert_eq!(resolve(key, &search()), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_busy_loop_and_a_missing_selection_decline_the_keys_that_need_them() {
+        let busy = ThreadsContext {
+            busy: true,
+            ..menu()
         };
-        if self.threads.is_searching() {
-            self.handle_thread_search_key(key);
-            return Vec::new();
+        assert_eq!(resolve(press(KeyCode::Enter), &busy), None);
+        assert_eq!(resolve(press(KeyCode::Right), &busy), None);
+        assert_eq!(resolve(press(KeyCode::Char('n')), &busy), None);
+        // Scrolling and the keys that only change how the menu looks keep working.
+        assert_eq!(
+            resolve(press(KeyCode::Down), &busy),
+            Some(ThreadsIntent::SelectionDown)
+        );
+        assert_eq!(
+            resolve(press(KeyCode::Char('w')), &busy),
+            Some(ThreadsIntent::ToggleWorktrees)
+        );
+
+        let empty = ThreadsContext {
+            selected: false,
+            ..menu()
+        };
+        assert_eq!(resolve(press(KeyCode::Enter), &empty), None);
+        assert_eq!(resolve(press(KeyCode::Char('a')), &empty), None);
+        let searching_empty = ThreadsContext {
+            selected: false,
+            ..search()
+        };
+        assert_eq!(resolve(press(KeyCode::Enter), &searching_empty), None);
+    }
+
+    #[test]
+    fn only_the_bindings_that_opt_in_repeat_on_the_thread_menu() {
+        let repeat = |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+        for code in [KeyCode::Enter, KeyCode::Right, KeyCode::Char('l')] {
+            assert_eq!(
+                resolve(repeat(code), &menu()),
+                Some(ThreadsIntent::Open),
+                "{code:?}"
+            );
         }
-        let mut effects = Vec::new();
-        match key.code {
-            KeyCode::Esc if key.modifiers.is_empty() => {
-                self.toasts.clear();
-            }
-            KeyCode::Char('m') if key.modifiers.is_empty() => {
-                effects.extend(self.threads.models.open(
-                    self.app.new_thread_harness_id(),
-                    self.app.new_thread_settings(),
-                    ModelPickerTarget::NewThread,
-                ));
-            }
-            KeyCode::Char('/') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
-                self.threads.search = Some(ThreadSearch {
-                    query: String::new(),
-                    previous_selection: self.selected_thread().cloned(),
-                });
-            }
-            KeyCode::Char('f') if key.modifiers.is_empty() => self.toggle_show_all_threads(),
-            KeyCode::Up => self.threads.move_selection_up(),
-            KeyCode::Down => self
-                .threads
-                .move_selection_down(self.displayed_thread_count()),
-            KeyCode::Char('k') if key.modifiers.is_empty() => self.threads.move_selection_up(),
-            KeyCode::Char('j') if key.modifiers.is_empty() => self
-                .threads
-                .move_selection_down(self.displayed_thread_count()),
-            _ => {}
-        }
-        effects
+        // Everything else waits for a press.
+        assert_eq!(resolve(repeat(KeyCode::Down), &menu()), None);
+        assert_eq!(resolve(repeat(KeyCode::Char('w')), &menu()), None);
+        assert_eq!(resolve(repeat(KeyCode::Char('x')), &menu()), None);
+        // The search field keeps typing and keeps moving through the matches.
+        assert_eq!(
+            resolve(repeat(KeyCode::Char('x')), &search()),
+            Some(ThreadsIntent::PushSearchChar)
+        );
+        assert_eq!(
+            resolve(repeat(KeyCode::Backspace), &search()),
+            Some(ThreadsIntent::PopSearchChar)
+        );
+        assert_eq!(
+            resolve(repeat(KeyCode::Up), &search()),
+            Some(ThreadsIntent::SelectionUp)
+        );
+        assert_eq!(resolve(repeat(KeyCode::Enter), &search()), None);
+        // A release never carries an intent, whatever the binding says.
+        let release =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
+        assert_eq!(resolve(release, &menu()), None);
     }
 }

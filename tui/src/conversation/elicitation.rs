@@ -209,9 +209,6 @@ impl FormState {
     }
 
     fn handle_key(&mut self, form: &ElicitationForm, key: KeyEvent) -> Option<ElicitationCommand> {
-        if key.code == KeyCode::Enter && key.kind != KeyEventKind::Press {
-            return None;
-        }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             return match key.code {
                 KeyCode::Char('d' | 'D') => {

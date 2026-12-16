@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{Frame, layout::Rect};
 use t2code_app::App;
 use tokio::time::Instant;
@@ -16,6 +16,7 @@ use crate::{
     conversation::{ApprovalOverlay, ContextPopupOverlay, ConversationView, ElicitationOverlay},
     effects::Effect,
     is_copy_key,
+    keys::{self, Binding, Key},
     threads::{self, ThreadListView},
     toast,
 };
@@ -70,16 +71,50 @@ pub(crate) trait Overlay {
 /// It is only on the stack while [`Tui::quit_deadline`] is set, so it claims Ctrl+C only then.
 pub(crate) struct QuitConfirmation;
 
+/// What a key asks of the quit confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitIntent {
+    /// Confirms the quit, or opens the confirmation when its window already ran out.
+    Confirm,
+}
+
+/// The state a quit confirmation binding depends on.
+struct QuitContext {
+    /// The transcript selection holds text, so the copy shortcut belongs to the copy.
+    copyable: bool,
+}
+
+fn without_selection(context: &QuitContext) -> bool {
+    !context.copyable
+}
+
+/// The quit confirmation's keys, in priority order.
+///
+/// Only Ctrl+C confirms it: Cmd+C keeps copying, and repeating the key confirms nothing.
+const QUIT_BINDINGS: &[Binding<QuitIntent, QuitContext>] = &[
+    Binding::new(
+        Key::Exact(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        QuitIntent::Confirm,
+    )
+    .when(without_selection),
+    Binding::new(
+        Key::Exact(KeyCode::Char('C'), KeyModifiers::CONTROL),
+        QuitIntent::Confirm,
+    )
+    .when(without_selection),
+];
+
 impl Overlay for QuitConfirmation {
     fn handle(&mut self, event: &Event, ctx: &mut OverlayContext<'_>) -> Outcome {
         let Event::Key(key) = event else {
             return Outcome::Ignored;
         };
-        if key.modifiers != KeyModifiers::CONTROL || !is_copy_key(key.code, key.modifiers) {
-            return Outcome::Ignored;
-        }
-        // Copying a selection outranks quitting, with or without the hint.
-        if ctx.screen == Screen::Conversation && ctx.conversation.selection.text().is_some() {
+        let context = QuitContext {
+            // Copying a selection outranks quitting, with or without the hint.
+            copyable: ctx.screen == Screen::Conversation
+                && ctx.conversation.selection.text().is_some(),
+        };
+        if keys::resolve(QUIT_BINDINGS, *key, &context).is_none() {
             return Outcome::Ignored;
         }
         if ctx
@@ -202,5 +237,41 @@ impl Tui {
     /// Opens the quit confirmation, so the next Ctrl+C within the window quits.
     pub(crate) fn arm_quit(&mut self) {
         self.quit_deadline = Some(Instant::now() + QUIT_CONFIRMATION_TIMEOUT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    #[test]
+    fn the_quit_confirmation_claims_one_ctrl_c_per_press() {
+        let free = QuitContext { copyable: false };
+        let copying = QuitContext { copyable: true };
+        let resolve =
+            |key: KeyEvent, context: &QuitContext| keys::resolve(QUIT_BINDINGS, key, context);
+        let press = |modifiers| KeyEvent::new(KeyCode::Char('c'), modifiers);
+
+        assert_eq!(
+            resolve(press(KeyModifiers::CONTROL), &free),
+            Some(QuitIntent::Confirm)
+        );
+        // A transcript selection keeps the copy shortcut for copying.
+        assert_eq!(resolve(press(KeyModifiers::CONTROL), &copying), None);
+        // Cmd+C never confirms a quit.
+        assert_eq!(resolve(press(KeyModifiers::SUPER), &free), None);
+        // Holding the key does not confirm it either.
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
+        assert_eq!(resolve(repeat, &free), None);
+        // Nothing else is the confirmation's.
+        assert_eq!(
+            resolve(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &free),
+            None
+        );
     }
 }

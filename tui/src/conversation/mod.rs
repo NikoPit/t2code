@@ -32,6 +32,7 @@ use self::elicitation::{
 use self::input::prompt_editor;
 pub(crate) use self::input::{ApprovalOverlay, ElicitationOverlay};
 pub(super) use self::input::{ClipboardImageLoader, load_clipboard_image};
+use super::keys::{self, Binding, Key};
 use super::overlay::{Outcome, Overlay, OverlayContext};
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
@@ -578,14 +579,25 @@ impl ConversationView {
 /// It is drawn centred over the whole frame and owns every key while it is open.
 pub(crate) struct ContextPopupOverlay;
 
+/// What a key asks of the context popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextIntent {
+    Close,
+}
+
+/// The context popup's keys. It reads no state, so its bindings share the unit context.
+const CONTEXT_BINDINGS: &[Binding<ContextIntent, ()>] = &[
+    Binding::new(Key::AnyModifiers(KeyCode::Esc), ContextIntent::Close),
+    Binding::new(Key::plain(KeyCode::Char('q')), ContextIntent::Close),
+];
+
 impl Overlay for ContextPopupOverlay {
     fn handle(&mut self, event: &Event, ctx: &mut OverlayContext<'_>) -> Outcome {
         let Event::Key(key) = event else {
             // Mouse clicks and scrolling still act on the transcript below it.
             return Outcome::Ignored;
         };
-        if key.code == KeyCode::Esc || (key.code == KeyCode::Char('q') && key.modifiers.is_empty())
-        {
+        if keys::resolve(CONTEXT_BINDINGS, *key, &()).is_some() {
             ctx.conversation.context_open = false;
         }
         Outcome::Consumed
@@ -2901,5 +2913,33 @@ mod tests {
             ui.toasts.items()[0].message,
             "Could not steer: turn already completed"
         );
+    }
+
+    #[test]
+    fn the_context_popup_closes_on_esc_and_q() {
+        use crossterm::event::KeyEvent;
+
+        let resolve = |key: KeyEvent| keys::resolve(CONTEXT_BINDINGS, key, &());
+        for (key, expected) in [
+            (
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                Some(ContextIntent::Close),
+            ),
+            (
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::CONTROL),
+                Some(ContextIntent::Close),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+                Some(ContextIntent::Close),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+                None,
+            ),
+            (KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), None),
+        ] {
+            assert_eq!(resolve(key), expected, "{key:?}");
+        }
     }
 }

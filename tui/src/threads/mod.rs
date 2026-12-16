@@ -16,6 +16,7 @@ use t2code_harness::HarnessThread;
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 use crate::{
     effects::Effect,
+    keys::{self, Binding, Key},
     overlay::{Outcome, Overlay, OverlayContext},
 };
 
@@ -469,22 +470,37 @@ fn draw_archive_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread:
 /// menu behind it cannot act on the same key.
 pub(crate) struct ArchiveOverlay;
 
+/// What a key asks of the archive confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveIntent {
+    Archive,
+    /// Closes the confirmation without archiving.
+    Cancel,
+}
+
+/// The archive confirmation's keys. It reads no state, so its bindings share the unit context.
+const ARCHIVE_BINDINGS: &[Binding<ArchiveIntent, ()>] = &[
+    Binding::new(Key::plain(KeyCode::Char('y')), ArchiveIntent::Archive),
+    Binding::new(Key::plain(KeyCode::Char('Y')), ArchiveIntent::Archive),
+    Binding::new(Key::AnyModifiers(KeyCode::Esc), ArchiveIntent::Cancel),
+];
+
 impl Overlay for ArchiveOverlay {
     fn handle(&mut self, event: &Event, ctx: &mut OverlayContext<'_>) -> Outcome {
         let Some(thread) = ctx.threads.pending_archive.clone() else {
             return Outcome::Ignored;
         };
-        let effect = match event {
-            Event::Key(key) => match (key.code, key.modifiers.is_empty()) {
-                (KeyCode::Char('y' | 'Y'), true) => {
-                    Some(Effect::ThreadAction(ThreadAction::Archive(thread)))
-                }
-                (KeyCode::Esc, _) => Some(Effect::ThreadAction(ThreadAction::CancelArchive)),
-                _ => None,
-            },
+        let Event::Key(key) = event else {
             // Scrolling would move the selection away from the thread that is asked about,
             // and a paste would land in the search box.
-            _ => None,
+            return Outcome::Consumed;
+        };
+        let effect = match keys::resolve(ARCHIVE_BINDINGS, *key, &()) {
+            Some(ArchiveIntent::Archive) => {
+                Some(Effect::ThreadAction(ThreadAction::Archive(thread)))
+            }
+            Some(ArchiveIntent::Cancel) => Some(Effect::ThreadAction(ThreadAction::CancelArchive)),
+            None => None,
         };
         ctx.effects.extend(effect);
         Outcome::Consumed
@@ -656,10 +672,7 @@ mod tests {
                     KeyModifiers::empty(),
                     kind,
                 ));
-                let action = ui
-                    .thread_action_for_event(&event, &InputContext::default())
-                    .unwrap_or_else(|| panic!("expected thread action for {code:?} {kind:?}"));
-                ui.run_thread_action(action, &harness).await;
+                dispatch(&mut ui, event, &harness).await;
                 assert_eq!(ui.screen, Screen::Conversation);
 
                 // A refresh completing after opening must preserve the screen.
@@ -1001,11 +1014,7 @@ mod tests {
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
 
-        let request = key(KeyCode::Char('a'));
-        let action = ui
-            .thread_action_for_event(&request, &InputContext::default())
-            .unwrap();
-        ui.run_thread_action(action, &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
         assert!(ui.threads.pending_archive.is_some());
         assert!(ui.app.threads().active_operation.is_none());
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
@@ -2080,6 +2089,38 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect::<String>();
             assert!(text.contains("Press Ctrl+C again to quit"));
+        }
+    }
+
+    #[test]
+    fn the_archive_confirmation_takes_y_and_esc() {
+        use crossterm::event::KeyEvent;
+
+        let resolve = |key: KeyEvent| keys::resolve(ARCHIVE_BINDINGS, key, &());
+        for (code, modifiers, expected) in [
+            (
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+                Some(ArchiveIntent::Archive),
+            ),
+            (
+                KeyCode::Char('Y'),
+                KeyModifiers::NONE,
+                Some(ArchiveIntent::Archive),
+            ),
+            (KeyCode::Char('y'), KeyModifiers::CONTROL, None),
+            (
+                KeyCode::Esc,
+                KeyModifiers::NONE,
+                Some(ArchiveIntent::Cancel),
+            ),
+            (KeyCode::Char('n'), KeyModifiers::NONE, None),
+        ] {
+            assert_eq!(
+                resolve(KeyEvent::new(code, modifiers)),
+                expected,
+                "{code:?} {modifiers:?}"
+            );
         }
     }
 }

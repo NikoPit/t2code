@@ -19,6 +19,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     effects::Effect,
+    keys::{self, Binding, Key},
     overlay::{Outcome, Overlay, OverlayContext},
     toast::Toast,
     wrapping::truncate_with_ellipsis,
@@ -72,6 +73,166 @@ pub(crate) struct ModelPickerView {
     harness_errors: Vec<String>,
     target: ModelPickerTarget,
 }
+
+/// What a key asks the model picker to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerIntent {
+    /// Closes the search field, the effort stage or the whole picker, whichever is open.
+    Cancel,
+    /// Leaves the effort stage for the model stage, and does nothing on the model stage.
+    Back,
+    /// Opens the search field.
+    Search,
+    /// Deletes the last character of the search query.
+    SearchPop,
+    /// Adds the character the key carries to the search query.
+    SearchPush,
+    /// Moves the selection by `code`, one of `Up`, `Down`, `PageUp`, `PageDown`, `Home` or
+    /// `End`.
+    Navigate(KeyCode),
+    /// Lists the catalogs again.
+    Refresh,
+    /// Picks the entry the key numbers, counted from zero, and accepts it.
+    PickDigit(usize),
+    /// Picks and accepts the selected entry.
+    Accept,
+}
+
+/// The state a picker binding depends on.
+#[derive(Debug, Clone, Copy)]
+struct PickerContext {
+    /// The search field is open, so keys type into it instead of acting on the list.
+    searching: bool,
+    /// The catalog holds entries that a key can accept.
+    ready: bool,
+    /// A catalog failed, so it can be listed again.
+    failed: bool,
+}
+
+fn searching(context: &PickerContext) -> bool {
+    context.searching
+}
+
+fn listing(context: &PickerContext) -> bool {
+    !context.searching
+}
+
+/// A catalog entry can be picked, and no search field is in the way.
+fn ready(context: &PickerContext) -> bool {
+    !context.searching && context.ready
+}
+
+fn failed(context: &PickerContext) -> bool {
+    !context.searching && context.failed
+}
+
+/// The picker's keys, in priority order.
+///
+/// Holding a key repeats the search field and the keys that move the selection through the
+/// list; every other binding waits for a press.
+const PICKER_BINDINGS: &[Binding<PickerIntent, PickerContext>] = &[
+    Binding::new(Key::plain(KeyCode::Esc), PickerIntent::Cancel),
+    Binding::new(
+        Key::Exact(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        PickerIntent::Cancel,
+    ),
+    Binding::new(Key::plain(KeyCode::Up), PickerIntent::Navigate(KeyCode::Up)).repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        PickerIntent::Navigate(KeyCode::Up),
+    )
+    .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        PickerIntent::Navigate(KeyCode::Up),
+    )
+    .repeat(),
+    Binding::new(
+        Key::plain(KeyCode::Char('k')),
+        PickerIntent::Navigate(KeyCode::Up),
+    )
+    .when(listing)
+    .repeat(),
+    Binding::new(
+        Key::plain(KeyCode::Down),
+        PickerIntent::Navigate(KeyCode::Down),
+    )
+    .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('n'), KeyModifiers::CONTROL),
+        PickerIntent::Navigate(KeyCode::Down),
+    )
+    .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        PickerIntent::Navigate(KeyCode::Down),
+    )
+    .repeat(),
+    Binding::new(
+        Key::plain(KeyCode::Char('j')),
+        PickerIntent::Navigate(KeyCode::Down),
+    )
+    .when(listing)
+    .repeat(),
+    Binding::new(
+        Key::plain(KeyCode::PageUp),
+        PickerIntent::Navigate(KeyCode::PageUp),
+    )
+    .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        PickerIntent::Navigate(KeyCode::PageUp),
+    )
+    .repeat(),
+    Binding::new(
+        Key::plain(KeyCode::PageDown),
+        PickerIntent::Navigate(KeyCode::PageDown),
+    )
+    .repeat(),
+    Binding::new(
+        Key::Exact(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        PickerIntent::Navigate(KeyCode::PageDown),
+    )
+    .repeat(),
+    Binding::new(
+        Key::plain(KeyCode::Home),
+        PickerIntent::Navigate(KeyCode::Home),
+    )
+    .repeat(),
+    Binding::new(
+        Key::plain(KeyCode::End),
+        PickerIntent::Navigate(KeyCode::End),
+    )
+    .repeat(),
+    // The search field takes the keys the navigation above leaves: typing and deleting.
+    Binding::new(Key::plain(KeyCode::Backspace), PickerIntent::SearchPop)
+        .when(searching)
+        .repeat(),
+    Binding::new(Key::Character, PickerIntent::SearchPush)
+        .when(searching)
+        .repeat(),
+    Binding::new(Key::plain(KeyCode::Enter), PickerIntent::Accept).when(searching),
+    // The list itself.
+    Binding::new(Key::plain(KeyCode::Left), PickerIntent::Back).when(listing),
+    Binding::new(Key::plain(KeyCode::Char('h')), PickerIntent::Back).when(listing),
+    Binding::new(Key::plain(KeyCode::Char('/')), PickerIntent::Search).when(listing),
+    Binding::new(
+        Key::Exact(KeyCode::Char('/'), KeyModifiers::SHIFT),
+        PickerIntent::Search,
+    )
+    .when(listing),
+    Binding::new(Key::plain(KeyCode::Char('r')), PickerIntent::Refresh).when(failed),
+    Binding::new(Key::plain(KeyCode::Enter), PickerIntent::Accept).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('1')), PickerIntent::PickDigit(0)).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('2')), PickerIntent::PickDigit(1)).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('3')), PickerIntent::PickDigit(2)).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('4')), PickerIntent::PickDigit(3)).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('5')), PickerIntent::PickDigit(4)).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('6')), PickerIntent::PickDigit(5)).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('7')), PickerIntent::PickDigit(6)).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('8')), PickerIntent::PickDigit(7)).when(ready),
+    Binding::new(Key::plain(KeyCode::Char('9')), PickerIntent::PickDigit(8)).when(ready),
+];
 
 impl ModelPickerView {
     fn find_model(&self, harness_id: Option<&HarnessId>, model_id: &str) -> Option<&PickerModel> {
@@ -432,35 +593,6 @@ impl ModelPickerView {
         }
     }
 
-    fn navigation_key(key: KeyEvent, searching: bool) -> Option<KeyCode> {
-        match (key.code, key.modifiers) {
-            (KeyCode::Char('p' | 'k'), KeyModifiers::CONTROL) => Some(KeyCode::Up),
-            (KeyCode::Char('n' | 'j'), KeyModifiers::CONTROL) => Some(KeyCode::Down),
-            (KeyCode::Char('b'), KeyModifiers::CONTROL) => Some(KeyCode::PageUp),
-            (KeyCode::Char('f'), KeyModifiers::CONTROL) => Some(KeyCode::PageDown),
-            (KeyCode::Char('k'), KeyModifiers::NONE) if !searching => Some(KeyCode::Up),
-            (KeyCode::Char('j'), KeyModifiers::NONE) if !searching => Some(KeyCode::Down),
-            (
-                code @ (KeyCode::Up
-                | KeyCode::Down
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-                | KeyCode::Home
-                | KeyCode::End),
-                KeyModifiers::NONE,
-            ) => Some(code),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn accepts_repeat(&self, key: KeyEvent) -> bool {
-        self.is_open()
-            && (Self::navigation_key(key, self.search().active).is_some()
-                || self.search().active
-                    && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
-                    && (key.modifiers - KeyModifiers::SHIFT).is_empty())
-    }
-
     fn cancel(&mut self) {
         if self.search().active {
             *self.search_mut() = Search::default();
@@ -480,96 +612,26 @@ impl ModelPickerView {
         self.reconcile_selection();
     }
 
-    /// Applies `event` to the picker and returns the effects the loop has to perform.
-    pub(crate) fn handle_event(&mut self, event: Event, app: &mut App) -> Vec<Effect> {
-        let searching = self.search().active;
-        let code = match event {
-            Event::Paste(text) if searching => {
-                self.search_mut()
-                    .query
-                    .extend(text.chars().filter(|ch| !ch.is_control()));
-                self.reconcile_selection();
-                return Vec::new();
-            }
-            Event::Key(key) => {
-                if key.code == KeyCode::Esc && key.modifiers.is_empty()
-                    || key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL
-                {
-                    self.cancel();
-                    return Vec::new();
-                }
-                if let Some(code) = Self::navigation_key(key, searching) {
-                    code
-                } else if searching && (key.modifiers - KeyModifiers::SHIFT).is_empty() {
-                    match key.code {
-                        KeyCode::Backspace => {
-                            self.search_mut().query.pop();
-                        }
-                        KeyCode::Char(ch) if !ch.is_control() => self.search_mut().query.push(ch),
-                        KeyCode::Enter => return self.accept(app),
-                        _ => return Vec::new(),
-                    }
-                    self.reconcile_selection();
-                    return Vec::new();
-                } else if key.modifiers.is_empty()
-                    || key.code == KeyCode::Char('/') && key.modifiers == KeyModifiers::SHIFT
-                {
-                    key.code
-                } else {
-                    return Vec::new();
-                }
-            }
-            Event::Mouse(mouse) if mouse.modifiers.is_empty() => match mouse.kind {
-                MouseEventKind::ScrollUp => KeyCode::Up,
-                MouseEventKind::ScrollDown => KeyCode::Down,
-                _ => return Vec::new(),
-            },
-            _ => return Vec::new(),
-        };
-        if matches!(code, KeyCode::Left | KeyCode::Char('h')) {
-            if matches!(self.stage, Some(Stage::Efforts { .. })) {
-                self.go_back();
-            }
-            return Vec::new();
+    /// The state the picker's bindings read.
+    fn context(&self) -> PickerContext {
+        PickerContext {
+            searching: self.search().active,
+            ready: !self.loading && !self.models.is_empty(),
+            failed: self.error.is_some() || !self.harness_errors.is_empty(),
         }
-        if code == KeyCode::Char('/') {
-            self.search_mut().active = true;
-            return Vec::new();
-        }
-        if (self.error.is_some() || !self.harness_errors.is_empty()) && code == KeyCode::Char('r') {
-            return vec![self.request_refresh()];
-        }
-        if self.loading || self.models.is_empty() {
-            return Vec::new();
-        }
-        if code == KeyCode::Enter {
-            return self.accept(app);
-        }
-        if let KeyCode::Char(ch @ '1'..='9') = code {
-            let index = ch as usize - '1' as usize;
-            match self.stage {
-                Some(Stage::Models { .. })
-                    if index < self.models.len() && self.is_model_enabled(index) =>
-                {
-                    self.stage = Some(Stage::Models {
-                        selected: Some(index),
-                    });
-                    return self.accept(app);
-                }
-                Some(Stage::Efforts { model, .. }) if index < self.efforts(model).len() => {
-                    self.stage = Some(Stage::Efforts {
-                        model,
-                        selected: index,
-                    });
-                    return self.accept(app);
-                }
-                _ => {}
-            }
-            return Vec::new();
+    }
+
+    /// Moves the selection for `code`, one of the keys [`navigate_selection`] understands.
+    ///
+    /// Nothing moves while the catalog is being listed again or holds nothing to move
+    /// through.
+    fn navigate(&mut self, code: KeyCode) {
+        if self.loading {
+            return;
         }
         let selectable = self.selectable_indices();
         if selectable.is_empty() {
-            return Vec::new();
+            return;
         }
         let page_size = self.visible_rows.max(1);
         match self.stage.as_mut() {
@@ -587,7 +649,98 @@ impl ModelPickerView {
             }
             None => {}
         }
-        Vec::new()
+    }
+
+    /// Picks the entry the key numbers and accepts it when the stage has one.
+    fn pick_number(&mut self, index: usize, app: &mut App) -> Vec<Effect> {
+        match self.stage {
+            Some(Stage::Models { .. })
+                if index < self.models.len() && self.is_model_enabled(index) =>
+            {
+                self.stage = Some(Stage::Models {
+                    selected: Some(index),
+                });
+                self.accept(app)
+            }
+            Some(Stage::Efforts { model, .. }) if index < self.efforts(model).len() => {
+                self.stage = Some(Stage::Efforts {
+                    model,
+                    selected: index,
+                });
+                self.accept(app)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Applies the intent a key on the picker carries.
+    fn apply_intent(&mut self, intent: PickerIntent, key: KeyEvent, app: &mut App) -> Vec<Effect> {
+        match intent {
+            PickerIntent::Cancel => {
+                self.cancel();
+                Vec::new()
+            }
+            PickerIntent::Back => {
+                if matches!(self.stage, Some(Stage::Efforts { .. })) {
+                    self.go_back();
+                }
+                Vec::new()
+            }
+            PickerIntent::Search => {
+                self.search_mut().active = true;
+                Vec::new()
+            }
+            PickerIntent::SearchPop => {
+                self.search_mut().query.pop();
+                self.reconcile_selection();
+                Vec::new()
+            }
+            PickerIntent::SearchPush => {
+                if let KeyCode::Char(ch) = key.code {
+                    self.search_mut().query.push(ch);
+                    self.reconcile_selection();
+                }
+                Vec::new()
+            }
+            PickerIntent::Navigate(code) => {
+                self.navigate(code);
+                Vec::new()
+            }
+            PickerIntent::Refresh => vec![self.request_refresh()],
+            PickerIntent::Accept => self.accept(app),
+            PickerIntent::PickDigit(index) => self.pick_number(index, app),
+        }
+    }
+
+    /// Applies `event` to the picker and returns the effects the loop has to perform.
+    pub(crate) fn handle_event(&mut self, event: Event, app: &mut App) -> Vec<Effect> {
+        match event {
+            Event::Key(key) => {
+                let context = self.context();
+                match keys::resolve(PICKER_BINDINGS, key, &context) {
+                    Some(intent) => self.apply_intent(intent, key, app),
+                    // The picker owns every key while it is open, so the screen below never
+                    // sees what its own bindings leave.
+                    None => Vec::new(),
+                }
+            }
+            Event::Paste(text) if self.search().active => {
+                self.search_mut()
+                    .query
+                    .extend(text.chars().filter(|ch| !ch.is_control()));
+                self.reconcile_selection();
+                Vec::new()
+            }
+            Event::Mouse(mouse) if mouse.modifiers.is_empty() => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => self.navigate(KeyCode::Up),
+                    MouseEventKind::ScrollDown => self.navigate(KeyCode::Down),
+                    _ => {}
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn accept(&mut self, app: &mut App) -> Vec<Effect> {
@@ -889,7 +1042,6 @@ mod tests {
     use super::*;
     use crate::{
         HarnessDescriptor, Screen, Tui,
-        effects::InputContext,
         test_support::{dispatch, key, mouse_scroll, test_harnesses, test_refresh_results},
     };
     use std::sync::Arc;
@@ -1436,16 +1588,13 @@ mod tests {
         let mut ui = ui_with_models(&harness).await;
         let previous = ui.app.new_thread_settings().clone();
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        let worktree_mode = ui.app.worktree_mode();
         for code in ['n', 'a', 'w'] {
-            let event = key(KeyCode::Char(code));
-            assert!(
-                ui.thread_action_for_event(&event, &InputContext::default())
-                    .is_none()
-            );
-            dispatch(&mut ui, event, &harness).await;
+            dispatch(&mut ui, key(KeyCode::Char(code)), &harness).await;
         }
         assert!(harness.created_settings.lock().unwrap().is_empty());
         assert!(ui.threads.pending_archive.is_none());
+        assert_eq!(ui.app.worktree_mode(), worktree_mode);
         dispatch(&mut ui, mouse_scroll(MouseEventKind::ScrollDown), &harness).await;
         assert_eq!(ui.threads.selected, 0);
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
@@ -2186,5 +2335,169 @@ mod tests {
             std::fs::read_to_string(&cache_path).unwrap(),
             "invalid JSON"
         );
+    }
+
+    #[test]
+    fn picker_bindings_resolve_to_their_intents() {
+        let listing = PickerContext {
+            searching: false,
+            ready: true,
+            failed: false,
+        };
+        let searching = PickerContext {
+            searching: true,
+            ..listing
+        };
+        let loading = PickerContext {
+            ready: false,
+            ..listing
+        };
+        let failed = PickerContext {
+            failed: true,
+            ..listing
+        };
+        let resolve =
+            |key: KeyEvent, context: &PickerContext| keys::resolve(PICKER_BINDINGS, key, context);
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        for (key, context, expected) in [
+            (press(KeyCode::Esc), listing, Some(PickerIntent::Cancel)),
+            (
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                listing,
+                Some(PickerIntent::Cancel),
+            ),
+            (
+                press(KeyCode::Up),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::Up)),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::Up)),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::Up)),
+            ),
+            (
+                press(KeyCode::Char('k')),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::Up)),
+            ),
+            (
+                press(KeyCode::Down),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::Down)),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::PageUp)),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::PageDown)),
+            ),
+            (
+                press(KeyCode::Home),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::Home)),
+            ),
+            (
+                press(KeyCode::End),
+                listing,
+                Some(PickerIntent::Navigate(KeyCode::End)),
+            ),
+            (press(KeyCode::Left), listing, Some(PickerIntent::Back)),
+            (press(KeyCode::Char('h')), listing, Some(PickerIntent::Back)),
+            (
+                press(KeyCode::Char('/')),
+                listing,
+                Some(PickerIntent::Search),
+            ),
+            (press(KeyCode::Enter), listing, Some(PickerIntent::Accept)),
+            (press(KeyCode::Enter), loading, None),
+            (
+                press(KeyCode::Char('1')),
+                listing,
+                Some(PickerIntent::PickDigit(0)),
+            ),
+            (
+                press(KeyCode::Char('9')),
+                listing,
+                Some(PickerIntent::PickDigit(8)),
+            ),
+            (press(KeyCode::Char('r')), listing, None),
+            (
+                press(KeyCode::Char('r')),
+                failed,
+                Some(PickerIntent::Refresh),
+            ),
+            // While the search field is open it types instead.
+            (
+                press(KeyCode::Char('k')),
+                searching,
+                Some(PickerIntent::SearchPush),
+            ),
+            (
+                press(KeyCode::Char('/')),
+                searching,
+                Some(PickerIntent::SearchPush),
+            ),
+            (
+                press(KeyCode::Char('1')),
+                searching,
+                Some(PickerIntent::SearchPush),
+            ),
+            (
+                press(KeyCode::Backspace),
+                searching,
+                Some(PickerIntent::SearchPop),
+            ),
+            (press(KeyCode::Enter), searching, Some(PickerIntent::Accept)),
+            (press(KeyCode::Left), searching, None),
+            // Nothing else is the picker's.
+            (press(KeyCode::Char('x')), listing, None),
+        ] {
+            assert_eq!(resolve(key, &context), expected, "{key:?} in {context:?}");
+        }
+    }
+
+    #[test]
+    fn the_picker_repeats_its_navigation_and_its_search_field_only() {
+        let listing = PickerContext {
+            searching: false,
+            ready: true,
+            failed: false,
+        };
+        let searching = PickerContext {
+            searching: true,
+            ..listing
+        };
+        let repeat = |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let resolve =
+            |key: KeyEvent, context: &PickerContext| keys::resolve(PICKER_BINDINGS, key, context);
+
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::PageUp, KeyCode::End] {
+            assert!(
+                matches!(
+                    resolve(repeat(code), &listing),
+                    Some(PickerIntent::Navigate(_))
+                ),
+                "{code:?}"
+            );
+        }
+        assert_eq!(
+            resolve(repeat(KeyCode::Char('x')), &searching),
+            Some(PickerIntent::SearchPush)
+        );
+        // Accepting, cancelling and the numbers wait for a press.
+        assert_eq!(resolve(repeat(KeyCode::Enter), &listing), None);
+        assert_eq!(resolve(repeat(KeyCode::Esc), &listing), None);
+        assert_eq!(resolve(repeat(KeyCode::Char('1')), &listing), None);
     }
 }

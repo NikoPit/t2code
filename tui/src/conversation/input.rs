@@ -1,6 +1,8 @@
 use super::super::threads::models::ModelPickerTarget;
 use clipboard_rs::{Clipboard, ClipboardContext, common::RustImage};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use image::ImageEncoder;
 use ratatui::layout::Size;
 use ratatui::style::Style;
@@ -14,11 +16,12 @@ use t2code_harness::{
 use super::super::{
     Screen, Tui,
     effects::Effect,
-    is_copy_key,
+    is_copy_event,
+    keys::{self, Binding, Key},
     overlay::{Outcome, Overlay, OverlayContext},
     toast::Toast,
 };
-use super::{ConversationView, ElicitationCommand, PendingImage};
+use super::{ConversationView, ElicitationCommand, PendingImage, commands};
 
 pub(crate) type ClipboardImageLoader =
     fn(Option<Picker>) -> std::result::Result<(PromptImage, Option<Protocol>), String>;
@@ -90,6 +93,145 @@ pub(crate) fn image_preview(picker: &Picker, image: &PromptImage) -> Option<Prot
         .new_protocol(decoded, Size::new(18, 6), Resize::Fit(None))
         .ok()
 }
+
+/// What a key on the conversation screen asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConversationIntent {
+    /// Puts the selected transcript text on the clipboard.
+    CopySelection,
+    /// Drops the selection, cancels the run, clears the notifications or leaves the screen,
+    /// whichever comes first.
+    Cancel,
+    ToggleActivityGroups,
+    ToggleActivityDetail,
+    BackToThreads,
+    PreviousSuggestion,
+    NextSuggestion,
+    AcceptSuggestion,
+    CompleteCommand,
+    InsertNewline,
+    Submit,
+    RemovePendingImage,
+    PasteImage,
+    /// Moves the transcript by that many lines.
+    ScrollHistory(i16),
+}
+
+/// The state a conversation binding depends on.
+#[derive(Debug, Clone, Copy, Default)]
+struct ConversationContext {
+    /// The transcript selection holds text, which is what the copy shortcut copies.
+    copyable: bool,
+    /// The composer holds no text, so the keys that act on the empty composer apply.
+    composer_empty: bool,
+    /// The composer starts with a command, so its suggestions are showing.
+    suggestions: bool,
+    /// The composer holds the start of a command name that Tab completes.
+    completable: bool,
+    /// An image waits to be sent, which Backspace takes back again.
+    pending_image: bool,
+}
+
+fn copyable(context: &ConversationContext) -> bool {
+    context.copyable
+}
+
+fn composer_empty(context: &ConversationContext) -> bool {
+    context.composer_empty
+}
+
+fn suggesting(context: &ConversationContext) -> bool {
+    context.suggestions
+}
+
+fn completable(context: &ConversationContext) -> bool {
+    context.completable
+}
+
+/// Backspace takes back the last image, but only while the composer is otherwise empty.
+fn empty_with_image(context: &ConversationContext) -> bool {
+    context.composer_empty && context.pending_image
+}
+
+/// Enter with SHIFT, which a terminal reports next to whatever other modifiers are held.
+fn shift_enter(key: KeyEvent) -> bool {
+    key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT)
+}
+
+/// [`is_image_paste_key`] for a whole key event, for the binding that pastes an image.
+fn is_image_paste_event(key: KeyEvent) -> bool {
+    is_image_paste_key(key.code, key.modifiers)
+}
+
+/// The conversation screen's keys, in priority order.
+///
+/// Copying the transcript selection comes first, because a selection keeps the copy shortcut
+/// even while a prompt waits below the popups. Esc carries one intent for the whole screen and
+/// its apply resolves the order the meanings had as separate branches. Every binding waits for
+/// a press.
+const CONVERSATION_BINDINGS: &[Binding<ConversationIntent, ConversationContext>] = &[
+    Binding::new(Key::Rule(is_copy_event), ConversationIntent::CopySelection).when(copyable),
+    Binding::new(Key::AnyModifiers(KeyCode::Esc), ConversationIntent::Cancel),
+    Binding::new(
+        Key::Exact(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL.union(KeyModifiers::SHIFT),
+        ),
+        ConversationIntent::ToggleActivityGroups,
+    ),
+    Binding::new(
+        Key::Exact(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        ConversationIntent::ToggleActivityDetail,
+    ),
+    Binding::new(Key::plain(KeyCode::Left), ConversationIntent::BackToThreads).when(composer_empty),
+    Binding::new(
+        Key::plain(KeyCode::Up),
+        ConversationIntent::PreviousSuggestion,
+    )
+    .when(suggesting),
+    Binding::new(
+        Key::plain(KeyCode::Down),
+        ConversationIntent::NextSuggestion,
+    )
+    .when(suggesting),
+    Binding::new(
+        Key::plain(KeyCode::Tab),
+        ConversationIntent::AcceptSuggestion,
+    )
+    .when(suggesting),
+    Binding::new(
+        Key::plain(KeyCode::Enter),
+        ConversationIntent::AcceptSuggestion,
+    )
+    .when(suggesting),
+    Binding::new(
+        Key::plain(KeyCode::Tab),
+        ConversationIntent::CompleteCommand,
+    )
+    .when(completable),
+    Binding::new(Key::Rule(shift_enter), ConversationIntent::InsertNewline),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Enter),
+        ConversationIntent::Submit,
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Backspace),
+        ConversationIntent::RemovePendingImage,
+    )
+    .when(empty_with_image),
+    Binding::new(
+        Key::Rule(is_image_paste_event),
+        ConversationIntent::PasteImage,
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::PageUp),
+        ConversationIntent::ScrollHistory(5),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::PageDown),
+        ConversationIntent::ScrollHistory(-5),
+    ),
+];
 
 impl Tui {
     pub(crate) fn open_conversation(&mut self) {
@@ -186,116 +328,142 @@ impl Tui {
     }
 
     fn handle_conversation_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        if key.code == KeyCode::Esc && self.conversation.selection.active() {
+        let context = self.conversation_context();
+        match keys::resolve(CONVERSATION_BINDINGS, key, &context) {
+            Some(intent) => self.apply_conversation_intent(intent),
+            // Neither the screen nor the app binds the key, so the composer takes it.
+            None => self
+                .handle_app_key(key)
+                .unwrap_or_else(|| self.handle_composer_key(key)),
+        }
+    }
+
+    /// The state the conversation screen's bindings read.
+    fn conversation_context(&self) -> ConversationContext {
+        ConversationContext {
+            copyable: self.conversation.selection.text().is_some(),
+            composer_empty: self
+                .conversation
+                .input
+                .lines()
+                .iter()
+                .all(|line| line.is_empty()),
+            suggestions: !self.command_suggestions().is_empty(),
+            completable: commands::complete(&self.composer_text()).is_some(),
+            pending_image: !self.conversation.pending_images.is_empty(),
+        }
+    }
+
+    /// What the composer holds.
+    fn composer_text(&self) -> String {
+        self.conversation.input.lines().join("\n")
+    }
+
+    /// The command suggestions for what the composer holds.
+    fn command_suggestions(&self) -> Vec<(commands::Command, &'static str)> {
+        commands::suggestions(&self.composer_text()).collect()
+    }
+
+    /// Applies the intent a key on the conversation screen carries and returns the effects the
+    /// loop has to perform for it.
+    fn apply_conversation_intent(&mut self, intent: ConversationIntent) -> Vec<Effect> {
+        match intent {
+            ConversationIntent::CopySelection => {
+                let Some(text) = self.conversation.selection.text() else {
+                    return Vec::new();
+                };
+                self.quit_deadline = None;
+                vec![Effect::CopyToClipboard(text.to_owned())]
+            }
+            ConversationIntent::Cancel => self.cancel_conversation(),
+            ConversationIntent::ToggleActivityGroups => {
+                self.conversation.expanded_activity_groups =
+                    !self.conversation.expanded_activity_groups;
+                self.conversation.invalidate_transcript_cache();
+                Vec::new()
+            }
+            ConversationIntent::ToggleActivityDetail => {
+                self.conversation.full_activity_details = !self.conversation.full_activity_details;
+                self.conversation.invalidate_transcript_cache();
+                Vec::new()
+            }
+            ConversationIntent::BackToThreads => self.show_threads(),
+            ConversationIntent::PreviousSuggestion => {
+                let suggestions = self.command_suggestions();
+                self.conversation.command_suggestion_selected = self
+                    .conversation
+                    .command_suggestion_selected
+                    .checked_sub(1)
+                    .unwrap_or(suggestions.len() - 1);
+                Vec::new()
+            }
+            ConversationIntent::NextSuggestion => {
+                let suggestions = self.command_suggestions();
+                self.conversation.command_suggestion_selected =
+                    (self.conversation.command_suggestion_selected + 1) % suggestions.len();
+                Vec::new()
+            }
+            ConversationIntent::AcceptSuggestion => {
+                let suggestions = self.command_suggestions();
+                let index = self
+                    .conversation
+                    .command_suggestion_selected
+                    .min(suggestions.len() - 1);
+                self.conversation.reset_prompt_history_navigation();
+                self.conversation
+                    .set_input_text(suggestions[index].0.name());
+                self.conversation.command_suggestion_selected = 0;
+                Vec::new()
+            }
+            ConversationIntent::CompleteCommand => {
+                if let Some(completed) = commands::complete(&self.composer_text()) {
+                    self.conversation.reset_prompt_history_navigation();
+                    self.conversation.set_input_text(completed);
+                }
+                Vec::new()
+            }
+            ConversationIntent::InsertNewline => {
+                self.conversation.reset_prompt_history_navigation();
+                self.conversation.input.insert_newline();
+                Vec::new()
+            }
+            ConversationIntent::Submit => {
+                self.conversation.reset_prompt_history_navigation();
+                vec![Effect::SubmitPrompt]
+            }
+            ConversationIntent::RemovePendingImage => {
+                self.conversation.remove_last_pending_image();
+                Vec::new()
+            }
+            ConversationIntent::PasteImage => self.paste_image(),
+            ConversationIntent::ScrollHistory(lines) => {
+                self.conversation.scroll_history_lines(lines);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Handles Esc on the conversation screen: it drops the transcript selection, cancels the
+    /// running turn, clears the notifications, and otherwise leaves the screen, in that order.
+    fn cancel_conversation(&mut self) -> Vec<Effect> {
+        if self.conversation.selection.active() {
             self.conversation.selection.clear();
             return Vec::new();
         }
-        if key.code == KeyCode::Esc {
-            if !self.app.cancel_run() && !self.toasts.clear() {
-                return self.show_threads();
-            }
+        if self.app.cancel_run() || self.toasts.clear() {
             return Vec::new();
         }
+        self.show_threads()
+    }
 
-        if key.code == KeyCode::Char('t')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && key.modifiers.contains(KeyModifiers::SHIFT)
-        {
-            self.conversation.expanded_activity_groups =
-                !self.conversation.expanded_activity_groups;
-            self.conversation.invalidate_transcript_cache();
+    /// Hands a key that neither the screen nor the app binds to the composer: prompt history,
+    /// the transcript scroll, then the text area itself. The composer takes presses only, so a
+    /// repeat of a key nothing claims does not type.
+    fn handle_composer_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key.kind != KeyEventKind::Press {
             return Vec::new();
         }
-
-        if key.code == KeyCode::Char('t')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
-        {
-            self.conversation.full_activity_details = !self.conversation.full_activity_details;
-            self.conversation.invalidate_transcript_cache();
-            return Vec::new();
-        }
-
-        if key.code == KeyCode::Left
-            && key.modifiers.is_empty()
-            && self
-                .conversation
-                .input
-                .lines()
-                .iter()
-                .all(|line| line.is_empty())
-        {
-            return self.show_threads();
-        }
-
-        let input = self.conversation.input.lines().join("\n");
-        let suggestions = super::commands::suggestions(&input).collect::<Vec<_>>();
-        if !suggestions.is_empty() && key.modifiers.is_empty() {
-            match key.code {
-                KeyCode::Up => {
-                    self.conversation.command_suggestion_selected = self
-                        .conversation
-                        .command_suggestion_selected
-                        .checked_sub(1)
-                        .unwrap_or(suggestions.len() - 1);
-                    return Vec::new();
-                }
-                KeyCode::Down => {
-                    self.conversation.command_suggestion_selected =
-                        (self.conversation.command_suggestion_selected + 1) % suggestions.len();
-                    return Vec::new();
-                }
-                KeyCode::Tab | KeyCode::Enter => {
-                    let index = self
-                        .conversation
-                        .command_suggestion_selected
-                        .min(suggestions.len() - 1);
-                    self.conversation.reset_prompt_history_navigation();
-                    self.conversation
-                        .set_input_text(suggestions[index].0.name());
-                    self.conversation.command_suggestion_selected = 0;
-                    return Vec::new();
-                }
-                _ => {}
-            }
-        }
-
-        if key.code == KeyCode::Tab
-            && key.modifiers.is_empty()
-            && let Some(completed) = super::commands::complete(&input)
-        {
-            self.conversation.reset_prompt_history_navigation();
-            self.conversation.set_input_text(completed);
-            return Vec::new();
-        }
-
-        if key.code == KeyCode::Enter {
-            self.conversation.reset_prompt_history_navigation();
-            if key.modifiers.contains(KeyModifiers::SHIFT) {
-                self.conversation.input.insert_newline();
-                return Vec::new();
-            }
-            return vec![Effect::SubmitPrompt];
-        }
-
-        if key.code == KeyCode::Backspace
-            && self
-                .conversation
-                .input
-                .lines()
-                .iter()
-                .all(|line| line.is_empty())
-            && self.conversation.remove_last_pending_image()
-        {
-            return Vec::new();
-        }
-
-        if is_image_paste_key(key.code, key.modifiers) {
-            return self.paste_image();
-        }
-
         if !self.handle_prompt_history_key(key)
-            && !self.handle_history_scroll_key(key.code)
             && !self.handle_vertical_history_scroll_key(key.code)
             && self.conversation.input.input(key)
         {
@@ -368,16 +536,6 @@ impl Tui {
         let lines = match key {
             KeyCode::Up => 1,
             KeyCode::Down => -1,
-            _ => return false,
-        };
-        self.conversation.scroll_history_lines(lines);
-        true
-    }
-
-    fn handle_history_scroll_key(&mut self, key: KeyCode) -> bool {
-        let lines = match key {
-            KeyCode::PageUp => 5,
-            KeyCode::PageDown => -5,
             _ => return false,
         };
         self.conversation.scroll_history_lines(lines);
@@ -519,38 +677,89 @@ impl Overlay for ApprovalOverlay {
     }
 }
 
+/// What a key asks of the approval prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalIntent {
+    Allow,
+    Deny,
+    /// Moves the transcript by that many lines.
+    ScrollHistory(i16),
+    /// Acts on the conversation rather than on the approval, so it keeps falling through.
+    Forward,
+}
+
+/// The state an approval binding depends on.
+struct ApprovalContext {
+    /// The composer holds no text, so a bare Left would leave the conversation.
+    composer_empty: bool,
+}
+
+fn empty_composer(context: &ApprovalContext) -> bool {
+    context.composer_empty
+}
+
+/// The approval prompt's keys, in priority order.
+const APPROVAL_BINDINGS: &[Binding<ApprovalIntent, ApprovalContext>] = &[
+    // Esc cancels the run, Ctrl+T toggles activity detail, a bare Left leaves the conversation
+    // and the copy shortcut copies the selection. All of them act on the conversation rather
+    // than on the approval, so the approval lets them through.
+    Binding::new(Key::AnyModifiers(KeyCode::Esc), ApprovalIntent::Forward),
+    Binding::new(
+        Key::Exact(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        ApprovalIntent::Forward,
+    ),
+    Binding::new(
+        Key::Exact(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL.union(KeyModifiers::SHIFT),
+        ),
+        ApprovalIntent::Forward,
+    ),
+    Binding::new(Key::plain(KeyCode::Left), ApprovalIntent::Forward).when(empty_composer),
+    Binding::new(Key::Rule(is_copy_event), ApprovalIntent::Forward),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::PageUp),
+        ApprovalIntent::ScrollHistory(5),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::PageDown),
+        ApprovalIntent::ScrollHistory(-5),
+    ),
+    Binding::new(Key::AnyModifiers(KeyCode::Char('y')), ApprovalIntent::Allow),
+    Binding::new(Key::AnyModifiers(KeyCode::Char('Y')), ApprovalIntent::Allow),
+    Binding::new(Key::AnyModifiers(KeyCode::Char('n')), ApprovalIntent::Deny),
+    Binding::new(Key::AnyModifiers(KeyCode::Char('N')), ApprovalIntent::Deny),
+];
+
 fn handle_approval_key(key: KeyEvent, ctx: &mut OverlayContext<'_>) -> Outcome {
-    // Esc cancels the run, Ctrl+T toggles activity detail, a bare Left leaves the
-    // conversation and Ctrl+C copies or confirms a quit. Those act on the conversation rather
-    // than on the approval, so they keep falling through.
-    if key.code == KeyCode::Esc
-        || (key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL))
-        || (key.code == KeyCode::Left
-            && key.modifiers.is_empty()
-            && ctx
-                .conversation
-                .input
-                .lines()
-                .iter()
-                .all(|line| line.is_empty()))
-        || is_copy_key(key.code, key.modifiers)
-    {
-        return Outcome::Ignored;
-    }
-    if scroll_history(key.code, ctx) {
-        return Outcome::Consumed;
-    }
-    let decision = match key.code {
-        KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Allow),
-        KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),
-        _ => None,
+    let context = ApprovalContext {
+        composer_empty: ctx
+            .conversation
+            .input
+            .lines()
+            .iter()
+            .all(|line| line.is_empty()),
     };
-    if let Some(decision) = decision
-        && let Some(approval) = ctx
-            .app
-            .conversation()
-            .focused_session()
-            .and_then(|session| session.approvals.front())
+    match keys::resolve(APPROVAL_BINDINGS, key, &context) {
+        Some(ApprovalIntent::Forward) => Outcome::Ignored,
+        Some(ApprovalIntent::ScrollHistory(lines)) => {
+            ctx.conversation.scroll_history_lines(lines);
+            Outcome::Consumed
+        }
+        Some(ApprovalIntent::Allow) => respond_to_approval(ApprovalDecision::Allow, ctx),
+        Some(ApprovalIntent::Deny) => respond_to_approval(ApprovalDecision::Deny, ctx),
+        // Nothing else reaches the conversation while an approval waits.
+        None => Outcome::Consumed,
+    }
+}
+
+/// Answers the request an agent is blocked on and reports the key as taken.
+fn respond_to_approval(decision: ApprovalDecision, ctx: &mut OverlayContext<'_>) -> Outcome {
+    if let Some(approval) = ctx
+        .app
+        .conversation()
+        .focused_session()
+        .and_then(|session| session.approvals.front())
     {
         ctx.effects.push(Effect::RespondToApproval {
             id: approval.id.clone(),
@@ -577,47 +786,7 @@ impl Overlay for ElicitationOverlay {
             return Outcome::Ignored;
         };
         match event {
-            Event::Key(key) => {
-                // A selection keeps the copy shortcut and Esc clears it, exactly as they do
-                // without a prompt.
-                if is_copy_key(key.code, key.modifiers)
-                    && ctx.conversation.selection.text().is_some()
-                {
-                    return Outcome::Ignored;
-                }
-                if key.code == KeyCode::Esc && ctx.conversation.selection.active() {
-                    return Outcome::Ignored;
-                }
-                if scroll_history(key.code, ctx) {
-                    return Outcome::Consumed;
-                }
-                // Ctrl+C dismisses the prompt instead of asking to quit t2code.
-                let dismiss = matches!(key.code, KeyCode::Char('c' | 'C'))
-                    && key.modifiers == KeyModifiers::CONTROL;
-                let command = if dismiss {
-                    Some(ElicitationCommand::Respond(ElicitationAction::Cancel))
-                } else {
-                    ctx.conversation
-                        .sync_elicitation(Some(&request))
-                        .and_then(|state| state.handle_key(&request, *key))
-                };
-                match command {
-                    Some(ElicitationCommand::Respond(action)) => {
-                        ctx.effects.push(Effect::RespondToElicitation {
-                            id: request.id,
-                            action,
-                        });
-                    }
-                    Some(ElicitationCommand::OpenUrl(url)) => {
-                        ctx.effects.push(Effect::OpenUrl {
-                            url,
-                            elicitation: Some(request),
-                        });
-                    }
-                    None => {}
-                }
-                Outcome::Consumed
-            }
+            Event::Key(key) => handle_elicitation_key(*key, &request, ctx),
             Event::Paste(text) => {
                 if let Some(state) = ctx.conversation.sync_elicitation(Some(&request)) {
                     state.handle_paste(&request, text);
@@ -630,15 +799,107 @@ impl Overlay for ElicitationOverlay {
     }
 }
 
-/// Scrolls the transcript for a page key and reports whether the key was one.
-fn scroll_history(code: KeyCode, ctx: &mut OverlayContext<'_>) -> bool {
-    let lines = match code {
-        KeyCode::PageUp => 5,
-        KeyCode::PageDown => -5,
-        _ => return false,
+/// What a key asks of the elicitation prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElicitationIntent {
+    /// Acts on the conversation rather than on the prompt, so it keeps falling through.
+    Forward,
+    /// Answers the request with a cancel.
+    Cancel,
+    /// Moves the transcript by that many lines.
+    ScrollHistory(i16),
+    /// Goes to the form, which owns its own keys.
+    Form,
+}
+
+/// The state an elicitation binding depends on.
+struct ElicitationContext {
+    /// The transcript selection holds text for the copy shortcut to copy.
+    copyable: bool,
+    /// The transcript selects text, so Esc drops the selection first.
+    selecting: bool,
+}
+
+fn has_copy_selection(context: &ElicitationContext) -> bool {
+    context.copyable
+}
+
+fn selecting(context: &ElicitationContext) -> bool {
+    context.selecting
+}
+
+/// The elicitation prompt's keys, in priority order.
+const ELICITATION_BINDINGS: &[Binding<ElicitationIntent, ElicitationContext>] = &[
+    // A selection keeps the copy shortcut and Esc, exactly as they are without a prompt.
+    Binding::new(Key::Rule(is_copy_event), ElicitationIntent::Forward).when(has_copy_selection),
+    Binding::new(Key::AnyModifiers(KeyCode::Esc), ElicitationIntent::Forward).when(selecting),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::PageUp),
+        ElicitationIntent::ScrollHistory(5),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::PageDown),
+        ElicitationIntent::ScrollHistory(-5),
+    ),
+    // Ctrl+C dismisses the prompt instead of asking to quit t2code.
+    Binding::new(
+        Key::Exact(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ElicitationIntent::Cancel,
+    ),
+    Binding::new(
+        Key::Exact(KeyCode::Char('C'), KeyModifiers::CONTROL),
+        ElicitationIntent::Cancel,
+    ),
+    Binding::new(Key::AnyModifiers(KeyCode::Esc), ElicitationIntent::Cancel),
+    // The form takes every other key, and only on a press.
+    Binding::new(Key::Any, ElicitationIntent::Form),
+];
+
+fn handle_elicitation_key(
+    key: KeyEvent,
+    request: &ElicitationRequest,
+    ctx: &mut OverlayContext<'_>,
+) -> Outcome {
+    let context = ElicitationContext {
+        copyable: ctx.conversation.selection.text().is_some(),
+        selecting: ctx.conversation.selection.active(),
     };
-    ctx.conversation.scroll_history_lines(lines);
-    true
+    match keys::resolve(ELICITATION_BINDINGS, key, &context) {
+        Some(ElicitationIntent::Forward) => return Outcome::Ignored,
+        Some(ElicitationIntent::Cancel) => {
+            ctx.effects.push(Effect::RespondToElicitation {
+                id: request.id.clone(),
+                action: ElicitationAction::Cancel,
+            });
+            return Outcome::Consumed;
+        }
+        Some(ElicitationIntent::ScrollHistory(lines)) => {
+            ctx.conversation.scroll_history_lines(lines);
+            return Outcome::Consumed;
+        }
+        Some(ElicitationIntent::Form) => {}
+        None => return Outcome::Consumed,
+    }
+    let command = ctx
+        .conversation
+        .sync_elicitation(Some(request))
+        .and_then(|state| state.handle_key(request, key));
+    match command {
+        Some(ElicitationCommand::Respond(action)) => {
+            ctx.effects.push(Effect::RespondToElicitation {
+                id: request.id.clone(),
+                action,
+            });
+        }
+        Some(ElicitationCommand::OpenUrl(url)) => {
+            ctx.effects.push(Effect::OpenUrl {
+                url,
+                elicitation: Some(request.clone()),
+            });
+        }
+        None => {}
+    }
+    Outcome::Consumed
 }
 
 pub(super) fn is_image_paste_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -772,8 +1033,299 @@ mod tests {
             assert!(!is_image_paste_key(KeyCode::Char('v'), KeyModifiers::SUPER));
             assert!(!is_image_paste_key(
                 KeyCode::Char('v'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                KeyModifiers::CONTROL.union(KeyModifiers::SHIFT)
             ));
         }
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn conversation(key: KeyEvent, context: &ConversationContext) -> Option<ConversationIntent> {
+        keys::resolve(CONVERSATION_BINDINGS, key, context)
+    }
+
+    #[test]
+    fn conversation_bindings_resolve_to_their_intents() {
+        let typing = ConversationContext::default();
+        let empty: ConversationContext = ConversationContext {
+            composer_empty: true,
+            ..typing
+        };
+        let copyable = ConversationContext {
+            copyable: true,
+            ..typing
+        };
+        for (key, context, expected) in [
+            (
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::CONTROL),
+                typing,
+                Some(ConversationIntent::Cancel),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                typing,
+                Some(ConversationIntent::ToggleActivityDetail),
+            ),
+            (
+                KeyEvent::new(
+                    KeyCode::Char('t'),
+                    KeyModifiers::CONTROL.union(KeyModifiers::SHIFT),
+                ),
+                typing,
+                Some(ConversationIntent::ToggleActivityGroups),
+            ),
+            (
+                press(KeyCode::Enter),
+                typing,
+                Some(ConversationIntent::Submit),
+            ),
+            (
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+                typing,
+                Some(ConversationIntent::InsertNewline),
+            ),
+            (
+                press(KeyCode::PageUp),
+                typing,
+                Some(ConversationIntent::ScrollHistory(5)),
+            ),
+            (
+                press(KeyCode::PageDown),
+                typing,
+                Some(ConversationIntent::ScrollHistory(-5)),
+            ),
+            (press(KeyCode::Left), typing, None),
+            (
+                press(KeyCode::Left),
+                empty,
+                Some(ConversationIntent::BackToThreads),
+            ),
+            // The copy shortcut only means copying when there is a selection to copy.
+            (
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                typing,
+                None,
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                copyable,
+                Some(ConversationIntent::CopySelection),
+            ),
+            (
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER),
+                copyable,
+                Some(ConversationIntent::CopySelection),
+            ),
+            // The composer keeps everything the table does not claim.
+            (press(KeyCode::Char('x')), typing, None),
+            (press(KeyCode::Backspace), typing, None),
+        ] {
+            assert_eq!(
+                conversation(key, &context),
+                expected,
+                "{key:?} in {context:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_command_suggestions_own_the_keys_that_pick_them() {
+        let suggestions = ConversationContext {
+            suggestions: true,
+            ..ConversationContext::default()
+        };
+        let completable = ConversationContext {
+            completable: true,
+            ..ConversationContext::default()
+        };
+        for (key, context, expected) in [
+            (
+                press(KeyCode::Up),
+                suggestions,
+                Some(ConversationIntent::PreviousSuggestion),
+            ),
+            (
+                press(KeyCode::Down),
+                suggestions,
+                Some(ConversationIntent::NextSuggestion),
+            ),
+            (
+                press(KeyCode::Tab),
+                suggestions,
+                Some(ConversationIntent::AcceptSuggestion),
+            ),
+            (
+                press(KeyCode::Enter),
+                suggestions,
+                Some(ConversationIntent::AcceptSuggestion),
+            ),
+            // SHIFT+Enter still starts a new line while the suggestions are showing.
+            (
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+                suggestions,
+                Some(ConversationIntent::InsertNewline),
+            ),
+            (press(KeyCode::Up), completable, None),
+            (
+                press(KeyCode::Tab),
+                completable,
+                Some(ConversationIntent::CompleteCommand),
+            ),
+        ] {
+            assert_eq!(conversation(key, &context), expected, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn backspace_takes_back_a_pending_image_and_the_platform_pastes_one() {
+        let pending = ConversationContext {
+            composer_empty: true,
+            pending_image: true,
+            ..ConversationContext::default()
+        };
+        assert_eq!(
+            conversation(press(KeyCode::Backspace), &pending),
+            Some(ConversationIntent::RemovePendingImage)
+        );
+        let paste = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert!(is_image_paste_key(paste.code, paste.modifiers));
+        assert_eq!(
+            conversation(paste, &ConversationContext::default()),
+            Some(ConversationIntent::PasteImage)
+        );
+    }
+
+    #[test]
+    fn the_conversation_screen_waits_for_presses() {
+        let repeat = |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+        let suggestions = ConversationContext {
+            suggestions: true,
+            ..ConversationContext::default()
+        };
+        for (key, context) in [
+            (repeat(KeyCode::Enter), ConversationContext::default()),
+            (repeat(KeyCode::Esc), ConversationContext::default()),
+            (repeat(KeyCode::Down), suggestions),
+        ] {
+            assert_eq!(conversation(key, &context), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_approval_prompt_forwards_the_keys_that_act_on_the_conversation() {
+        let typing = ApprovalContext {
+            composer_empty: false,
+        };
+        let empty = ApprovalContext {
+            composer_empty: true,
+        };
+        let resolve = |key: KeyEvent, context: &ApprovalContext| {
+            keys::resolve(APPROVAL_BINDINGS, key, context)
+        };
+        for key in [
+            press(KeyCode::Esc),
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            KeyEvent::new(
+                KeyCode::Char('t'),
+                KeyModifiers::CONTROL.union(KeyModifiers::SHIFT),
+            ),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            press(KeyCode::Left),
+        ] {
+            assert_eq!(
+                resolve(key, &empty),
+                Some(ApprovalIntent::Forward),
+                "{key:?}"
+            );
+        }
+        // A composer that holds text uses Left itself.
+        assert_eq!(resolve(press(KeyCode::Left), &typing), None);
+        for (key, expected) in [
+            (press(KeyCode::Char('y')), ApprovalIntent::Allow),
+            (
+                KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+                ApprovalIntent::Allow,
+            ),
+            (press(KeyCode::Char('n')), ApprovalIntent::Deny),
+            (
+                KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+                ApprovalIntent::Deny,
+            ),
+            (press(KeyCode::PageUp), ApprovalIntent::ScrollHistory(5)),
+            (press(KeyCode::PageDown), ApprovalIntent::ScrollHistory(-5)),
+        ] {
+            assert_eq!(resolve(key, &typing), Some(expected), "{key:?}");
+        }
+        // Everything else belongs to the prompt, which swallows it.
+        for key in [press(KeyCode::Char('x')), press(KeyCode::Enter)] {
+            assert_eq!(resolve(key, &typing), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn the_elicitation_prompt_forwards_a_selection_and_the_form_takes_the_rest() {
+        let plain = ElicitationContext {
+            copyable: false,
+            selecting: false,
+        };
+        let copyable = ElicitationContext {
+            copyable: true,
+            ..plain
+        };
+        let selecting = ElicitationContext {
+            copyable: false,
+            selecting: true,
+        };
+        let resolve = |key: KeyEvent, context: &ElicitationContext| {
+            keys::resolve(ELICITATION_BINDINGS, key, context)
+        };
+
+        assert_eq!(
+            resolve(press(KeyCode::Esc), &plain),
+            Some(ElicitationIntent::Cancel)
+        );
+        assert_eq!(
+            resolve(press(KeyCode::Esc), &selecting),
+            Some(ElicitationIntent::Forward)
+        );
+        assert_eq!(
+            resolve(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &copyable
+            ),
+            Some(ElicitationIntent::Forward)
+        );
+        // Ctrl+C dismisses the prompt instead of asking to quit t2code.
+        assert_eq!(
+            resolve(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &plain
+            ),
+            Some(ElicitationIntent::Cancel)
+        );
+        for key in [press(KeyCode::PageUp), press(KeyCode::PageDown)] {
+            assert!(matches!(
+                resolve(key, &plain),
+                Some(ElicitationIntent::ScrollHistory(_))
+            ));
+        }
+        // The form takes every other key, but only on a press.
+        for key in [
+            press(KeyCode::Char('y')),
+            press(KeyCode::Char('o')),
+            press(KeyCode::Enter),
+            press(KeyCode::Tab),
+        ] {
+            assert_eq!(
+                resolve(key, &plain),
+                Some(ElicitationIntent::Form),
+                "{key:?}"
+            );
+        }
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(resolve(repeat, &plain), None);
     }
 }
