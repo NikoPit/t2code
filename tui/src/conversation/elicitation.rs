@@ -33,7 +33,6 @@ enum ElicitationModeState {
 
 struct FormState {
     confirmed: Vec<bool>,
-    skipped: Vec<bool>,
     focused_question: usize,
     questions: Vec<usize>,
     fields: Vec<FieldState>,
@@ -117,7 +116,6 @@ impl ElicitationState {
             *cursor += sanitized.chars().count();
             state.error = None;
             let question = state.questions[state.focused_question];
-            state.skipped[question] = false;
             state.confirmed[question] = false;
         }
     }
@@ -159,7 +157,6 @@ impl FormState {
     fn new(form: &ElicitationForm) -> Self {
         Self {
             confirmed: vec![false; form.fields.len()],
-            skipped: vec![false; form.fields.len()],
             focused_question: 0,
             questions: form
                 .fields
@@ -240,10 +237,6 @@ impl FormState {
             _ => None,
         };
         if let Some(index) = navigation {
-            let current = self.questions[self.focused_question];
-            if index != self.focused_question && !self.confirmed[current] {
-                self.skipped[current] = true;
-            }
             self.focused_question = index;
             self.error = None;
             return None;
@@ -255,7 +248,6 @@ impl FormState {
             if let FieldState::SingleSelect { cursor, selected } = &mut self.fields[field] {
                 *selected = Some(*cursor);
             }
-            self.skipped[field] = false;
             if key.code == KeyCode::Enter {
                 return self.try_submit(form);
             }
@@ -264,10 +256,6 @@ impl FormState {
             self.error = None;
             return None;
         }
-        if key.code == KeyCode::Enter && self.skipped[field] {
-            return self.try_submit(form);
-        }
-
         let numbered_option = match key {
             KeyEvent {
                 code: KeyCode::Char(digit @ '1'..='9'),
@@ -293,7 +281,6 @@ impl FormState {
                     options.get(index)?;
                     *cursor = index;
                     *selected = Some(index);
-                    self.skipped[field] = false;
                     self.confirmed[field] = false;
                     self.error = None;
                     if key.code == KeyCode::Enter {
@@ -303,7 +290,6 @@ impl FormState {
                 KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if !options.is_empty() => {
                     *cursor = move_option(*cursor, options.len(), key.code);
                     *selected = Some(*cursor);
-                    self.skipped[field] = false;
                     self.confirmed[field] = false;
                     self.error = None;
                 }
@@ -322,7 +308,6 @@ impl FormState {
                     };
                     let slot = selected.get_mut(index)?;
                     *slot = !*slot;
-                    self.skipped[field] = false;
                     self.confirmed[field] = false;
                     *cursor = index;
                     self.error = None;
@@ -337,7 +322,6 @@ impl FormState {
                     KeyCode::Char('n' | 'N' | '2') => *value = false,
                     _ => return None,
                 }
-                self.skipped[field] = false;
                 self.confirmed[field] = false;
             }
             (_, state @ FieldState::Text { .. }) => {
@@ -345,7 +329,6 @@ impl FormState {
                     return self.try_submit(form);
                 }
                 edit_text(state, key);
-                self.skipped[field] = false;
                 self.confirmed[field] = false;
                 self.error = None;
             }
@@ -358,10 +341,6 @@ impl FormState {
         if let Some(&index) = self.questions.get(self.focused_question) {
             let field = &form.fields[index];
             let result = validate_field(field, &self.fields[index]);
-            if self.skipped[index] && !matches!(result, Ok(None)) {
-                self.error = Some("Choose or enter an answer".to_owned());
-                return None;
-            }
             let custom = Self::custom_field(form, index).filter(|_| {
                 matches!(&result, Ok(Some(ElicitationValue::String(value))) if Some(value.as_str()) == Self::custom_option(form, index))
             });
@@ -1381,6 +1360,114 @@ mod tests {
         ));
     }
 
+    fn form_error(state: &ElicitationState) -> Option<&str> {
+        let ElicitationModeState::Form(form) = &state.mode else {
+            unreachable!()
+        };
+        form.error.as_deref()
+    }
+
+    fn two_select_request() -> ElicitationRequest {
+        let mut request = sample_form_request();
+        let ElicitationMode::Form(form) = &mut request.mode else {
+            unreachable!()
+        };
+        form.fields = vec![form.fields[0].clone(); 2];
+        for (index, field) in form.fields.iter_mut().enumerate() {
+            field.name = format!("question_{index}");
+        }
+        request
+    }
+
+    #[test]
+    fn pressing_enter_answers_each_question_of_a_multi_question_form() {
+        let request = two_select_request();
+        let mut state = ElicitationState::for_request(&request);
+
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        assert_eq!(form_error(&state), None);
+        let prompt = ElicitationPrompt::new(&request, &state, 60);
+        assert_eq!(prompt.lines[1].to_string(), "2 of 2");
+
+        assert!(state.handle_key(&request, key(KeyCode::Left)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        assert_eq!(form_error(&state), None);
+        let prompt = ElicitationPrompt::new(&request, &state, 60);
+        assert_eq!(prompt.lines[1].to_string(), "2 of 2");
+
+        let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
+            state.handle_key(&request, key(KeyCode::Enter))
+        else {
+            panic!("expected the form to be submitted");
+        };
+        assert_eq!(values.len(), 2);
+    }
+
+    #[test]
+    fn enter_accepts_the_highlighted_option_of_a_revisited_question() {
+        let mut request = two_select_request();
+        let ElicitationMode::Form(form) = &mut request.mode else {
+            unreachable!()
+        };
+        for field in &mut form.fields {
+            field.required = false;
+            let ElicitationFieldKind::SingleSelect { default, .. } = &mut field.kind else {
+                unreachable!()
+            };
+            *default = None;
+        }
+        let mut state = ElicitationState::for_request(&request);
+
+        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        let prompt = ElicitationPrompt::new(&request, &state, 60);
+        assert_eq!(prompt.lines[1].to_string(), "1 of 2");
+        assert!(
+            prompt
+                .lines
+                .iter()
+                .any(|line| line.to_string() == "› Staging")
+        );
+
+        let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
+            state.handle_key(&request, key(KeyCode::Enter))
+        else {
+            panic!("expected the form to be submitted");
+        };
+        assert_eq!(
+            values.get("question_0"),
+            Some(&ElicitationValue::String("staging".into()))
+        );
+        assert_eq!(values.len(), 2);
+    }
+
+    #[test]
+    fn visited_optional_question_can_stay_empty() {
+        let mut request = two_select_request();
+        let ElicitationMode::Form(form) = &mut request.mode else {
+            unreachable!()
+        };
+        form.fields[0] = sample_text_field();
+        form.fields[0].name = "question_0".to_owned();
+        let mut state = ElicitationState::for_request(&request);
+
+        assert!(state.handle_key(&request, key(KeyCode::Right)).is_none());
+        assert!(state.handle_key(&request, key(KeyCode::Enter)).is_none());
+        let prompt = ElicitationPrompt::new(&request, &state, 60);
+        assert_eq!(prompt.lines[1].to_string(), "1 of 2");
+
+        let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
+            state.handle_key(&request, key(KeyCode::Enter))
+        else {
+            panic!("expected the optional question to be skipped");
+        };
+        assert_eq!(
+            values.get("question_1"),
+            Some(&ElicitationValue::String("staging".into()))
+        );
+        assert_eq!(values.len(), 1);
+    }
+
     #[test]
     fn browsing_a_choice_then_skipping_it_does_not_confirm_it() {
         let mut request = sample_form_request();
@@ -1399,17 +1486,12 @@ mod tests {
             KeyCode::Enter,
             KeyCode::Down,
             KeyCode::Enter,
-            KeyCode::Enter,
         ] {
             assert!(state.handle_key(&request, key(code)).is_none());
         }
         let prompt = ElicitationPrompt::new(&request, &state, 60);
         assert_eq!(prompt.lines[1].to_string(), "1 of 3");
-        assert!(
-            state
-                .handle_key(&request, key(KeyCode::Char(' ')))
-                .is_none()
-        );
+
         let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
             state.handle_key(&request, key(KeyCode::Enter))
         else {
