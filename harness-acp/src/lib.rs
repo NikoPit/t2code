@@ -62,10 +62,11 @@ pub(crate) struct ModelMetadataCache {
     default_reasoning_effort: Option<String>,
     display_names: HashMap<String, String>,
     by_session: HashMap<String, (String, String)>,
+    probed: HashMap<PathBuf, Vec<agent_client_protocol::v1::schema::SessionConfigOption>>,
 }
 
 impl ModelMetadataCache {
-    pub(crate) fn record_defaults(
+    fn record_defaults(
         &mut self,
         options: &[agent_client_protocol::v1::schema::SessionConfigOption],
     ) {
@@ -77,6 +78,22 @@ impl ModelMetadataCache {
         if effort != "default" {
             self.default_reasoning_effort = Some(effort);
         }
+    }
+
+    fn probed_options(
+        &self,
+        cwd: &Path,
+    ) -> Option<&[agent_client_protocol::v1::schema::SessionConfigOption]> {
+        self.probed.get(cwd).map(Vec::as_slice)
+    }
+
+    fn record_probe(
+        &mut self,
+        cwd: &Path,
+        options: &[agent_client_protocol::v1::schema::SessionConfigOption],
+    ) {
+        self.record_defaults(options);
+        self.probed.insert(cwd.to_path_buf(), options.to_vec());
     }
 
     pub(crate) fn record_session(
@@ -499,10 +516,10 @@ impl Harness for AcpHarness {
                 }
             }
 
-            let has_cached_defaults = model_cache
+            let probed = model_cache
                 .lock()
                 .expect("model_cache lock poisoned")
-                .default_model
+                .probed_options(&cwd)
                 .is_some();
             if !raw_sessions.is_empty() {
                 if initialize
@@ -514,7 +531,7 @@ impl Harness for AcpHarness {
                     if let Ok(Ok(options_response)) = timeout(
                         REQUEST_TIMEOUT,
                         connection
-                            .send_request(SessionOptionsRequest::new(cwd))
+                            .send_request(SessionOptionsRequest::new(cwd.clone()))
                             .block_task(),
                     )
                     .await
@@ -523,13 +540,13 @@ impl Harness for AcpHarness {
                         model_cache
                             .lock()
                             .expect("model_cache lock poisoned")
-                            .record_defaults(&options);
+                            .record_probe(&cwd, &options);
                     }
-                } else if !has_cached_defaults
+                } else if !probed
                     && let Ok(Ok(new_response)) = timeout(
                         REQUEST_TIMEOUT,
                         connection
-                            .send_request(NewSessionRequest::new(cwd))
+                            .send_request(NewSessionRequest::new(cwd.clone()))
                             .block_task(),
                     )
                     .await
@@ -538,7 +555,7 @@ impl Harness for AcpHarness {
                         model_cache
                             .lock()
                             .expect("model_cache lock poisoned")
-                            .record_defaults(&options);
+                            .record_probe(&cwd, &options);
                     }
                     close_session_if_supported(&connection, &initialize, new_response.session_id)
                         .await;
@@ -577,6 +594,16 @@ impl Harness for AcpHarness {
 
     async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog> {
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        let probed = self
+            .model_cache
+            .lock()
+            .expect("model_cache lock poisoned")
+            .probed_options(&cwd)
+            .map(|options| options.to_vec());
+        if let Some(options) = probed {
+            return Ok(catalog_from_config_options(&options));
+        }
+
         let display_name = self.display_name;
         let model_cache = Arc::clone(&self.model_cache);
 
@@ -589,7 +616,7 @@ impl Harness for AcpHarness {
             {
                 send_request(
                     &connection,
-                    SessionOptionsRequest::new(cwd),
+                    SessionOptionsRequest::new(cwd.clone()),
                     || format!("{display_name} session options timed out"),
                     || format!("could not fetch {display_name} session options"),
                 )
@@ -599,7 +626,7 @@ impl Harness for AcpHarness {
             } else {
                 let response = send_request(
                     &connection,
-                    NewSessionRequest::new(cwd),
+                    NewSessionRequest::new(cwd.clone()),
                     || format!("{display_name} model discovery timed out"),
                     || format!("could not query {display_name} models"),
                 )
@@ -612,7 +639,7 @@ impl Harness for AcpHarness {
             model_cache
                 .lock()
                 .expect("model_cache lock poisoned")
-                .record_defaults(&config_options);
+                .record_probe(&cwd, &config_options);
 
             Ok(catalog_from_config_options(&config_options))
         })
@@ -1656,6 +1683,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reuses_the_session_probe_across_thread_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            supports_options: false,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+
+        for _ in 0..2 {
+            let threads = harness.list_threads(dir.path()).await.unwrap();
+            assert_eq!(threads[0].model, "Model A");
+            assert_eq!(threads[0].reasoning_effort, "low");
+        }
+
+        assert_eq!(
+            state.open_sessions.lock().unwrap().as_slice(),
+            &["sess-new"]
+        );
+        assert_eq!(
+            state.closed_sessions.lock().unwrap().as_slice(),
+            &["sess-new"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_reuses_the_thread_listing_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            supports_options: false,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+
+        harness.list_threads(dir.path()).await.unwrap();
+        let catalog = harness.list_models(dir.path()).await.unwrap();
+
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.default_settings.model.as_deref(), Some("model-a"));
+        assert_eq!(
+            state.open_sessions.lock().unwrap().as_slice(),
+            &["sess-new"]
+        );
+        assert_eq!(
+            state.closed_sessions.lock().unwrap().as_slice(),
+            &["sess-new"]
+        );
+    }
+
+    #[tokio::test]
+    async fn probes_again_for_another_working_directory() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            supports_options: false,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+
+        harness.list_threads(first_dir.path()).await.unwrap();
+        harness.list_threads(second_dir.path()).await.unwrap();
+
+        assert_eq!(
+            state.open_sessions.lock().unwrap().as_slice(),
+            &["sess-new", "sess-new"]
+        );
+        assert_eq!(
+            state.closed_sessions.lock().unwrap().as_slice(),
+            &["sess-new", "sess-new"]
+        );
     }
 
     #[tokio::test]
