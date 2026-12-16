@@ -1165,14 +1165,17 @@ fn harness_footer(
 ) -> String {
     let model = model_display_name
         .or(model_settings.model.as_deref())
-        .or_else(|| thread.map(|thread| thread.model.as_str()))
-        .unwrap_or("unknown");
+        .or_else(|| thread.and_then(|thread| thread.model.as_deref()));
     let reasoning_effort = model_settings
         .reasoning_effort
         .as_deref()
-        .or_else(|| thread.map(|thread| thread.reasoning_effort.as_str()))
-        .unwrap_or("default");
-    format!("{model} {reasoning_effort}")
+        .or_else(|| thread.and_then(|thread| thread.reasoning_effort.as_deref()));
+    match (model, reasoning_effort) {
+        (Some(model), Some(effort)) => format!("{model} {effort}"),
+        (Some(model), None) => model.to_owned(),
+        (None, Some(effort)) => effort.to_owned(),
+        (None, None) => "Default".to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -1660,8 +1663,8 @@ mod tests {
             name: Some("New thread".to_owned()),
             preview: String::new(),
             working_dir: None,
-            model: "gpt-6.1-sol".to_owned(),
-            reasoning_effort: "xhigh".to_owned(),
+            model: Some("gpt-6.1-sol".to_owned()),
+            reasoning_effort: Some("xhigh".to_owned()),
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
@@ -2264,8 +2267,8 @@ mod tests {
             .as_mut()
             .unwrap();
         thread.working_dir = Some(thread_working_dir.clone());
-        thread.model = "gpt-6.1-sol".to_owned();
-        thread.reasoning_effort = "xhigh".to_owned();
+        thread.model = Some("gpt-6.1-sol".to_owned());
+        thread.reasoning_effort = Some("xhigh".to_owned());
         let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
@@ -2690,7 +2693,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submitting_during_an_active_run_keeps_the_draft_and_scroll_position() {
+    async fn submitting_during_an_active_run_steers_it_and_clears_the_composer() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         assert!(
@@ -2702,11 +2705,23 @@ mod tests {
                 .is_some()
         );
         ui.conversation.input.insert_str("next prompt");
-        ui.conversation.history_scroll = 5;
 
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-        assert_eq!(ui.conversation.input.lines(), &["next prompt"]);
-        assert_eq!(ui.conversation.history_scroll, 5);
+
+        assert!(
+            ui.conversation
+                .input
+                .lines()
+                .iter()
+                .all(|line| line.is_empty())
+        );
+        let session = ui
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open");
+        assert_eq!(session.pending_steers.len(), 1);
+        assert_eq!(session.pending_steers[0].text, "next prompt");
         assert_eq!(&*harness.started_prompts.lock().unwrap(), &["first"]);
     }
 
@@ -2725,8 +2740,8 @@ mod tests {
             ));
         }
         let backend = tokio::spawn(async move {
-            let Some(SessionCommand::Steer(request)) = commands.recv().await else {
-                panic!("expected Steer command");
+            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
+                panic!("expected FollowUp command");
             };
             assert_eq!(request.text, "please check this");
             request.id
@@ -2768,9 +2783,10 @@ mod tests {
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
         apply_run_event(
             &mut ui,
-            RunEvent::SteerAccepted {
+            RunEvent::FollowUpAccepted {
                 id,
                 text: "please check this".to_owned(),
+                delivery: t2code_harness::FollowUpDelivery::Steer,
             },
         );
         assert_eq!(
@@ -2794,6 +2810,35 @@ mod tests {
         assert!(harness.started_prompts.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn fork_command_reports_when_the_harness_cannot_fork() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.app
+            .apply_harness_capabilities(vec![t2code_app::threads::HarnessCapabilitiesResult {
+                harness_id: t2code_harness::HarnessId::from("test"),
+                result: Ok(t2code_harness::HarnessCapabilities {
+                    fork_thread: false,
+                    ..t2code_harness::HarnessCapabilities::assumed()
+                }),
+            }]);
+        ui.conversation.input.insert_str("/fork");
+
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+
+        let toast = ui.toasts.items().first().expect("error toast is shown");
+        assert_eq!(toast.kind, crate::toast::ToastKind::Error);
+        assert!(toast.message.contains("does not support forking"));
+        assert!(harness.session_forks.lock().unwrap().is_empty());
+        assert!(
+            ui.conversation
+                .input
+                .lines()
+                .iter()
+                .all(|line| line.is_empty())
+        );
+    }
+
     #[test]
     fn rejected_steer_stays_visible_above_the_composer() {
         let mut ui = conversation_ui();
@@ -2810,7 +2855,7 @@ mod tests {
 
         apply_run_event(
             &mut ui,
-            RunEvent::SteerRejected {
+            RunEvent::FollowUpRejected {
                 id: "steer-1".to_owned(),
                 error: HarnessError::Other("turn already completed".to_owned()),
             },
@@ -2851,7 +2896,7 @@ mod tests {
 
         apply_run_event(
             &mut ui,
-            RunEvent::SteerRejected {
+            RunEvent::FollowUpRejected {
                 id: "steer-1".to_owned(),
                 error: HarnessError::Other("turn already completed".to_owned()),
             },

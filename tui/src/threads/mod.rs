@@ -648,8 +648,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             })
             .collect();
 
@@ -1060,6 +1060,48 @@ mod tests {
             &*harness.archived_threads.lock().unwrap(),
             &[(std::env::temp_dir(), thread_id)]
         );
+    }
+
+    #[tokio::test]
+    async fn archiving_is_offered_only_when_the_harness_reports_it() {
+        let mut unsupported = TestHarness {
+            capabilities: Some(t2code_harness::HarnessCapabilities {
+                archive_thread: false,
+                ..t2code_harness::HarnessCapabilities::assumed()
+            }),
+            ..TestHarness::default()
+        };
+        unsupported.listed_threads = Some(vec![test_thread()]);
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.refresh_threads(&unsupported).await;
+
+        assert!(
+            ui.thread_action_for_event(&key(KeyCode::Char('a')))
+                .is_none()
+        );
+        assert!(ui.threads.pending_archive.is_none());
+        dispatch(&mut ui, key(KeyCode::Char('a')), &unsupported).await;
+        assert!(ui.threads.pending_archive.is_none());
+
+        let supported = TestHarness {
+            listed_threads: Some(vec![test_thread()]),
+            ..TestHarness::default()
+        };
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.refresh_threads(&supported).await;
+
+        assert!(matches!(
+            ui.thread_action_for_event(&key(KeyCode::Char('a'))),
+            Some(ThreadAction::RequestArchive(_))
+        ));
     }
 
     #[tokio::test]
@@ -1625,8 +1667,8 @@ mod tests {
                 name: Some("First one".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             HarnessThread {
                 id: "second".to_owned(),
@@ -1635,8 +1677,8 @@ mod tests {
                 name: Some("Second directory".to_owned()),
                 preview: String::new(),
                 working_dir: Some(second_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             HarnessThread {
                 id: "first-2".to_owned(),
@@ -1645,8 +1687,8 @@ mod tests {
                 name: Some("First two".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
         ];
         threads_mut(&mut ui.app).items.swap(0, 1);
@@ -1689,8 +1731,8 @@ mod tests {
             name: Some("Test thread".to_owned()),
             preview: String::new(),
             working_dir: Some(directory),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         });
 
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
@@ -1718,8 +1760,8 @@ mod tests {
             name: Some("I traced Ghostty. named".to_owned()),
             preview: String::new(),
             working_dir: Some(std::path::PathBuf::from("x")),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(13, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();

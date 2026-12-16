@@ -17,8 +17,9 @@ A PR should contain:
 
 # Naming
 
-- A steer is a message injected into a turn that is already running. Backends report it through `RunEvent::SteerAccepted` or `RunEvent::SteerRejected`.
-- Do not call steering a follow-up, and do not call it an interrupt. Cancelling a turn is what interrupts it.
+- A follow-up is a message sent to a session whose turn is already running. It is delivered by queueing it after the turn or by steering it into the turn.
+- A steer is a follow-up injected into the turn that is already running. Backends report follow-ups through `RunEvent::FollowUpAccepted` or `RunEvent::FollowUpRejected`.
+- Do not call cancelling a turn steering, and do not call it an interrupt. Cancelling a turn is what interrupts it.
 
 # TUI design
 

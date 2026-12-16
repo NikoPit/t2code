@@ -27,8 +27,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
     AgentStatus, ApprovalRequest, ElicitationAction, ElicitationMode, ElicitationRequest,
-    ElicitationResponse, HarnessError, ModelSettings, PromptImage, PromptInput, RunEvent,
-    RunOutcome, SessionCommand, SessionHandle, SteerRequest,
+    ElicitationResponse, FollowUpDelivery, FollowUpRequest, HarnessError, ModelSettings,
+    PromptImage, PromptInput, RunEvent, RunOutcome, SessionCommand, SessionHandle,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -391,7 +391,7 @@ impl StartupQueue {
 async fn wait_startup_abort(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
     mut queue: Option<&mut StartupQueue>,
-    pending_steers: &mut Vec<SteerRequest>,
+    pending_follow_ups: &mut Vec<FollowUpRequest>,
     shutdown: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
 ) -> StartupAbort {
@@ -418,7 +418,7 @@ async fn wait_startup_abort(
                         let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                     }
                 }
-                Some(SessionCommand::Steer(steer_request)) => pending_steers.push(steer_request),
+                Some(SessionCommand::FollowUp(follow_up)) => pending_follow_ups.push(follow_up),
                 Some(SessionCommand::Approval(_) | SessionCommand::Elicitation(_)) => {}
                 None => return StartupAbort::Close(None),
             },
@@ -446,7 +446,7 @@ async fn drive_session(
     } = streams;
 
     let mut startup = StartupQueue::default();
-    let mut pending_steers = Vec::new();
+    let mut pending_follow_ups = Vec::new();
     let initialize = tokio::select! {
         result = initialize_connection(&connection, context.display_name, context.client_meta.clone()) => match result {
             Ok(initialize) => initialize,
@@ -458,7 +458,7 @@ async fn drive_session(
         abort = wait_startup_abort(
             &mut commands,
             Some(&mut startup),
-            &mut pending_steers,
+            &mut pending_follow_ups,
             &shutdown,
             events,
         ) => {
@@ -506,7 +506,7 @@ async fn drive_session(
         abort = wait_startup_abort(
             &mut commands,
             Some(&mut startup),
-            &mut pending_steers,
+            &mut pending_follow_ups,
             &shutdown,
             events,
         ) => {
@@ -643,7 +643,7 @@ async fn drive_session(
                     turn_active,
                     &shutdown,
                     input,
-                    std::mem::take(&mut pending_steers),
+                    std::mem::take(&mut pending_follow_ups),
                     true,
                 )
                 .await;
@@ -661,12 +661,9 @@ async fn drive_session(
                     let _ = pending.responder.respond(reply);
                 }
             }
-            Some(SessionCommand::Steer(steer_request)) => {
+            Some(SessionCommand::FollowUp(follow_up)) => {
                 let _ = events
-                    .send(RunEvent::SteerRejected {
-                        id: steer_request.id,
-                        error: HarnessError::Other("no run is currently in progress".to_owned()),
-                    })
+                    .send(reject_follow_up(context.display_name, follow_up))
                     .await;
             }
             Some(SessionCommand::CancelTurn) => {
@@ -726,7 +723,7 @@ async fn run_turn(
     turn_active: &Arc<AtomicBool>,
     shutdown: &CancellationToken,
     input: PromptInput,
-    mut pending: Vec<SteerRequest>,
+    mut pending: Vec<FollowUpRequest>,
     emit_starting: bool,
 ) -> TurnExit {
     turn_active.store(true, Ordering::Release);
@@ -822,8 +819,8 @@ async fn run_turn(
             .block_task(),
     );
 
-    let steer = |request| {
-        Box::pin(send_steering(
+    let follow_up = |request| {
+        Box::pin(send_follow_up(
             connection,
             initialize,
             session_id,
@@ -831,7 +828,7 @@ async fn run_turn(
             request,
         ))
     };
-    let mut steers: VecDeque<_> = pending.into_iter().map(steer).collect();
+    let mut follow_ups: VecDeque<_> = pending.into_iter().map(follow_up).collect();
     let mut exit = TurnExit::KeepAlive;
 
     let run_result = loop {
@@ -864,7 +861,9 @@ async fn run_turn(
                 Some(SessionCommand::Prompt { ack, .. }) => {
                     let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                 }
-                Some(SessionCommand::Steer(steer_request)) => steers.push_back(steer(steer_request)),
+                Some(SessionCommand::FollowUp(request)) => {
+                    follow_ups.push_back(follow_up(request));
+                }
                 Some(SessionCommand::Fork { ack }) => {
                     let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                 }
@@ -896,8 +895,8 @@ async fn run_turn(
             Some(completion) = elicitations.completions.recv() => {
                 elicitations.complete(completion, events).await;
             }
-            event = async { steers.front_mut().unwrap().await }, if !steers.is_empty() => {
-                steers.pop_front();
+            event = async { follow_ups.front_mut().unwrap().await }, if !follow_ups.is_empty() => {
+                follow_ups.pop_front();
                 let _ = events.send(event).await;
             }
             update = updates.recv() => {
@@ -935,7 +934,7 @@ async fn run_turn(
                     break Err(anyhow!("Run closed"));
                 }
             }
-            response = &mut prompt_future, if steers.is_empty() => {
+            response = &mut prompt_future, if follow_ups.is_empty() => {
                 // Flush any updates queued before the prompt response arrived.
                 while let Ok(update) = updates.try_recv() {
                     for event in reducer.apply_live(update) {
@@ -985,22 +984,40 @@ async fn run_turn(
     exit
 }
 
-async fn send_steering(
+/// Rejects a follow-up that arrived while no turn accepts one.
+fn reject_follow_up(display_name: &str, request: FollowUpRequest) -> RunEvent {
+    let error = match request.delivery {
+        FollowUpDelivery::Queue => {
+            HarnessError::Other(format!("{display_name} cannot queue follow-up messages"))
+        }
+        FollowUpDelivery::Steer => {
+            HarnessError::Other("no run is currently in progress".to_owned())
+        }
+    };
+    RunEvent::FollowUpRejected {
+        id: request.id,
+        error,
+    }
+}
+
+async fn send_follow_up(
     connection: &ConnectionTo<Agent>,
     initialize: &InitializeResponse,
     session_id: &SessionId,
     display_name: &str,
-    request: SteerRequest,
+    request: FollowUpRequest,
 ) -> RunEvent {
-    let SteerRequest { id, text, images } = request;
+    let FollowUpRequest {
+        id,
+        text,
+        images,
+        delivery,
+    } = request;
     let result: Result<()> = async {
-        let supported = initialize
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.get("steering"))
-            .and_then(|steering| steering.get("supported"))
-            .and_then(serde_json::Value::as_bool);
-        if supported != Some(true) {
+        if delivery == FollowUpDelivery::Queue {
+            bail!("{display_name} cannot queue follow-up messages");
+        }
+        if !crate::supports_steering(initialize.meta.as_ref()) {
             bail!("{display_name} does not support steering");
         }
         let blocks = build_prompt_blocks(
@@ -1033,8 +1050,8 @@ async fn send_steering(
     }
     .await;
     match result {
-        Ok(()) => RunEvent::SteerAccepted { id, text },
-        Err(error) => RunEvent::SteerRejected {
+        Ok(()) => RunEvent::FollowUpAccepted { id, text, delivery },
+        Err(error) => RunEvent::FollowUpRejected {
             id,
             error: error::normalize(error),
         },

@@ -350,6 +350,23 @@ impl Tui {
         }
     }
 
+    /// Whether the focused thread's harness reported that it forks threads. A harness that never
+    /// described itself is assumed to fork them.
+    fn can_fork_focused_thread(&self) -> bool {
+        let harness_id = self
+            .app
+            .conversation()
+            .focused_session()
+            .and_then(|session| session.current_thread.as_ref())
+            .map(|thread| thread.harness_id.clone());
+        harness_id.is_none_or(|harness_id| {
+            self.app
+                .threads()
+                .capabilities(&harness_id)
+                .is_none_or(|capabilities| capabilities.fork_thread)
+        })
+    }
+
     fn handle_prompt_history_key(&mut self, key: KeyEvent) -> bool {
         if !key.modifiers.is_empty() {
             return false;
@@ -503,6 +520,12 @@ impl Tui {
         if let Some(command) = super::commands::parse(&prompt) {
             match command {
                 super::commands::Command::Fork => {
+                    if !self.can_fork_focused_thread() {
+                        self.conversation.clear_prompt();
+                        self.toasts
+                            .error("This harness does not support forking threads".to_owned());
+                        return;
+                    }
                     match self.app.fork_focused_thread(harnesses).await {
                         Ok(()) => self.open_conversation(),
                         Err(error) => self.toasts.error(format!("{error:#}")),
@@ -519,8 +542,8 @@ impl Tui {
                         .filter(|id| !id.is_empty())
                         .unwrap_or_else(|| self.default_harness_id());
                     let current_model = current_thread
-                        .map(|thread| thread.model.clone())
-                        .filter(|model| !model.is_empty() && model != "unknown");
+                        .and_then(|thread| thread.model.clone())
+                        .filter(|model| !model.is_empty());
                     self.threads.models.open(
                         Some(&harness_id),
                         self.app.focused_model_settings(),

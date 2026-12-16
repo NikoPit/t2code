@@ -1,15 +1,27 @@
-use std::{cmp::Reverse, collections::HashSet, future::Future, path::PathBuf, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    future::Future,
+    path::PathBuf,
+    time::Duration,
+};
 
 use crate::conversation::ThreadSession;
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
-use t2code_harness::{HarnessError, HarnessId, HarnessSet, HarnessThread};
+use t2code_harness::{HarnessCapabilities, HarnessError, HarnessId, HarnessSet, HarnessThread};
 
 /// Result of listing threads for a single harness.
 pub struct HarnessThreadListResult {
     pub harness_id: HarnessId,
     pub display_name: String,
     pub result: Result<Vec<HarnessThread>>,
+}
+
+/// Result of describing what a single harness supports.
+pub struct HarnessCapabilitiesResult {
+    pub harness_id: HarnessId,
+    pub result: Result<HarnessCapabilities>,
 }
 
 /// Result of reconciling per-harness thread listings with existing threads.
@@ -46,6 +58,7 @@ pub struct Threads {
     /// Newest activity first. The UI groups threads by source directory.
     pub items: Vec<HarnessThread>,
     pub active_operation: Option<ThreadOperation>,
+    capabilities: HashMap<HarnessId, HarnessCapabilities>,
 }
 
 impl Threads {
@@ -55,6 +68,11 @@ impl Threads {
 
     pub fn active_operation(&self) -> Option<&ThreadOperation> {
         self.active_operation.as_ref()
+    }
+
+    /// What `harness_id` reported about itself, when it reported during a refresh.
+    pub fn capabilities(&self, harness_id: &HarnessId) -> Option<HarnessCapabilities> {
+        self.capabilities.get(harness_id).copied()
     }
 }
 
@@ -134,7 +152,49 @@ pub async fn list_harness_threads(
     .await
 }
 
+/// Describes the capabilities of every harness in `harnesses` concurrently, with an optional
+/// per-harness timeout.
+pub async fn list_harness_capabilities(
+    working_dir: PathBuf,
+    harnesses: &(impl HarnessSet + ?Sized),
+    timeout: Option<Duration>,
+) -> Vec<HarnessCapabilitiesResult> {
+    join_all(harnesses.harnesses().into_iter().map(|harness| {
+        let working_dir = working_dir.clone();
+        async move {
+            let harness_id = HarnessId::from(harness.id());
+            let result = match timeout {
+                Some(duration) => {
+                    tokio::time::timeout(duration, harness.capabilities(&working_dir))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!(
+                                "capability listing timed out after {} seconds",
+                                duration.as_secs()
+                            ))
+                        })
+                }
+                None => harness.capabilities(&working_dir).await,
+            };
+            HarnessCapabilitiesResult { harness_id, result }
+        }
+    }))
+    .await
+}
+
 impl crate::App {
+    /// Records what each harness reported about itself, keeping earlier reports for harnesses that
+    /// could not describe themselves.
+    pub fn apply_harness_capabilities(&mut self, results: Vec<HarnessCapabilitiesResult>) {
+        for entry in results {
+            if let Ok(capabilities) = entry.result {
+                self.threads
+                    .capabilities
+                    .insert(entry.harness_id, capabilities);
+            }
+        }
+    }
+
     /// Records the loading operation before a caller starts listing threads.
     pub fn mark_threads_loading(&mut self) {
         self.threads.active_operation = Some(ThreadOperation::Loading);
@@ -157,7 +217,11 @@ impl crate::App {
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> ThreadRefreshOutcome {
         self.mark_threads_loading();
-        let results = list_harness_threads(self.working_dir.clone(), harnesses, None).await;
+        let (results, capabilities) = tokio::join!(
+            list_harness_threads(self.working_dir.clone(), harnesses, None),
+            list_harness_capabilities(self.working_dir.clone(), harnesses, None)
+        );
+        self.apply_harness_capabilities(capabilities);
         self.apply_thread_refresh_results(results)
     }
 
@@ -261,10 +325,10 @@ impl crate::App {
                 if thread.preview.trim().is_empty() {
                     thread.preview.clone_from(&current.preview);
                 }
-                if thread.model == "unknown" && current.model != "unknown" {
+                if thread.model.is_none() {
                     thread.model.clone_from(&current.model);
                 }
-                if thread.reasoning_effort == "default" && current.reasoning_effort != "default" {
+                if thread.reasoning_effort.is_none() {
                     thread
                         .reasoning_effort
                         .clone_from(&current.reasoning_effort);
@@ -540,6 +604,7 @@ mod tests {
     use anyhow::Result;
     use async_trait::async_trait;
     use std::path::Path;
+    use t2code_harness::HarnessCapabilities;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use t2code_harness::{Harness, SessionHandle, ThreadMessage};
 
@@ -619,8 +684,8 @@ mod tests {
             name: None,
             preview: String::new(),
             working_dir: Some(PathBuf::from(working_dir)),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         }
     }
 
@@ -900,8 +965,8 @@ mod tests {
     fn thread_refresh_preserves_known_model_and_reasoning_effort() {
         let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         let mut known = thread("thread-1", "workspace");
-        known.model = "GPT-5".to_owned();
-        known.reasoning_effort = "high".to_owned();
+        known.model = Some("GPT-5".to_owned());
+        known.reasoning_effort = Some("high".to_owned());
         app.open_created_thread(known.clone());
 
         let mut refreshed = thread("thread-1", "workspace");
@@ -919,10 +984,83 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(current.name.as_deref(), Some("Saved title"));
-        assert_eq!(current.model, "GPT-5");
-        assert_eq!(current.reasoning_effort, "high");
-        assert_eq!(app.threads.items[0].model, "GPT-5");
-        assert_eq!(app.threads.items[0].reasoning_effort, "high");
+        assert_eq!(current.model.as_deref(), Some("GPT-5"));
+        assert_eq!(current.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(app.threads.items[0].model.as_deref(), Some("GPT-5"));
+        assert_eq!(
+            app.threads.items[0].reasoning_effort.as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn thread_refresh_replaces_reported_models_and_keeps_unreported_ones() {
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        let mut known = thread("thread-1", "workspace");
+        known.model = Some("GPT-5".to_owned());
+        known.reasoning_effort = Some("high".to_owned());
+        app.open_created_thread(known);
+
+        let mut listed = thread("thread-1", "workspace");
+        listed.model = Some("GPT-5 Mini".to_owned());
+        listed.reasoning_effort = Some("low".to_owned());
+        assert!(
+            app.apply_thread_refresh_results(test_refresh_result(Ok(vec![listed])))
+                .updated
+        );
+        let current = app
+            .conversation
+            .focused_session()
+            .and_then(|session| session.current_thread.clone())
+            .expect("thread is open");
+        assert_eq!(current.model.as_deref(), Some("GPT-5 Mini"));
+        assert_eq!(current.reasoning_effort.as_deref(), Some("low"));
+
+        assert!(
+            app.apply_thread_refresh_results(test_refresh_result(Ok(vec![thread(
+                "thread-1",
+                "workspace"
+            )])))
+            .updated
+        );
+        let current = app
+            .conversation
+            .focused_session()
+            .and_then(|session| session.current_thread.clone())
+            .expect("thread is open");
+        assert_eq!(current.model.as_deref(), Some("GPT-5 Mini"));
+        assert_eq!(current.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(app.threads.items[0].model.as_deref(), Some("GPT-5 Mini"));
+        assert_eq!(
+            app.threads.items[0].reasoning_effort.as_deref(),
+            Some("low")
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_records_the_capabilities_each_harness_reports() {
+        let harness = TestHarness {
+            capabilities: Some(HarnessCapabilities {
+                archive_thread: false,
+                ..HarnessCapabilities::assumed()
+            }),
+            ..TestHarness::default()
+        };
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+
+        assert!(app.refresh_threads(&harness).await.updated);
+
+        let capabilities = app
+            .threads()
+            .capabilities(&HarnessId::from("test"))
+            .expect("the harness reported its capabilities");
+        assert!(!capabilities.archive_thread);
+        assert!(capabilities.fork_thread);
+        assert!(
+            app.threads()
+                .capabilities(&HarnessId::from("other"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -1190,8 +1328,8 @@ mod tests {
                 name: Some("Codex thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
-                model: "gpt-5".to_owned(),
-                reasoning_effort: "high".to_owned(),
+                model: Some("gpt-5".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
             }]),
             created_thread: Some(HarnessThread {
                 id: "codex-new".to_owned(),
@@ -1200,8 +1338,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
-                model: "gpt-5".to_owned(),
-                reasoning_effort: "high".to_owned(),
+                model: Some("gpt-5".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
             }),
             ..TestHarness::default()
         });
@@ -1215,8 +1353,8 @@ mod tests {
                 name: Some("Antigravity thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
-                model: "gemini-3".to_owned(),
-                reasoning_effort: "medium".to_owned(),
+                model: Some("gemini-3".to_owned()),
+                reasoning_effort: Some("medium".to_owned()),
             }]),
             created_thread: Some(HarnessThread {
                 id: "agy-new".to_owned(),
@@ -1225,8 +1363,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
-                model: "gemini-3".to_owned(),
-                reasoning_effort: "medium".to_owned(),
+                model: Some("gemini-3".to_owned()),
+                reasoning_effort: Some("medium".to_owned()),
             }),
             ..TestHarness::default()
         });

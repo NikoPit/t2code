@@ -302,8 +302,8 @@ mod tests {
     use crate::App;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use t2code_harness::{
-        ActivityStatus, AgentStatus, ApprovalRequest, HarnessError, PromptImage, RunOutcome,
-        SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
+        ActivityStatus, AgentStatus, ApprovalRequest, FollowUpDelivery, HarnessError, PromptImage,
+        RunOutcome, SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -398,8 +398,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: None,
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             LoadedThread {
                 messages: vec![ThreadMessage {
@@ -563,9 +563,10 @@ mod tests {
             data: b"image".to_vec().into(),
         };
         let backend = tokio::spawn(async move {
-            let Some(SessionCommand::Steer(request)) = commands.recv().await else {
-                panic!("expected Steer command");
+            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
+                panic!("expected FollowUp command");
             };
+            assert_eq!(request.delivery, FollowUpDelivery::Steer);
             assert_eq!(request.text, "check this result");
             assert_eq!(request.images.len(), 1);
             request.id
@@ -601,9 +602,10 @@ mod tests {
             "check this result"
         );
         let id = backend.await.unwrap();
-        app.apply_run_event(RunEvent::SteerAccepted {
+        app.apply_run_event(RunEvent::FollowUpAccepted {
             id,
             text: "check this result".to_owned(),
+            delivery: FollowUpDelivery::Steer,
         });
         assert_eq!(
             app.conversation
@@ -668,8 +670,8 @@ mod tests {
             ));
         }
         let backend = tokio::spawn(async move {
-            let Some(SessionCommand::Steer(request)) = commands.recv().await else {
-                panic!("expected Steer command");
+            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
+                panic!("expected FollowUp command");
             };
             request.id
         });
@@ -689,7 +691,7 @@ mod tests {
                 .len(),
             1
         );
-        app.apply_run_event(RunEvent::SteerRejected {
+        app.apply_run_event(RunEvent::FollowUpRejected {
             id,
             error: HarnessError::Other("turn already completed".to_owned()),
         });
@@ -847,8 +849,8 @@ mod tests {
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation
@@ -950,8 +952,8 @@ mod tests {
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation
@@ -1042,7 +1044,7 @@ mod tests {
                 error: None,
             });
         app.apply_run_event(RunEvent::Status(AgentStatus::Working));
-        app.apply_run_event(RunEvent::SteerRejected {
+        app.apply_run_event(RunEvent::FollowUpRejected {
             id: "steer-1".to_owned(),
             error: HarnessError::Timeout,
         });
@@ -1207,11 +1209,12 @@ mod tests {
                 .unwrap(),
             PromptSubmission::Sent { .. }
         ));
-        assert!(
+        assert!(matches!(
             app.submit_prompt("second".to_owned(), Vec::new(), &harness)
                 .await
-                .is_err()
-        );
+                .unwrap(),
+            PromptSubmission::Steered { .. }
+        ));
         assert_eq!(
             app.conversation
                 .focused_session()

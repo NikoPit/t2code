@@ -38,8 +38,9 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness, HarnessError,
-    HarnessId, HarnessThread, LoadedThread, ModelCatalog, ModelSettings, SessionHandle,
+    ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, FollowUpSupport, Harness,
+    HarnessCapabilities, HarnessError, HarnessId, HarnessThread, LoadedThread, ModelCatalog,
+    ModelSettings, SessionHandle,
 };
 use tokio::time::timeout;
 
@@ -61,7 +62,7 @@ pub(crate) struct ModelMetadataCache {
     default_model: Option<String>,
     default_reasoning_effort: Option<String>,
     display_names: HashMap<String, String>,
-    by_session: HashMap<String, (String, String)>,
+    by_session: HashMap<String, (Option<String>, Option<String>)>,
 }
 
 impl ModelMetadataCache {
@@ -71,10 +72,10 @@ impl ModelMetadataCache {
     ) {
         self.display_names.extend(model_display_names(options));
         let (model, effort) = active_thread_model_info(options, &ModelSettings::default());
-        if model != "unknown" {
+        if let Some(model) = model {
             self.default_model = Some(model);
         }
-        if effort != "default" {
+        if let Some(effort) = effort {
             self.default_reasoning_effort = Some(effort);
         }
     }
@@ -84,10 +85,10 @@ impl ModelMetadataCache {
         session_id: &str,
         options: &[agent_client_protocol::v1::schema::SessionConfigOption],
         fallback: &ModelSettings,
-    ) -> (String, String) {
+    ) -> (Option<String>, Option<String>) {
         self.display_names.extend(model_display_names(options));
         let (model, effort) = active_thread_model_info(options, fallback);
-        if model != "unknown" || effort != "default" {
+        if model.is_some() || effort.is_some() {
             self.by_session
                 .insert(session_id.to_owned(), (model.clone(), effort.clone()));
         }
@@ -98,26 +99,32 @@ impl ModelMetadataCache {
         &self,
         session_id: &str,
         meta: Option<&agent_client_protocol::v1::schema::Meta>,
-    ) -> (String, String) {
+    ) -> (Option<String>, Option<String>) {
         let (meta_model, meta_effort) = meta_model_info(meta, &self.display_names);
         let cached = self.by_session.get(session_id);
         let model = meta_model
-            .or_else(|| {
-                cached
-                    .map(|(model, _)| model.clone())
-                    .filter(|model| model != "unknown")
-            })
-            .or_else(|| self.default_model.clone())
-            .unwrap_or_else(|| "unknown".to_owned());
+            .or_else(|| cached.and_then(|(model, _)| model.clone()))
+            .or_else(|| self.default_model.clone());
         let reasoning_effort = meta_effort
-            .or_else(|| {
-                cached
-                    .map(|(_, effort)| effort.clone())
-                    .filter(|effort| effort != "default")
-            })
-            .or_else(|| self.default_reasoning_effort.clone())
-            .unwrap_or_else(|| "default".to_owned());
+            .or_else(|| cached.and_then(|(_, effort)| effort.clone()))
+            .or_else(|| self.default_reasoning_effort.clone());
         (model, reasoning_effort)
+    }
+}
+
+/// Capabilities negotiated with an agent, keyed by the working directory they were probed for.
+#[derive(Default)]
+pub(crate) struct CapabilitiesCache {
+    by_working_dir: HashMap<PathBuf, HarnessCapabilities>,
+}
+
+impl CapabilitiesCache {
+    fn get(&self, working_dir: &Path) -> Option<HarnessCapabilities> {
+        self.by_working_dir.get(working_dir).copied()
+    }
+
+    fn record(&mut self, working_dir: PathBuf, capabilities: HarnessCapabilities) {
+        self.by_working_dir.insert(working_dir, capabilities);
     }
 }
 
@@ -150,6 +157,7 @@ pub struct AcpHarness {
     client_meta: Option<Meta>,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
+    capabilities_cache: Arc<Mutex<CapabilitiesCache>>,
     next_run_id: Arc<AtomicU64>,
     #[cfg(test)]
     test_transport: Option<TestTransportFactory>,
@@ -191,6 +199,7 @@ impl AcpHarness {
             client_meta: None,
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
+            capabilities_cache: Arc::new(Mutex::new(CapabilitiesCache::default())),
             next_run_id: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             test_transport: None,
@@ -373,6 +382,28 @@ impl AcpHarness {
     }
 }
 
+pub(crate) fn supports_steering(meta: Option<&Meta>) -> bool {
+    meta.and_then(|meta| meta.get("steering"))
+        .and_then(|steering| steering.get("supported"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+fn capabilities_from_initialize(initialize: &InitializeResponse) -> HarnessCapabilities {
+    let session = &initialize.agent_capabilities.session_capabilities;
+    HarnessCapabilities {
+        list_threads: session.list.is_some(),
+        archive_thread: session.archive.is_some()
+            || supports_air_session_archive(initialize.meta.as_ref()),
+        fork_thread: session.fork.is_some(),
+        follow_up: if supports_steering(initialize.meta.as_ref()) {
+            FollowUpSupport::Steer
+        } else {
+            FollowUpSupport::None
+        },
+    }
+}
+
 fn supports_air_session_archive(meta: Option<&Meta>) -> bool {
     meta.and_then(|meta| meta.get("jetbrains"))
         .and_then(|jetbrains| jetbrains.get("air"))
@@ -445,6 +476,31 @@ impl Harness for AcpHarness {
             return true;
         }
         is_command_installed(self.config.command())
+    }
+
+    async fn capabilities(&self, working_dir: &Path) -> Result<HarnessCapabilities> {
+        let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
+        if let Some(capabilities) = self
+            .capabilities_cache
+            .lock()
+            .expect("capabilities_cache lock poisoned")
+            .get(&cwd)
+        {
+            return Ok(capabilities);
+        }
+
+        let capabilities = self
+            .with_connection(move |_connection, initialize| async move {
+                Ok(capabilities_from_initialize(&initialize))
+            })
+            .await
+            .map_err(error::normalize)?;
+
+        self.capabilities_cache
+            .lock()
+            .expect("capabilities_cache lock poisoned")
+            .record(cwd, capabilities);
+        Ok(capabilities)
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
@@ -895,7 +951,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use t2code_harness::{
         ActivityStatus, AgentActivityKind, AgentStatus, ApprovalDecision, FileChangeKind,
-        HarnessError, PromptInput, RunEvent, RunOutcome, ThreadMessageContent,
+        FollowUpDelivery, HarnessError, PromptInput, RunEvent, RunOutcome, ThreadMessageContent,
     };
 
     fn sample_config_options(model: &str, effort: &str) -> Vec<SessionConfigOption> {
@@ -1603,12 +1659,12 @@ mod tests {
         );
         assert_eq!(threads[1].updated_at, None);
         assert_eq!(threads[0].working_dir, Some(PathBuf::from("/work/alpha")));
-        assert_eq!(threads[0].model, "Model A");
-        assert_eq!(threads[0].reasoning_effort, "low");
+        assert_eq!(threads[0].model.as_deref(), Some("Model A"));
+        assert_eq!(threads[0].reasoning_effort.as_deref(), Some("low"));
         assert_eq!(threads[1].id, "sess-2");
         assert_eq!(threads[1].name, None);
-        assert_eq!(threads[1].model, "Model A");
-        assert_eq!(threads[1].reasoning_effort, "low");
+        assert_eq!(threads[1].model.as_deref(), Some("Model A"));
+        assert_eq!(threads[1].reasoning_effort.as_deref(), Some("low"));
 
         let no_options = MockAgentState {
             supports_options: false,
@@ -1616,8 +1672,8 @@ mod tests {
         }
         .harness();
         let fallback_threads = no_options.list_threads(dir.path()).await.unwrap();
-        assert_eq!(fallback_threads[0].model, "Model A");
-        assert_eq!(fallback_threads[0].reasoning_effort, "low");
+        assert_eq!(fallback_threads[0].model.as_deref(), Some("Model A"));
+        assert_eq!(fallback_threads[0].reasoning_effort.as_deref(), Some("low"));
 
         let repeated = MockAgentState {
             repeat_list_cursor: true,
@@ -1675,8 +1731,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(thread.id, "sess-new");
-        assert_eq!(thread.model, "Model B");
-        assert_eq!(thread.reasoning_effort, "high");
+        assert_eq!(thread.model.as_deref(), Some("Model B"));
+        assert_eq!(thread.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(thread.working_dir.as_deref(), Some(dir.path()));
         assert_eq!(
             *state.set_config_calls.lock().unwrap(),
@@ -1900,24 +1956,26 @@ mod tests {
                     match event {
                         RunEvent::AssistantTextDelta { .. } => {
                             handle
-                                .steer(
+                                .follow_up(
                                     "fu".into(),
                                     "Look".into(),
                                     vec![t2code_harness::PromptImage {
                                         mime_type: "image/png".into(),
                                         data: b"png".to_vec().into(),
                                     }],
+                                    FollowUpDelivery::Steer,
                                 )
                                 .unwrap();
                         }
-                        RunEvent::SteerAccepted { id, text } => {
+                        RunEvent::FollowUpAccepted { id, text, delivery } => {
                             assert_eq!(outcome, Some("injected"));
                             assert_eq!(id, "fu");
                             assert_eq!(text, "Look");
+                            assert_eq!(delivery, FollowUpDelivery::Steer);
                             confirmed = true;
                             handle.cancel_turn();
                         }
-                        RunEvent::SteerRejected { id, error } => {
+                        RunEvent::FollowUpRejected { id, error } => {
                             assert_ne!(outcome, Some("injected"), "{error}");
                             assert_eq!(id, "fu");
                             confirmed = true;
@@ -1977,7 +2035,12 @@ mod tests {
         .await;
 
         handle
-            .steer("fu-1".to_owned(), "One more thing".to_owned(), Vec::new())
+            .follow_up(
+                "fu-1".to_owned(),
+                "One more thing".to_owned(),
+                Vec::new(),
+                FollowUpDelivery::Steer,
+            )
             .unwrap();
 
         let mut events = Vec::new();
@@ -2047,7 +2110,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            RunEvent::SteerRejected { id, error: HarnessError::Other(_) } if id == "fu-1"
+            RunEvent::FollowUpRejected { id, error: HarnessError::Other(_) } if id == "fu-1"
         )));
         assert!(matches!(
             events.last(),
@@ -2564,8 +2627,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(thread.model, "Model B");
-        assert_eq!(thread.reasoning_effort, "low");
+        assert_eq!(thread.model.as_deref(), Some("Model B"));
+        assert_eq!(thread.reasoning_effort.as_deref(), Some("low"));
         let calls = state.set_config_calls.lock().unwrap().clone();
         assert_eq!(
             calls,

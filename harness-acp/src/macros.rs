@@ -81,6 +81,16 @@ macro_rules! define_acp_harness {
                 self.inner.is_installed()
             }
 
+            async fn capabilities(
+                &self,
+                working_dir: &::std::path::Path,
+            ) -> $crate::__private::anyhow::Result<
+                $crate::__private::t2code_harness::HarnessCapabilities,
+            > {
+                $crate::__private::t2code_harness::Harness::capabilities(&self.inner, working_dir)
+                    .await
+            }
+
             async fn list_threads(
                 &self,
                 working_dir: &::std::path::Path,

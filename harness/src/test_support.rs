@@ -6,8 +6,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Harness, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog, ModelSettings,
-    ReasoningEffort, SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
+    Harness, HarnessCapabilities, HarnessId, HarnessModel, HarnessThread, LoadedThread,
+    ModelCatalog, ModelSettings, ReasoningEffort, SessionCommand, SessionHandle, ThreadMessage,
+    ThreadMessageContent,
 };
 
 #[derive(Default)]
@@ -28,6 +29,9 @@ pub struct TestHarness {
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
+    /// Capabilities this harness reports; `None` reports what a backend that does not describe
+    /// itself supports.
+    pub capabilities: Option<HarnessCapabilities>,
 }
 
 impl TestHarness {
@@ -49,8 +53,8 @@ pub fn test_thread() -> HarnessThread {
         name: Some("Test thread".to_owned()),
         preview: "First prompt".to_owned(),
         working_dir: Some(std::env::temp_dir()),
-        model: "unknown".to_owned(),
-        reasoning_effort: "default".to_owned(),
+        model: None,
+        reasoning_effort: None,
     }
 }
 
@@ -62,6 +66,10 @@ impl Harness for TestHarness {
 
     fn display_name(&self) -> &'static str {
         self.harness_display_name.unwrap_or("Test")
+    }
+
+    async fn capabilities(&self, _: &std::path::Path) -> Result<HarnessCapabilities> {
+        Ok(self.capabilities.unwrap_or(HarnessCapabilities::assumed()))
     }
 
     async fn list_threads(&self, _: &std::path::Path) -> Result<Vec<HarnessThread>> {
@@ -104,7 +112,7 @@ impl Harness for TestHarness {
                         description: format!("{effort} reasoning"),
                     })
                     .collect(),
-                default_reasoning_effort: "low".to_owned(),
+                default_reasoning_effort: Some("low".to_owned()),
             }],
             default_settings: ModelSettings {
                 model: Some("test-model".to_owned()),
@@ -211,6 +219,6 @@ impl Harness for TestHarness {
                 }
             }
         });
-        Ok(SessionHandle::new(events, cmd_tx, shutdown).with_steering(false))
+        Ok(SessionHandle::new(events, cmd_tx, shutdown))
     }
 }

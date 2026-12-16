@@ -35,7 +35,10 @@ use tokio::time::{Instant, MissedTickBehavior};
 use conversation::{
     ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
 };
-use t2code_app::{App, Config, threads::HarnessThreadListResult};
+use t2code_app::{
+    App, Config,
+    threads::{HarnessCapabilitiesResult, HarnessThreadListResult},
+};
 use t2code_harness::{HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
 
@@ -292,12 +295,13 @@ impl Tui {
             selected.id.clone_from(id);
         }
         let focused_session = self.app.conversation().focused_id() == Some(update.session_id);
-        let steer_rejected =
-            if focused_session && let Some(RunEvent::SteerRejected { error, .. }) = &update.event {
-                Some(format!("Could not steer: {error}"))
-            } else {
-                None
-            };
+        let steer_rejected = if focused_session
+            && let Some(RunEvent::FollowUpRejected { error, .. }) = &update.event
+        {
+            Some(format!("Could not steer: {error}"))
+        } else {
+            None
+        };
         let transcript_changed = focused_session
             && matches!(
                 &update.event,
@@ -306,7 +310,7 @@ impl Tui {
                         | RunEvent::AssistantMessage { .. }
                         | RunEvent::Activity { .. }
                         | RunEvent::ActivityRemoved { .. }
-                        | RunEvent::SteerAccepted { .. }
+                        | RunEvent::FollowUpAccepted { .. }
                         | RunEvent::Diagnostic(_)
                         | RunEvent::Finished(
                             t2code_harness::RunOutcome::Failed(_)
@@ -487,7 +491,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
 
 enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
-    ThreadsLoaded(Vec<HarnessThreadListResult>),
+    ThreadsLoaded((Vec<HarnessThreadListResult>, Vec<HarnessCapabilitiesResult>)),
     ModelsLoaded(Vec<HarnessCatalogResult>),
     ThreadActionFinished(threads::actions::ThreadActionOutcome),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
@@ -622,11 +626,12 @@ where
                 model_load = None;
                 ui.threads.models.apply_catalogs(results, &mut ui.app);
             }
-            RuntimeInput::ThreadsLoaded(results) => {
+            RuntimeInput::ThreadsLoaded((results, capabilities)) => {
                 let initial_load = initial_thread_load_pending;
                 initial_thread_load_pending = false;
                 thread_load = None;
                 ui.threads.refresh_requested = false;
+                ui.app.apply_harness_capabilities(capabilities);
                 ui.finish_thread_refresh(results, !initial_load);
             }
             RuntimeInput::ThreadActionFinished(outcome) => {
@@ -673,9 +678,19 @@ where
 async fn load_threads(
     working_dir: PathBuf,
     harnesses: &(impl HarnessSet + ?Sized),
-) -> Vec<HarnessThreadListResult> {
-    t2code_app::threads::list_harness_threads(working_dir, harnesses, Some(THREAD_LOAD_TIMEOUT))
-        .await
+) -> (Vec<HarnessThreadListResult>, Vec<HarnessCapabilitiesResult>) {
+    tokio::join!(
+        t2code_app::threads::list_harness_threads(
+            working_dir.clone(),
+            harnesses,
+            Some(THREAD_LOAD_TIMEOUT)
+        ),
+        t2code_app::threads::list_harness_capabilities(
+            working_dir,
+            harnesses,
+            Some(THREAD_LOAD_TIMEOUT)
+        )
+    )
 }
 
 async fn load_models(
@@ -1006,8 +1021,8 @@ mod tests {
             name: Some("First one".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir.clone()),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let second = HarnessThread {
             id: "second".to_owned(),
@@ -1016,8 +1031,8 @@ mod tests {
             name: Some("Second directory".to_owned()),
             preview: String::new(),
             working_dir: Some(second_dir.clone()),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let first_again = HarnessThread {
             id: "first-2".to_owned(),
@@ -1026,8 +1041,8 @@ mod tests {
             name: Some("First two".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let harness = TestHarness {
             listed_threads: Some(vec![first, second, first_again]),
@@ -1201,7 +1216,8 @@ mod tests {
         assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
 
         list_gate.add_permits(1);
-        ui.apply_thread_refresh_results(refresh.await);
+        let (results, _capabilities) = refresh.await;
+        ui.apply_thread_refresh_results(results);
         assert_eq!(ui.selected_thread().unwrap().id, "thread-1");
         assert_eq!(ui.app.threads().items.len(), 2);
         dispatch(&mut ui, key(KeyCode::Up), &harness).await;

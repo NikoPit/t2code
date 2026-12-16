@@ -59,7 +59,8 @@ pub struct HarnessModel {
     pub id: String,
     pub display_name: String,
     pub reasoning_efforts: Vec<ReasoningEffort>,
-    pub default_reasoning_effort: String,
+    /// Reasoning effort the model starts with, when the backend reports one.
+    pub default_reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,8 +130,10 @@ pub struct HarnessThread {
     /// First user message, matched by thread search.
     pub preview: String,
     pub working_dir: Option<PathBuf>,
-    pub model: String,
-    pub reasoning_effort: String,
+    /// Model the backend reports for this thread, when it reports one.
+    pub model: Option<String>,
+    /// Reasoning effort the backend reports for this thread, when it reports one.
+    pub reasoning_effort: Option<String>,
 }
 
 impl HarnessThread {
@@ -276,12 +279,22 @@ pub struct ApprovalResponse {
     pub decision: ApprovalDecision,
 }
 
-/// A message injected into a session's active run, steering it.
-pub struct SteerRequest {
+/// How a follow-up reaches the session it was sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowUpDelivery {
+    /// Delivered after the running turn finishes.
+    Queue,
+    /// Injected into the running turn.
+    Steer,
+}
+
+/// A message sent to a session whose turn is already running.
+pub struct FollowUpRequest {
     /// Identifies the submission for its acceptance or rejection event.
     pub id: String,
     pub text: String,
     pub images: Vec<PromptImage>,
+    pub delivery: FollowUpDelivery,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,13 +359,14 @@ pub enum RunEvent {
     ActivityRemoved {
         item_id: TranscriptMessageId,
     },
-    /// The backend injected a steer into the active run.
-    SteerAccepted {
+    /// The backend accepted a follow-up sent to the active run.
+    FollowUpAccepted {
         id: String,
         text: String,
+        delivery: FollowUpDelivery,
     },
-    /// The backend rejected a steer for the active run.
-    SteerRejected {
+    /// The backend rejected a follow-up for the active run.
+    FollowUpRejected {
         id: String,
         error: HarnessError,
     },
@@ -383,7 +397,7 @@ pub enum SessionCommand {
         input: PromptInput,
         ack: oneshot::Sender<Result<()>>,
     },
-    Steer(SteerRequest),
+    FollowUp(FollowUpRequest),
     Approval(ApprovalResponse),
     Elicitation(ElicitationResponse),
     CancelTurn,
@@ -407,7 +421,6 @@ pub struct SessionHandle {
     events: mpsc::Receiver<RunEvent>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     shutdown: CancellationToken,
-    supports_steering: bool,
 }
 
 impl SessionHandle {
@@ -421,15 +434,7 @@ impl SessionHandle {
             events,
             commands,
             shutdown,
-            supports_steering: true,
         }
-    }
-
-    /// Configures whether [`Self::steer`] accepts steers.
-    #[must_use]
-    pub fn with_steering(mut self, enabled: bool) -> Self {
-        self.supports_steering = enabled;
-        self
     }
 
     pub async fn next_event(&mut self) -> Option<RunEvent> {
@@ -459,13 +464,24 @@ impl SessionHandle {
         self.commands.send(SessionCommand::CancelTurn).is_ok()
     }
 
-    /// Injects a tracked steer without waiting for the backend to confirm it.
-    pub fn steer(&self, id: String, text: String, images: Vec<PromptImage>) -> Result<()> {
-        if !self.supports_steering {
-            anyhow::bail!("this harness does not support steering");
-        }
+    /// Sends a tracked follow-up without waiting for the backend to confirm it.
+    ///
+    /// The backend decides how the delivery is carried out and reports the result through
+    /// [`RunEvent::FollowUpAccepted`] or [`RunEvent::FollowUpRejected`].
+    pub fn follow_up(
+        &self,
+        id: String,
+        text: String,
+        images: Vec<PromptImage>,
+        delivery: FollowUpDelivery,
+    ) -> Result<()> {
         self.commands
-            .send(SessionCommand::Steer(SteerRequest { id, text, images }))
+            .send(SessionCommand::FollowUp(FollowUpRequest {
+                id,
+                text,
+                images,
+                delivery,
+            }))
             .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 
@@ -517,6 +533,44 @@ impl Drop for SessionHandle {
     }
 }
 
+/// What a backend can do with the threads of a working directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HarnessCapabilities {
+    /// Whether [`Harness::list_threads`] reports the backend's threads.
+    pub list_threads: bool,
+    /// Whether [`Harness::archive_thread`] can archive a thread.
+    pub archive_thread: bool,
+    /// Whether a thread can be forked into a new one.
+    pub fork_thread: bool,
+    /// How a message sent while a turn is running reaches the backend.
+    pub follow_up: FollowUpSupport,
+}
+
+impl HarnessCapabilities {
+    /// Capabilities of a backend that does not describe itself: every thread operation, and
+    /// follow-ups injected into the running turn.
+    pub const fn assumed() -> Self {
+        Self {
+            list_threads: true,
+            archive_thread: true,
+            fork_thread: true,
+            follow_up: FollowUpSupport::Steer,
+        }
+    }
+}
+
+/// How a backend accepts a message sent to a session whose turn is already running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FollowUpSupport {
+    /// The backend rejects messages sent while a turn is running.
+    #[default]
+    None,
+    /// The backend queues the message and reads it after the running turn.
+    Queue,
+    /// The backend injects the message into the running turn.
+    Steer,
+}
+
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn id(&self) -> &'static str;
@@ -528,6 +582,15 @@ pub trait Harness: Send + Sync {
     /// Returns whether the harness backend is installed and available on this machine.
     fn is_installed(&self) -> bool {
         true
+    }
+
+    /// Describes what this backend supports for `working_dir`.
+    ///
+    /// Backends that negotiate their capabilities report what the agent advertises. The default
+    /// reports support for every thread operation and for steering follow-ups, which is what
+    /// callers assume from a harness that does not describe itself.
+    async fn capabilities(&self, _working_dir: &Path) -> Result<HarnessCapabilities> {
+        Ok(HarnessCapabilities::assumed())
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>>;

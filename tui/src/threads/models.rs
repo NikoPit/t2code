@@ -223,7 +223,7 @@ impl ModelPickerView {
             {
                 if let Some(effort) = app.new_thread_settings().reasoning_effort.as_deref() {
                     let valid = if entry.model.reasoning_efforts.is_empty() {
-                        effort == entry.model.default_reasoning_effort
+                        Some(effort) == entry.model.default_reasoning_effort.as_deref()
                     } else {
                         entry
                             .model
@@ -232,11 +232,9 @@ impl ModelPickerView {
                             .any(|option| option.effort == effort)
                     };
                     if !valid {
-                        let fallback_effort = (entry.model.default_reasoning_effort != "default")
-                            .then(|| entry.model.default_reasoning_effort.clone());
                         app.set_new_thread_settings(ModelSettings {
                             model: Some(entry.model.id.clone()),
-                            reasoning_effort: fallback_effort,
+                            reasoning_effort: entry.model.default_reasoning_effort.clone(),
                         });
                     }
                 }
@@ -326,14 +324,17 @@ impl ModelPickerView {
 
     fn efforts(&self, model: usize) -> Vec<ReasoningEffort> {
         let model = &self.models[model].model;
-        if model.reasoning_efforts.is_empty() {
-            vec![ReasoningEffort {
-                effort: model.default_reasoning_effort.clone(),
-                description: String::new(),
-            }]
-        } else {
-            model.reasoning_efforts.clone()
+        if !model.reasoning_efforts.is_empty() {
+            return model.reasoning_efforts.clone();
         }
+        model
+            .default_reasoning_effort
+            .iter()
+            .map(|effort| ReasoningEffort {
+                effort: effort.clone(),
+                description: String::new(),
+            })
+            .collect()
     }
 
     fn search(&self) -> &Search {
@@ -609,8 +610,17 @@ impl ModelPickerView {
                     return;
                 }
                 let efforts = self.efforts(model);
-                if efforts.len() == 1 && !matches!(efforts[0].effort.as_str(), "max" | "ultra") {
-                    self.apply_selection(model, &efforts[0].effort, app);
+                if efforts.len() <= 1
+                    && !matches!(
+                        efforts.first().map(|effort| effort.effort.as_str()),
+                        Some("max" | "ultra")
+                    )
+                {
+                    self.apply_selection(
+                        model,
+                        efforts.first().map(|effort| effort.effort.as_str()),
+                        app,
+                    );
                     return;
                 }
                 let (current_harness, current) = match &self.target {
@@ -628,34 +638,38 @@ impl ModelPickerView {
                     current
                         .reasoning_effort
                         .as_deref()
-                        .unwrap_or(&entry.model.default_reasoning_effort)
+                        .or(entry.model.default_reasoning_effort.as_deref())
                 } else {
-                    &entry.model.default_reasoning_effort
+                    entry.model.default_reasoning_effort.as_deref()
                 };
-                let selected = efforts
-                    .iter()
-                    .position(|option| option.effort == effort)
+                let selected = effort
+                    .and_then(|effort| efforts.iter().position(|option| option.effort == effort))
                     .or_else(|| {
-                        efforts.iter().position(|option| {
-                            option.effort == entry.model.default_reasoning_effort
-                        })
+                        entry
+                            .model
+                            .default_reasoning_effort
+                            .as_deref()
+                            .and_then(|effort| {
+                                efforts.iter().position(|option| option.effort == effort)
+                            })
                     })
                     .unwrap_or(0);
                 self.stage = Some(Stage::Efforts { model, selected });
                 self.effort_search = Search::default();
             }
             Some(Stage::Efforts { model, selected }) => {
-                self.apply_selection(model, &self.efforts(model)[selected].effort, app);
+                let effort = self.efforts(model)[selected].effort.clone();
+                self.apply_selection(model, Some(&effort), app);
             }
             None => {}
         }
     }
 
-    fn apply_selection(&mut self, model: usize, effort: &str, app: &mut App) {
+    fn apply_selection(&mut self, model: usize, effort: Option<&str>, app: &mut App) {
         let entry = &self.models[model];
         let settings = ModelSettings {
             model: Some(entry.model.id.clone()),
-            reasoning_effort: (effort != "default").then(|| effort.to_owned()),
+            reasoning_effort: effort.map(str::to_owned),
         };
         match &self.target {
             ModelPickerTarget::NewThread => {
@@ -683,10 +697,13 @@ impl ModelPickerView {
                 .as_deref()
                 .and_then(|id| self.find_model(harness_id, id))
                 .map(|entry| entry.model.display_name.as_str())
-                .or(settings.model.as_deref())
-                .unwrap_or("default");
-            let effort = settings.reasoning_effort.as_deref().unwrap_or("default");
-            format!("{model} {effort}")
+                .or(settings.model.as_deref());
+            match (model, settings.reasoning_effort.as_deref()) {
+                (Some(model), Some(effort)) => format!("{model} {effort}"),
+                (Some(model), None) => model.to_owned(),
+                (None, Some(effort)) => effort.to_owned(),
+                (None, None) => "Default".to_owned(),
+            }
         };
         let muted = Style::default().fg(Color::DarkGray);
         Line::from(vec![
@@ -894,7 +911,7 @@ mod tests {
                     description: format!("{effort} reasoning"),
                 })
                 .collect(),
-            default_reasoning_effort: "medium".to_owned(),
+            default_reasoning_effort: Some("medium".to_owned()),
         });
         ui.threads.models.apply_catalogs(
             vec![HarnessCatalogResult {
@@ -923,7 +940,7 @@ mod tests {
                                 description: format!("{effort} reasoning"),
                             })
                             .collect(),
-                        default_reasoning_effort: "low".to_owned(),
+                        default_reasoning_effort: Some("low".to_owned()),
                     },
                     HarnessModel {
                         id: "gpt-5-mini".to_owned(),
@@ -935,7 +952,7 @@ mod tests {
                                 description: format!("{effort} reasoning"),
                             })
                             .collect(),
-                        default_reasoning_effort: "medium".to_owned(),
+                        default_reasoning_effort: Some("medium".to_owned()),
                     },
                 ],
                 default_settings: ModelSettings {
@@ -950,8 +967,8 @@ mod tests {
                 name: Some("Codex Thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
-                model: "GPT-5".to_owned(),
-                reasoning_effort: "low".to_owned(),
+                model: Some("GPT-5".to_owned()),
+                reasoning_effort: Some("low".to_owned()),
             }),
             ..TestHarness::default()
         });
@@ -970,7 +987,7 @@ mod tests {
                                 description: format!("{effort} reasoning"),
                             })
                             .collect(),
-                        default_reasoning_effort: "high".to_owned(),
+                        default_reasoning_effort: Some("high".to_owned()),
                     },
                     HarnessModel {
                         id: "gemini-3-flash".to_owned(),
@@ -979,7 +996,7 @@ mod tests {
                             effort: "low".to_owned(),
                             description: "fast".to_owned(),
                         }],
-                        default_reasoning_effort: "low".to_owned(),
+                        default_reasoning_effort: Some("low".to_owned()),
                     },
                 ],
                 default_settings: ModelSettings {
@@ -994,8 +1011,8 @@ mod tests {
                 name: Some("Antigravity Thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
-                model: "Gemini 3 Pro".to_owned(),
-                reasoning_effort: "high".to_owned(),
+                model: Some("Gemini 3 Pro".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
             }),
             ..TestHarness::default()
         });
@@ -1107,8 +1124,8 @@ mod tests {
             name: Some("Existing AGY".to_owned()),
             preview: String::new(),
             working_dir: Some(std::env::temp_dir()),
-            model: "Gemini 3 Pro".to_owned(),
-            reasoning_effort: "high".to_owned(),
+            model: Some("Gemini 3 Pro".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
         };
         ui.app
             .apply_thread_refresh_results(vec![t2code_app::threads::HarnessThreadListResult {
@@ -1885,7 +1902,7 @@ mod tests {
                             id: "gpt-5".to_owned(),
                             display_name: "GPT-5".to_owned(),
                             reasoning_efforts: Vec::new(),
-                            default_reasoning_effort: "medium".to_owned(),
+                            default_reasoning_effort: Some("medium".to_owned()),
                         }],
                         default_settings: ModelSettings {
                             model: Some("gpt-5".to_owned()),

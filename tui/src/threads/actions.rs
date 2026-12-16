@@ -73,6 +73,7 @@ impl Tui {
             KeyCode::Char('w') if key.modifiers.is_empty() => Some(ThreadAction::ToggleWorktrees),
             KeyCode::Char('a') if key.modifiers.is_empty() => self
                 .selected_thread()
+                .filter(|thread| self.can_archive_thread(thread))
                 .cloned()
                 .map(ThreadAction::RequestArchive),
             _ => None,
@@ -184,6 +185,15 @@ impl Tui {
             let outcome = pending.await;
             self.finish_thread_action(outcome);
         }
+    }
+
+    /// Whether the thread's harness reported that it archives threads. A harness that never
+    /// described itself is assumed to archive them.
+    fn can_archive_thread(&self, thread: &HarnessThread) -> bool {
+        self.app
+            .threads()
+            .capabilities(&thread.harness_id)
+            .is_none_or(|capabilities| capabilities.archive_thread)
     }
 
     pub(crate) fn selected_thread(&self) -> Option<&HarnessThread> {

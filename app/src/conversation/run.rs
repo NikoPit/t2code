@@ -71,7 +71,7 @@ impl App {
                 RunEvent::AssistantMessage { .. }
                     | RunEvent::AssistantTextDelta { .. }
                     | RunEvent::Activity { .. }
-                    | RunEvent::SteerAccepted { .. }
+                    | RunEvent::FollowUpAccepted { .. }
                     | RunEvent::UserMessage { .. }
             )
         );

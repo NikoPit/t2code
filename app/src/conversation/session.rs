@@ -5,8 +5,9 @@ use std::{
 
 use t2code_harness::{
     ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ContextUsage,
-    ElicitationAction, ElicitationRequest, Harness, HarnessThread, LoadedThread, ModelSettings,
-    PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessageContent,
+    ElicitationAction, ElicitationRequest, FollowUpDelivery, Harness, HarnessThread, LoadedThread,
+    ModelSettings, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
+    ThreadMessageContent,
 };
 
 use super::{
@@ -315,7 +316,7 @@ impl ThreadSession {
                     self.sync_background_status();
                 }
             }
-            RunEvent::SteerAccepted { id, text } => {
+            RunEvent::FollowUpAccepted { id, text, .. } => {
                 if let Some(index) = self
                     .pending_steers
                     .iter()
@@ -332,7 +333,7 @@ impl ThreadSession {
                     self.active_run_transcript_start = self.transcript.len();
                 }
             }
-            RunEvent::SteerRejected { id, error } => {
+            RunEvent::FollowUpRejected { id, error } => {
                 if let Some(pending) = self
                     .pending_steers
                     .iter_mut()
@@ -500,7 +501,12 @@ impl ThreadSession {
             };
             self.next_steer_id = self.next_steer_id.wrapping_add(1);
             let id = format!("local-steer-{}", self.next_steer_id);
-            match session.steer(id.clone(), prompt.clone(), images.clone()) {
+            match session.follow_up(
+                id.clone(),
+                prompt.clone(),
+                images.clone(),
+                FollowUpDelivery::Steer,
+            ) {
                 Ok(()) => {
                     let entry_id = TranscriptMessageId::from(format!("accepted-{id}"));
                     self.pending_steers.push(PendingSteer {

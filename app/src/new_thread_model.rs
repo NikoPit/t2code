@@ -44,7 +44,7 @@ impl NewThreadModelStore {
             reasoning_effort: loaded
                 .settings
                 .reasoning_effort
-                .filter(|effort| !effort.is_empty() && effort != "default"),
+                .filter(|effort| !effort.is_empty()),
         };
         self.storage_path = Some(path);
         Ok(())
