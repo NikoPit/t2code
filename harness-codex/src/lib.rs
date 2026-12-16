@@ -409,24 +409,24 @@ mod tests {
             .await
             .unwrap();
 
-        let mut follow_up_sent = false;
-        let mut follow_up_accepted = false;
+        let mut steer_sent = false;
+        let mut steer_accepted = false;
         let mut turn3_text = String::new();
         let mut turn3_outcome = None;
         while let Some(event) = handle3.next_event().await {
             match event {
-                RunEvent::Status(AgentStatus::Working) if !follow_up_sent => {
-                    follow_up_sent = true;
+                RunEvent::Status(AgentStatus::Working) if !steer_sent => {
+                    steer_sent = true;
                     handle3
-                        .queue_follow_up(
+                        .steer(
                             "fu-1".to_owned(),
                             "Use uppercase for the color name.".to_owned(),
                             Vec::new(),
                         )
                         .unwrap();
                 }
-                RunEvent::FollowUpAccepted { id, .. } if id == "fu-1" => follow_up_accepted = true,
-                RunEvent::FollowUpRejected { error, .. } => {
+                RunEvent::SteerAccepted { id, .. } if id == "fu-1" => steer_accepted = true,
+                RunEvent::SteerRejected { error, .. } => {
                     panic!("Steering failed: {error}");
                 }
                 RunEvent::AssistantTextDelta { delta, .. } => turn3_text.push_str(&delta),
@@ -440,7 +440,7 @@ mod tests {
         }
         handle3.close().await;
         assert_eq!(turn3_outcome, Some(RunOutcome::Succeeded));
-        assert!(follow_up_accepted, "expected FollowUpAccepted event");
+        assert!(steer_accepted, "expected SteerAccepted event");
         assert!(!turn3_text.trim().is_empty());
         eprintln!("Turn 3 (image + steering) OK: {turn3_text:?}");
 

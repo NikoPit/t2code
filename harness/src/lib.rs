@@ -276,8 +276,8 @@ pub struct ApprovalResponse {
     pub decision: ApprovalDecision,
 }
 
-/// A message sent to an active run as a follow-up.
-pub struct FollowUpRequest {
+/// A message injected into a session's active run, steering it.
+pub struct SteerRequest {
     /// Identifies the submission for its acceptance or rejection event.
     pub id: String,
     pub text: String,
@@ -346,13 +346,13 @@ pub enum RunEvent {
     ActivityRemoved {
         item_id: TranscriptMessageId,
     },
-    /// The backend accepted a follow-up for the active run.
-    FollowUpAccepted {
+    /// The backend injected a steer into the active run.
+    SteerAccepted {
         id: String,
         text: String,
     },
-    /// The backend rejected a follow-up for the active run.
-    FollowUpRejected {
+    /// The backend rejected a steer for the active run.
+    SteerRejected {
         id: String,
         error: HarnessError,
     },
@@ -383,7 +383,7 @@ pub enum SessionCommand {
         input: PromptInput,
         ack: oneshot::Sender<Result<()>>,
     },
-    FollowUp(FollowUpRequest),
+    Steer(SteerRequest),
     Approval(ApprovalResponse),
     Elicitation(ElicitationResponse),
     CancelTurn,
@@ -407,7 +407,7 @@ pub struct SessionHandle {
     events: mpsc::Receiver<RunEvent>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     shutdown: CancellationToken,
-    supports_follow_ups: bool,
+    supports_steering: bool,
 }
 
 impl SessionHandle {
@@ -421,14 +421,14 @@ impl SessionHandle {
             events,
             commands,
             shutdown,
-            supports_follow_ups: true,
+            supports_steering: true,
         }
     }
 
-    /// Configures whether [`Self::queue_follow_up`] accepts follow-up messages.
+    /// Configures whether [`Self::steer`] accepts steers.
     #[must_use]
-    pub fn with_follow_ups(mut self, enabled: bool) -> Self {
-        self.supports_follow_ups = enabled;
+    pub fn with_steering(mut self, enabled: bool) -> Self {
+        self.supports_steering = enabled;
         self
     }
 
@@ -459,22 +459,13 @@ impl SessionHandle {
         self.commands.send(SessionCommand::CancelTurn).is_ok()
     }
 
-    /// Queues a tracked follow-up without waiting for the backend response.
-    pub fn queue_follow_up(
-        &self,
-        id: String,
-        text: String,
-        images: Vec<PromptImage>,
-    ) -> Result<()> {
-        if !self.supports_follow_ups {
-            anyhow::bail!("follow-up messages are not supported");
+    /// Injects a tracked steer without waiting for the backend to confirm it.
+    pub fn steer(&self, id: String, text: String, images: Vec<PromptImage>) -> Result<()> {
+        if !self.supports_steering {
+            anyhow::bail!("this harness does not support steering");
         }
         self.commands
-            .send(SessionCommand::FollowUp(FollowUpRequest {
-                id,
-                text,
-                images,
-            }))
+            .send(SessionCommand::Steer(SteerRequest { id, text, images }))
             .map_err(|_| anyhow::anyhow!("the session has already ended"))
     }
 

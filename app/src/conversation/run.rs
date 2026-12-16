@@ -71,7 +71,7 @@ impl App {
                 RunEvent::AssistantMessage { .. }
                     | RunEvent::AssistantTextDelta { .. }
                     | RunEvent::Activity { .. }
-                    | RunEvent::FollowUpAccepted { .. }
+                    | RunEvent::SteerAccepted { .. }
                     | RunEvent::UserMessage { .. }
             )
         );
@@ -139,7 +139,7 @@ impl App {
     /// Sends a prompt to the focused thread's agent.
     ///
     /// When the agent is idle, this dispatches the prompt as a new turn on the current thread.
-    /// When a turn is already active, it queues the prompt as a follow-up until accepted.
+    /// When a turn is already active, it steers that turn instead, until the agent confirms it.
     pub async fn submit_prompt(
         &mut self,
         prompt: String,

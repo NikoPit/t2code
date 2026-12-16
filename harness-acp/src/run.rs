@@ -27,8 +27,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
     AgentStatus, ApprovalRequest, ElicitationAction, ElicitationMode, ElicitationRequest,
-    ElicitationResponse, FollowUpRequest, HarnessError, ModelSettings, PromptImage, PromptInput,
-    RunEvent, RunOutcome, SessionCommand, SessionHandle,
+    ElicitationResponse, HarnessError, ModelSettings, PromptImage, PromptInput, RunEvent,
+    RunOutcome, SessionCommand, SessionHandle, SteerRequest,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -391,7 +391,7 @@ impl StartupQueue {
 async fn wait_startup_abort(
     commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
     mut queue: Option<&mut StartupQueue>,
-    follow_ups: &mut Vec<FollowUpRequest>,
+    pending_steers: &mut Vec<SteerRequest>,
     shutdown: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
 ) -> StartupAbort {
@@ -418,7 +418,7 @@ async fn wait_startup_abort(
                         let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                     }
                 }
-                Some(SessionCommand::FollowUp(follow_up)) => follow_ups.push(follow_up),
+                Some(SessionCommand::Steer(steer_request)) => pending_steers.push(steer_request),
                 Some(SessionCommand::Approval(_) | SessionCommand::Elicitation(_)) => {}
                 None => return StartupAbort::Close(None),
             },
@@ -446,7 +446,7 @@ async fn drive_session(
     } = streams;
 
     let mut startup = StartupQueue::default();
-    let mut pending_follow_ups = Vec::new();
+    let mut pending_steers = Vec::new();
     let initialize = tokio::select! {
         result = initialize_connection(&connection, context.display_name, context.client_meta.clone()) => match result {
             Ok(initialize) => initialize,
@@ -458,7 +458,7 @@ async fn drive_session(
         abort = wait_startup_abort(
             &mut commands,
             Some(&mut startup),
-            &mut pending_follow_ups,
+            &mut pending_steers,
             &shutdown,
             events,
         ) => {
@@ -506,7 +506,7 @@ async fn drive_session(
         abort = wait_startup_abort(
             &mut commands,
             Some(&mut startup),
-            &mut pending_follow_ups,
+            &mut pending_steers,
             &shutdown,
             events,
         ) => {
@@ -643,7 +643,7 @@ async fn drive_session(
                     turn_active,
                     &shutdown,
                     input,
-                    std::mem::take(&mut pending_follow_ups),
+                    std::mem::take(&mut pending_steers),
                     true,
                 )
                 .await;
@@ -661,10 +661,10 @@ async fn drive_session(
                     let _ = pending.responder.respond(reply);
                 }
             }
-            Some(SessionCommand::FollowUp(follow_up)) => {
+            Some(SessionCommand::Steer(steer_request)) => {
                 let _ = events
-                    .send(RunEvent::FollowUpRejected {
-                        id: follow_up.id,
+                    .send(RunEvent::SteerRejected {
+                        id: steer_request.id,
                         error: HarnessError::Other("no run is currently in progress".to_owned()),
                     })
                     .await;
@@ -726,7 +726,7 @@ async fn run_turn(
     turn_active: &Arc<AtomicBool>,
     shutdown: &CancellationToken,
     input: PromptInput,
-    mut pending: Vec<FollowUpRequest>,
+    mut pending: Vec<SteerRequest>,
     emit_starting: bool,
 ) -> TurnExit {
     turn_active.store(true, Ordering::Release);
@@ -864,7 +864,7 @@ async fn run_turn(
                 Some(SessionCommand::Prompt { ack, .. }) => {
                     let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                 }
-                Some(SessionCommand::FollowUp(follow_up)) => steers.push_back(steer(follow_up)),
+                Some(SessionCommand::Steer(steer_request)) => steers.push_back(steer(steer_request)),
                 Some(SessionCommand::Fork { ack }) => {
                     let _ = ack.send(Err(HarnessError::ThreadBusy.into()));
                 }
@@ -990,9 +990,9 @@ async fn send_steering(
     initialize: &InitializeResponse,
     session_id: &SessionId,
     display_name: &str,
-    request: FollowUpRequest,
+    request: SteerRequest,
 ) -> RunEvent {
-    let FollowUpRequest { id, text, images } = request;
+    let SteerRequest { id, text, images } = request;
     let result: Result<()> = async {
         let supported = initialize
             .meta
@@ -1033,8 +1033,8 @@ async fn send_steering(
     }
     .await;
     match result {
-        Ok(()) => RunEvent::FollowUpAccepted { id, text },
-        Err(error) => RunEvent::FollowUpRejected {
+        Ok(()) => RunEvent::SteerAccepted { id, text },
+        Err(error) => RunEvent::SteerRejected {
             id,
             error: error::normalize(error),
         },

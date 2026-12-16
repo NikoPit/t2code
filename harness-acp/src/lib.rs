@@ -1900,7 +1900,7 @@ mod tests {
                     match event {
                         RunEvent::AssistantTextDelta { .. } => {
                             handle
-                                .queue_follow_up(
+                                .steer(
                                     "fu".into(),
                                     "Look".into(),
                                     vec![t2code_harness::PromptImage {
@@ -1910,14 +1910,14 @@ mod tests {
                                 )
                                 .unwrap();
                         }
-                        RunEvent::FollowUpAccepted { id, text } => {
+                        RunEvent::SteerAccepted { id, text } => {
                             assert_eq!(outcome, Some("injected"));
                             assert_eq!(id, "fu");
                             assert_eq!(text, "Look");
                             confirmed = true;
                             handle.cancel_turn();
                         }
-                        RunEvent::FollowUpRejected { id, error } => {
+                        RunEvent::SteerRejected { id, error } => {
                             assert_ne!(outcome, Some("injected"), "{error}");
                             assert_eq!(id, "fu");
                             confirmed = true;
@@ -1956,7 +1956,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runs_prompt_through_streaming_approvals_file_changes_and_follow_up_rejection() {
+    async fn runs_prompt_through_streaming_approvals_file_changes_and_steer_rejection() {
         let dir = tempfile::tempdir().unwrap();
         let state = MockAgentState {
             request_permission: true,
@@ -1977,7 +1977,7 @@ mod tests {
         .await;
 
         handle
-            .queue_follow_up("fu-1".to_owned(), "One more thing".to_owned(), Vec::new())
+            .steer("fu-1".to_owned(), "One more thing".to_owned(), Vec::new())
             .unwrap();
 
         let mut events = Vec::new();
@@ -2047,7 +2047,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            RunEvent::FollowUpRejected { id, error: HarnessError::Other(_) } if id == "fu-1"
+            RunEvent::SteerRejected { id, error: HarnessError::Other(_) } if id == "fu-1"
         )));
         assert!(matches!(
             events.last(),

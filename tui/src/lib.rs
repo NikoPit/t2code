@@ -292,13 +292,12 @@ impl Tui {
             selected.id.clone_from(id);
         }
         let focused_session = self.app.conversation().focused_id() == Some(update.session_id);
-        let follow_up_rejected = if focused_session
-            && let Some(RunEvent::FollowUpRejected { error, .. }) = &update.event
-        {
-            Some(format!("Could not send follow-up: {error}"))
-        } else {
-            None
-        };
+        let steer_rejected =
+            if focused_session && let Some(RunEvent::SteerRejected { error, .. }) = &update.event {
+                Some(format!("Could not steer: {error}"))
+            } else {
+                None
+            };
         let transcript_changed = focused_session
             && matches!(
                 &update.event,
@@ -307,7 +306,7 @@ impl Tui {
                         | RunEvent::AssistantMessage { .. }
                         | RunEvent::Activity { .. }
                         | RunEvent::ActivityRemoved { .. }
-                        | RunEvent::FollowUpAccepted { .. }
+                        | RunEvent::SteerAccepted { .. }
                         | RunEvent::Diagnostic(_)
                         | RunEvent::Finished(
                             t2code_harness::RunOutcome::Failed(_)
@@ -320,7 +319,7 @@ impl Tui {
         }
         self.app
             .apply_session_run_update(update.session_id, update.event);
-        if let Some(error) = follow_up_rejected {
+        if let Some(error) = steer_rejected {
             self.toasts.error(error);
         }
         if self.screen == Screen::Conversation
@@ -334,11 +333,11 @@ impl Tui {
             self.restore_thread_selection(Some(&selected));
         }
         if self.app.conversation().focused_id() == Some(update.session_id) {
-            self.restore_unconfirmed_follow_up();
+            self.restore_unconfirmed_steer();
         }
     }
 
-    fn restore_unconfirmed_follow_up(&mut self) {
+    fn restore_unconfirmed_steer(&mut self) {
         if !self
             .conversation
             .input
@@ -351,7 +350,7 @@ impl Tui {
         if !self.conversation.pending_images.is_empty() {
             return;
         }
-        let Some(pending) = self.app.take_failed_follow_up() else {
+        let Some(pending) = self.app.take_failed_steer() else {
             return;
         };
         if let Some(previews) = self
