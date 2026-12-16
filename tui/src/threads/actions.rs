@@ -4,7 +4,10 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use t2code_app::threads::HarnessThreadListResult;
 use t2code_harness::{HarnessSet, HarnessThread, LoadedThread};
 
-use super::super::{Screen, Tui};
+use super::super::{
+    Screen, Tui,
+    effects::{Effect, InputContext},
+};
 use super::models::ModelPickerTarget;
 use super::{ThreadAction, ThreadSearch, displayed_threads};
 
@@ -22,8 +25,26 @@ pub(crate) enum ThreadActionOutcome {
 
 pub(crate) type PendingThreadAction<'a> = Pin<Box<dyn Future<Output = ThreadActionOutcome> + 'a>>;
 
+impl ThreadAction {
+    /// Whether performing the action waits on a harness, which makes the loop busy.
+    fn waits_on_harness(&self) -> bool {
+        matches!(self, Self::Create | Self::Open(_) | Self::Archive(_))
+    }
+}
+
 impl Tui {
-    pub(crate) fn thread_action_for_event(&self, event: &Event) -> Option<ThreadAction> {
+    /// Returns the action `event` asks for, or `None` when it asks for nothing or would start a
+    /// second action while one is already running.
+    pub(crate) fn thread_action_for_event(
+        &self,
+        event: &Event,
+        context: &InputContext,
+    ) -> Option<ThreadAction> {
+        let action = self.matching_thread_action(event)?;
+        (!context.busy || !action.waits_on_harness()).then_some(action)
+    }
+
+    fn matching_thread_action(&self, event: &Event) -> Option<ThreadAction> {
         if self.screen != Screen::Threads || self.threads.models.is_open() {
             return None;
         }
@@ -79,7 +100,7 @@ impl Tui {
         }
     }
 
-    /// Runs immediate thread actions inline and returns a background future for slow harness calls.
+    /// Performs the immediate part of `action` and returns the work that has to wait on a harness.
     pub(crate) async fn start_thread_action<'a, H: HarnessSet + ?Sized>(
         &mut self,
         action: ThreadAction,
@@ -175,6 +196,7 @@ impl Tui {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn run_thread_action(
         &mut self,
         action: ThreadAction,
@@ -252,7 +274,8 @@ impl Tui {
             });
     }
 
-    pub(crate) fn show_threads(&mut self) {
+    /// Shows the thread menu and asks the loop for a fresh listing.
+    pub(crate) fn show_threads(&mut self) -> Vec<Effect> {
         if let Some(results) = self.pending_thread_refresh.take() {
             self.apply_thread_refresh_results(results);
         }
@@ -269,7 +292,7 @@ impl Tui {
             self.threads.selected = index;
         }
         self.app.mark_threads_loading();
-        self.threads.refresh_requested = true;
+        vec![Effect::RefreshThreads]
     }
 
     fn edit_thread_search(&mut self, edit: impl FnOnce(&mut String)) {
@@ -315,21 +338,17 @@ impl Tui {
         }
     }
 
-    pub(crate) async fn handle_threads_event(
+    /// Applies `event` to the thread menu and returns the effects the loop has to perform.
+    pub(crate) fn handle_threads_event(
         &mut self,
         event: Event,
-        harnesses: &(impl HarnessSet + ?Sized),
-    ) {
+        context: &InputContext,
+    ) -> Vec<Effect> {
         if self.threads.models.is_open() {
-            self.threads.models.handle_event(event, &mut self.app);
-            if let Some(error) = self.threads.models.take_save_error() {
-                self.toasts.error(error);
-            }
-            return;
+            return self.threads.models.handle_event(event, &mut self.app);
         }
-        if let Some(action) = self.thread_action_for_event(&event) {
-            self.run_thread_action(action, harnesses).await;
-            return;
+        if let Some(action) = self.thread_action_for_event(&event, context) {
+            return vec![Effect::ThreadAction(action)];
         }
         let key = match event {
             Event::Key(key) => key,
@@ -337,11 +356,11 @@ impl Tui {
                 self.edit_thread_search(|query| {
                     query.extend(text.chars().filter(|ch| !ch.is_control()))
                 });
-                return;
+                return Vec::new();
             }
             Event::Mouse(mouse) => {
                 if self.threads.pending_archive.is_some() {
-                    return;
+                    return Vec::new();
                 }
                 for _ in 0..3 {
                     match mouse.kind {
@@ -352,27 +371,28 @@ impl Tui {
                         _ => break,
                     }
                 }
-                return;
+                return Vec::new();
             }
-            _ => return,
+            _ => return Vec::new(),
         };
         if self.threads.pending_archive.is_some() {
-            return;
+            return Vec::new();
         }
         if self.threads.is_searching() {
             self.handle_thread_search_key(key);
-            return;
+            return Vec::new();
         }
+        let mut effects = Vec::new();
         match key.code {
             KeyCode::Esc if key.modifiers.is_empty() => {
                 self.toasts.clear();
             }
             KeyCode::Char('m') if key.modifiers.is_empty() => {
-                self.threads.models.open(
+                effects.extend(self.threads.models.open(
                     self.app.new_thread_harness_id(),
                     self.app.new_thread_settings(),
                     ModelPickerTarget::NewThread,
-                );
+                ));
             }
             KeyCode::Char('/') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
                 self.threads.search = Some(ThreadSearch {
@@ -391,5 +411,6 @@ impl Tui {
                 .move_selection_down(self.displayed_thread_count()),
             _ => {}
         }
+        effects
     }
 }

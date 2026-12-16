@@ -14,6 +14,7 @@ use t2code_harness::HarnessThread;
 
 use super::wrapping::{display_path, truncate_with_ellipsis, wrap_with_indent};
 
+#[derive(Debug, PartialEq)]
 pub(super) enum ThreadAction {
     Create,
     ToggleWorktrees,
@@ -40,7 +41,6 @@ struct ThreadSearch {
 pub(super) struct ThreadListView {
     // Position in the displayed directory groups, not in the backing thread list.
     pub(super) selected: usize,
-    pub(super) refresh_requested: bool,
     pub(super) pending_archive: Option<HarnessThread>,
     pub(super) models: models::ModelPickerView,
     /// Shows threads beyond the per-directory limit.
@@ -467,7 +467,10 @@ fn draw_archive_confirmation(frame: &mut ratatui::Frame<'_>, area: Rect, thread:
 mod tests {
 
     use super::*;
-    use crate::test_support::{dispatch, key, mouse_scroll, test_harnesses, test_refresh_results};
+    use crate::effects::{Effect, InputContext};
+    use crate::test_support::{
+        dispatch, dispatch_quit, key, mouse_scroll, test_harnesses, test_refresh_results,
+    };
     use crossterm::event::{Event, KeyEvent, KeyModifiers};
     use futures_util::stream;
     use ratatui::{Terminal, backend::TestBackend};
@@ -609,9 +612,10 @@ mod tests {
         for code in [KeyCode::Enter, KeyCode::Right, KeyCode::Char('l')] {
             for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
                 let mut ui = crate::test_support::conversation_ui();
-                dispatch(&mut ui, key(KeyCode::Left), &harness).await;
+                let effects =
+                    ui.handle_terminal_event(key(KeyCode::Left), &InputContext::default());
+                assert_eq!(effects, [Effect::RefreshThreads]);
                 assert_eq!(ui.screen, Screen::Threads);
-                assert!(ui.threads.refresh_requested);
 
                 let event = Event::Key(crossterm::event::KeyEvent::new_with_kind(
                     code,
@@ -619,7 +623,7 @@ mod tests {
                     kind,
                 ));
                 let action = ui
-                    .thread_action_for_event(&event)
+                    .thread_action_for_event(&event, &InputContext::default())
                     .unwrap_or_else(|| panic!("expected thread action for {code:?} {kind:?}"));
                 ui.run_thread_action(action, &harness).await;
                 assert_eq!(ui.screen, Screen::Conversation);
@@ -964,7 +968,9 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
 
         let request = key(KeyCode::Char('a'));
-        let action = ui.thread_action_for_event(&request).unwrap();
+        let action = ui
+            .thread_action_for_event(&request, &InputContext::default())
+            .unwrap();
         ui.run_thread_action(action, &harness).await;
         assert!(ui.threads.pending_archive.is_some());
         assert!(ui.app.threads().active_operation.is_none());
@@ -1023,12 +1029,17 @@ mod tests {
             KeyCode::Char('c'),
             KeyModifiers::CONTROL,
         ));
-        assert!(ui.thread_action_for_event(&quit).is_none());
+        assert!(
+            ui.thread_action_for_event(&quit, &InputContext::default())
+                .is_none()
+        );
         dispatch(&mut ui, quit.clone(), &harness).await;
-        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+        dispatch_quit(&mut ui, quit, &harness).await;
 
         let cancel = key(KeyCode::Esc);
-        let action = ui.thread_action_for_event(&cancel).unwrap();
+        let action = ui
+            .thread_action_for_event(&cancel, &InputContext::default())
+            .unwrap();
         ui.run_thread_action(action, &harness).await;
         assert_eq!(
             ui.app.threads().items.as_slice(),
@@ -1043,10 +1054,14 @@ mod tests {
         assert!(ui.app.threads().active_operation.is_none());
 
         let request = key(KeyCode::Char('a'));
-        let action = ui.thread_action_for_event(&request).unwrap();
+        let action = ui
+            .thread_action_for_event(&request, &InputContext::default())
+            .unwrap();
         ui.run_thread_action(action, &harness).await;
         let confirm = key(KeyCode::Char('y'));
-        let action = ui.thread_action_for_event(&confirm).unwrap();
+        let action = ui
+            .thread_action_for_event(&confirm, &InputContext::default())
+            .unwrap();
         ui.run_thread_action(action, &harness).await;
 
         assert_eq!(
@@ -1448,7 +1463,7 @@ mod tests {
         ui.apply_run_update(Some(t2code_harness::RunEvent::Finished(
             t2code_harness::RunOutcome::Succeeded,
         )));
-        assert!(ui.app.take_unread_thread_store_error().is_none());
+        assert!(ui.toasts.items().is_empty());
         assert!(path.exists());
         dispatch(
             &mut ui,
@@ -1459,17 +1474,15 @@ mod tests {
             &harness,
         )
         .await;
-        assert!(
-            ui.handle_terminal_event(
-                Event::Key(crossterm::event::KeyEvent::new(
-                    KeyCode::Char('c'),
-                    KeyModifiers::CONTROL
-                )),
-                &harness
-            )
-            .await
-            .is_break()
-        );
+        dispatch_quit(
+            &mut ui,
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )),
+            &harness,
+        )
+        .await;
         ui.app.shutdown().await;
         drop(ui);
 
@@ -1884,11 +1897,7 @@ mod tests {
         assert!(!ui.threads.models.is_open());
         assert!(!ui.threads.is_searching());
         assert!(harness.created_settings.lock().unwrap().is_empty());
-        assert!(
-            ui.handle_terminal_event(key(KeyCode::Char('q')), &harness)
-                .await
-                .is_break()
-        );
+        dispatch_quit(&mut ui, key(KeyCode::Char('q')), &harness).await;
 
         ui.finish_thread_refresh(test_refresh_results(Ok(vec![test_thread()])), false);
         assert_eq!(ui.screen, Screen::Threads);
@@ -1926,6 +1935,7 @@ mod tests {
             &harness,
             &mut input_events,
             false,
+            Vec::new(),
             Some(pending),
         )
         .await
@@ -1940,6 +1950,58 @@ mod tests {
         assert!(ui.spinner_frame > 0);
         let list_text = (0..80).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
         assert!(list_text.contains("Test thread"));
+    }
+
+    #[tokio::test]
+    async fn a_running_thread_action_keeps_the_thread_list_responsive() {
+        let harness = TestHarness::default();
+        let second = HarnessThread {
+            id: "thread-2".to_owned(),
+            name: Some("Second thread".to_owned()),
+            ..test_thread()
+        };
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        threads_mut(&mut ui.app).items = vec![test_thread(), second];
+        threads_mut(&mut ui.app).active_operation =
+            Some(t2code_app::threads::ThreadOperation::Creating);
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let (input_tx, mut input_rx) = mpsc::channel(8);
+        // A thread action that never finishes keeps the loop busy.
+        let pending: actions::PendingThreadAction<'_> = Box::pin(std::future::pending());
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        for event in [
+            key(KeyCode::Down),
+            key(KeyCode::Char('n')),
+            key(KeyCode::Enter),
+            quit.clone(),
+            quit,
+        ] {
+            input_tx.send(Ok(event)).await.unwrap();
+        }
+        let mut input_events = stream::poll_fn(|cx| input_rx.poll_recv(cx));
+
+        crate::run_event_loop(
+            &mut ui,
+            &mut terminal,
+            &harness,
+            &mut input_events,
+            false,
+            Vec::new(),
+            Some(pending),
+        )
+        .await
+        .unwrap();
+
+        // The selection moved and the second Ctrl+C quit while the action was still running.
+        assert_eq!(ui.selected_thread().unwrap().id, "thread-2");
+        assert_eq!(ui.screen, Screen::Threads);
+        // Creating a thread and opening one both declined instead of queueing a second action.
+        assert!(harness.created_settings.lock().unwrap().is_empty());
+        assert!(harness.loaded_threads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1977,6 +2039,7 @@ mod tests {
                 &harness,
                 &mut input_events,
                 false,
+                Vec::new(),
                 Some(pending),
             ));
 

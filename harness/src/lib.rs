@@ -264,7 +264,7 @@ pub struct ApprovalRequest {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Allow,
     Deny,

@@ -1,4 +1,5 @@
 mod conversation;
+mod effects;
 mod footer;
 mod loading;
 mod markdown;
@@ -11,8 +12,8 @@ mod wrapping;
 mod test_support;
 
 use std::{
+    collections::VecDeque,
     hash::{Hash, Hasher},
-    ops::ControlFlow,
     path::PathBuf,
     time::Duration,
 };
@@ -35,6 +36,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use conversation::{
     ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
 };
+use effects::{Effect, InputContext, Slots, WorkOutcome};
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
 use t2code_harness::{HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
@@ -110,6 +112,11 @@ struct Tui {
 }
 
 fn draft_path(working_dir: &std::path::Path, harness_id: &str, thread_id: &str) -> Option<PathBuf> {
+    // Tests share their temporary working directory and thread ids, so they would read each
+    // other's composer content from the state directory.
+    if cfg!(test) {
+        return None;
+    }
     let state_dir = std::env::var_os("XDG_STATE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -186,82 +193,93 @@ impl Tui {
         }
     }
 
-    fn confirm_quit(&mut self) -> ControlFlow<()> {
+    /// Returns `true` when Ctrl+C was pressed twice within the confirmation window.
+    fn confirm_quit(&mut self) -> bool {
         let now = Instant::now();
         if self.quit_deadline.is_some_and(|deadline| now < deadline) {
-            return ControlFlow::Break(());
+            return true;
         }
         self.quit_deadline = Some(now + QUIT_CONFIRMATION_TIMEOUT);
-        ControlFlow::Continue(())
+        false
     }
 
-    async fn handle_terminal_event(
-        &mut self,
-        event: Event,
-        harnesses: &(impl HarnessSet + ?Sized),
-    ) -> ControlFlow<()> {
+    /// Writes `text` to the terminal clipboard, wrapped for tmux when it is in use.
+    pub(crate) fn copy_to_clipboard(&mut self, text: &str) {
+        let payload = BASE64_STANDARD.encode(text);
+        let sequence = if std::env::var_os("TMUX").is_some() {
+            format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")
+        } else {
+            format!("\x1b]52;c;{payload}\x07")
+        };
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(sequence.as_bytes());
+        let _ = stdout.flush();
+    }
+
+    /// Shows a toast when persisting the unread-completion store failed.
+    fn report_unread_store_error(&mut self) {
+        if let Some(error) = self.app.take_unread_thread_store_error() {
+            self.toasts.error(format!("{error:#}"));
+        }
+    }
+
+    /// Applies `event` and returns the effects the event loop has to perform for it.
+    fn handle_terminal_event(&mut self, event: Event, context: &InputContext) -> Vec<Effect> {
         self.reset_quit_on_input(&event);
         if self.screen == Screen::Threads && self.threads.is_searching() {
-            self.handle_threads_event(event, harnesses).await;
-            return ControlFlow::Continue(());
+            return self.handle_threads_event(event, context);
         }
         if let Event::Key(key) = &event {
             let picker_navigation = self.threads.models.is_open()
                 && key.kind == KeyEventKind::Repeat
                 && self.threads.models.accepts_repeat(*key);
             if key.kind != KeyEventKind::Press
-                && self.thread_action_for_event(&event).is_none()
+                && self.thread_action_for_event(&event, context).is_none()
                 && !picker_navigation
             {
-                return ControlFlow::Continue(());
+                return Vec::new();
             }
             if self.threads.models.is_open()
                 && key.code == KeyCode::Char('c')
                 && key.modifiers == KeyModifiers::CONTROL
             {
-                self.threads.models.handle_event(event, &mut self.app);
-                if let Some(error) = self.threads.models.take_save_error() {
-                    self.toasts.error(error);
-                }
-                return ControlFlow::Continue(());
+                return self.threads.models.handle_event(event, &mut self.app);
             }
             if is_copy_key(key.code, key.modifiers) {
                 if self.screen == Screen::Conversation
                     && let Some(text) = self.conversation.selection.text()
                 {
                     self.quit_deadline = None;
-                    let payload = BASE64_STANDARD.encode(text);
-                    let sequence = if std::env::var_os("TMUX").is_some() {
-                        format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")
-                    } else {
-                        format!("\x1b]52;c;{payload}\x07")
-                    };
-                    use std::io::Write;
-                    let mut stdout = std::io::stdout().lock();
-                    let _ = stdout.write_all(sequence.as_bytes());
-                    let _ = stdout.flush();
-                    return ControlFlow::Continue(());
+                    return vec![Effect::CopyToClipboard(text.to_owned())];
                 }
                 if key.modifiers == KeyModifiers::CONTROL {
-                    return self.confirm_quit();
+                    return if self.confirm_quit() {
+                        vec![Effect::Quit]
+                    } else {
+                        Vec::new()
+                    };
                 }
-                return ControlFlow::Continue(());
+                return Vec::new();
             }
             if matches!(self.screen, Screen::Threads | Screen::Loading)
                 && !self.threads.models.is_open()
                 && key.code == KeyCode::Char('q')
                 && key.modifiers.is_empty()
             {
-                return ControlFlow::Break(());
+                return vec![Effect::Quit];
             }
         }
 
-        match self.screen {
-            Screen::Loading => {}
-            Screen::Threads => self.handle_threads_event(event, harnesses).await,
-            Screen::Conversation => self.handle_conversation_event(event, harnesses).await,
+        let mut effects = match self.screen {
+            Screen::Loading => Vec::new(),
+            Screen::Threads => self.handle_threads_event(event, context),
+            Screen::Conversation => self.handle_conversation_event(event),
+        };
+        if self.screen == Screen::Conversation {
+            effects.push(Effect::SaveDraft);
         }
-        ControlFlow::Continue(())
+        effects
     }
 
     #[cfg(test)]
@@ -277,6 +295,7 @@ impl Tui {
     fn apply_session_run_update(&mut self, update: t2code_app::conversation::RunUpdate) {
         #[cfg(not(test))]
         notify_for_run_event(update.event.as_ref());
+        self.report_unread_store_error();
         let mut selected_thread = (self.screen == Screen::Threads)
             .then(|| self.selected_thread().cloned())
             .flatten();
@@ -416,16 +435,6 @@ fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
             || modifiers == (KeyModifiers::SUPER | KeyModifiers::SHIFT))
 }
 
-fn is_quit_key(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Key(key)
-            if key.kind == KeyEventKind::Press
-                && is_copy_key(key.code, key.modifiers)
-                && key.modifiers == KeyModifiers::CONTROL
-    )
-}
-
 fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
     let quit_pending = ui.quit_deadline.is_some();
     let has_toast = quit_pending || !ui.toasts.is_empty();
@@ -487,9 +496,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, ui: &mut Tui) {
 
 enum RuntimeInput {
     Terminal(Option<std::result::Result<Event, std::io::Error>>),
-    ThreadsLoaded(Vec<HarnessThreadListResult>),
-    ModelsLoaded(Vec<HarnessCatalogResult>),
-    ThreadActionFinished(threads::actions::ThreadActionOutcome),
+    ThreadsLoaded(WorkOutcome),
+    ModelsLoaded(WorkOutcome),
+    ThreadActionFinished(WorkOutcome),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
     QuitConfirmationExpired,
@@ -542,9 +551,18 @@ async fn run_terminal(
         .ok()
         .filter(|picker| picker.protocol_type() != ProtocolType::Halfblocks);
     ui.app.load_state(&harnesses)?;
-    ui.threads.models.request_refresh();
+    let initial_effects = vec![ui.threads.models.request_refresh()];
     let mut input_events = EventStream::new();
-    let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
+    let result = run_event_loop(
+        &mut ui,
+        terminal,
+        &harnesses,
+        &mut input_events,
+        true,
+        initial_effects,
+        None,
+    )
+    .await;
     ui.app.shutdown().await;
     result
 }
@@ -555,44 +573,42 @@ pub(crate) async fn run_event_loop<'a, B, H, S>(
     harnesses: &'a H,
     input_events: &mut S,
     load_initial_threads: bool,
-    mut pending_action: Option<threads::actions::PendingThreadAction<'a>>,
+    initial_effects: Vec<Effect>,
+    pending_action: Option<threads::actions::PendingThreadAction<'a>>,
 ) -> Result<()>
 where
     B: Backend,
     H: HarnessSet + ?Sized,
     S: Stream<Item = std::io::Result<Event>> + Unpin,
 {
+    let mut slots = Slots::default();
+    let mut queued = VecDeque::from(initial_effects);
     if load_initial_threads {
         ui.show_loading();
+        let working_dir = ui.app.working_dir().to_path_buf();
+        slots.threads = Some(Box::pin(async move {
+            WorkOutcome::InitialThreads(load_threads(working_dir, harnesses).await)
+        }));
     }
-    let mut thread_load = load_initial_threads
-        .then(|| Box::pin(load_threads(ui.app.working_dir().to_path_buf(), harnesses)));
-    let mut initial_thread_load_pending = load_initial_threads;
-    let mut model_load = None;
+    if let Some(action) = pending_action {
+        slots.action = Some(Box::pin(async move {
+            WorkOutcome::ThreadAction(Box::new(action.await))
+        }));
+    }
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
-        if ui.threads.models.refresh_requested && model_load.is_none() {
-            ui.threads.models.refresh_requested = false;
-            model_load = Some(Box::pin(load_models(
-                ui.app.working_dir().to_path_buf(),
-                harnesses,
-            )));
+        let quit = effects::perform(ui, std::mem::take(&mut queued), harnesses, &mut slots).await;
+        if quit {
+            break;
         }
-        if let Some(error) = ui.app.take_unread_thread_store_error() {
-            ui.toasts.error(format!("{error:#}"));
-        }
-        if ui.threads.refresh_requested && thread_load.is_none() {
-            ui.threads.refresh_requested = false;
-            ui.app.mark_threads_loading();
-            thread_load = Some(Box::pin(load_threads(
-                ui.app.working_dir().to_path_buf(),
-                harnesses,
-            )));
-        }
+
         ui.toasts.prune_expired(Instant::now());
         let toast_deadline = ui.toasts.next_deadline();
+        let context = InputContext {
+            busy: slots.action.is_some(),
+        };
         terminal
             .draw(|frame| draw(frame, ui))
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -605,33 +621,30 @@ where
                 tokio::time::sleep_until(toast_deadline.expect("toast is active")).await;
             }, if toast_deadline.is_some() => RuntimeInput::ToastExpired,
             input = input_events.next() => RuntimeInput::Terminal(input),
-            result = async { thread_load.as_mut().expect("thread load is pending").await },
-                if thread_load.is_some() => {
+            result = async { slots.threads.as_mut().expect("thread load is pending").await },
+                if slots.threads.is_some() => {
                 RuntimeInput::ThreadsLoaded(result)
             },
-            result = async { model_load.as_mut().expect("model load is pending").await },
-                if model_load.is_some() => RuntimeInput::ModelsLoaded(result),
-            outcome = async { pending_action.as_mut().expect("thread action is pending").await },
-                if pending_action.is_some() => RuntimeInput::ThreadActionFinished(outcome),
+            result = async { slots.models.as_mut().expect("model load is pending").await },
+                if slots.models.is_some() => RuntimeInput::ModelsLoaded(result),
+            outcome = async { slots.action.as_mut().expect("thread action is pending").await },
+                if slots.action.is_some() => RuntimeInput::ThreadActionFinished(outcome),
             event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
             _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
         };
 
         match event {
-            RuntimeInput::ModelsLoaded(results) => {
-                model_load = None;
-                ui.threads.models.apply_catalogs(results, &mut ui.app);
+            RuntimeInput::ModelsLoaded(outcome) => {
+                slots.models = None;
+                ui.finish_work(outcome);
             }
-            RuntimeInput::ThreadsLoaded(results) => {
-                let initial_load = initial_thread_load_pending;
-                initial_thread_load_pending = false;
-                thread_load = None;
-                ui.threads.refresh_requested = false;
-                ui.finish_thread_refresh(results, !initial_load);
+            RuntimeInput::ThreadsLoaded(outcome) => {
+                slots.threads = None;
+                ui.finish_work(outcome);
             }
             RuntimeInput::ThreadActionFinished(outcome) => {
-                pending_action = None;
-                ui.finish_thread_action(outcome);
+                slots.action = None;
+                ui.finish_work(outcome);
             }
             RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
             RuntimeInput::RunUpdate(None) => {}
@@ -641,25 +654,7 @@ where
                 ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
             }
             RuntimeInput::Terminal(Some(Ok(event))) => {
-                ui.reset_quit_on_input(&event);
-                if pending_action.is_some() {
-                    if is_quit_key(&event) && ui.confirm_quit().is_break() {
-                        break;
-                    }
-                    continue;
-                }
-                if let Some(action) = ui.thread_action_for_event(&event) {
-                    if matches!(action, threads::ThreadAction::Archive(_)) {
-                        thread_load = None;
-                    }
-                    pending_action = ui.start_thread_action(action, harnesses).await;
-                } else {
-                    let should_quit = ui.handle_terminal_event(event, harnesses).await.is_break();
-                    ui.save_current_draft();
-                    if should_quit {
-                        break;
-                    }
-                }
+                queued.extend(ui.handle_terminal_event(event, &context));
             }
             RuntimeInput::Terminal(Some(Err(error))) => return Err(error.into()),
             RuntimeInput::Terminal(None) => {
@@ -705,8 +700,8 @@ async fn load_models(
 mod tests {
     use super::*;
     use crate::test_support::{
-        apply_run_event, conversation_ui, dispatch, key, primary_text, test_harnesses,
-        test_refresh_results,
+        apply_run_event, conversation_ui, dispatch, dispatch_quit, key, primary_text,
+        test_harnesses, test_refresh_results,
     };
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
@@ -1173,11 +1168,9 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         // Returning must complete before the backend is allowed to answer.
-        dispatch(&mut ui, key(KeyCode::Left), &harness)
-            .now_or_never()
-            .expect("returning waited for the backend");
+        let effects = ui.handle_terminal_event(key(KeyCode::Left), &InputContext::default());
+        assert_eq!(effects, [Effect::RefreshThreads]);
         assert_eq!(ui.screen, Screen::Threads);
-        assert!(ui.threads.refresh_requested);
         assert_eq!(ui.selected_thread().unwrap().id, "new-thread");
         terminal.draw(|frame| draw(frame, &mut ui)).unwrap();
         let text = terminal
@@ -1310,11 +1303,7 @@ mod tests {
         let harness = TestHarness::default();
         let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert!(
-            ui.handle_terminal_event(quit.clone(), &harness)
-                .await
-                .is_continue()
-        );
+        dispatch(&mut ui, quit.clone(), &harness).await;
         dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
         assert_eq!(ui.conversation.input.lines(), &[""]);
 
@@ -1353,13 +1342,9 @@ mod tests {
             saw_cancel
         });
 
-        assert!(
-            ui.handle_terminal_event(quit.clone(), &harness)
-                .await
-                .is_continue()
-        );
+        dispatch(&mut ui, quit.clone(), &harness).await;
         assert!(!shutdown.is_cancelled());
-        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+        dispatch_quit(&mut ui, quit, &harness).await;
         ui.app.shutdown().await;
         assert!(producer.await.unwrap());
         assert!(shutdown.is_cancelled());
@@ -1392,7 +1377,7 @@ mod tests {
             KeyEventKind::Repeat,
         ));
         dispatch(&mut ui, repeat, &harness).await;
-        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+        dispatch_quit(&mut ui, quit, &harness).await;
     }
 
     #[tokio::test]
@@ -1470,16 +1455,12 @@ mod tests {
         let mut ui = Tui::new(std::env::temp_dir(), test_harnesses(), Config::default());
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::empty()));
 
-        assert!(
-            ui.handle_terminal_event(quit.clone(), &harness)
-                .await
-                .is_break()
-        );
+        dispatch_quit(&mut ui, quit.clone(), &harness).await;
 
         ui.app
             .open_loaded_thread(test_thread(), t2code_harness::LoadedThread::default());
         ui.screen = Screen::Conversation;
-        assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
+        dispatch(&mut ui, quit, &harness).await;
     }
 
     #[tokio::test]

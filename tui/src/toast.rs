@@ -12,7 +12,6 @@ use unicode_width::UnicodeWidthStr;
 use super::wrapping::{truncate_with_ellipsis, wrap_with_indent};
 
 const ERROR_TOAST_DURATION: Duration = Duration::from_secs(5);
-#[cfg(test)]
 const WARNING_TOAST_DURATION: Duration = Duration::from_secs(3);
 const MAX_VISIBLE_TOASTS: usize = 3;
 const MAX_TOAST_WIDTH: u16 = 56;
@@ -24,11 +23,36 @@ pub(crate) enum ToastKind {
     Error,
 }
 
+impl ToastKind {
+    fn duration(self) -> Duration {
+        match self {
+            Self::Warning => WARNING_TOAST_DURATION,
+            Self::Error => ERROR_TOAST_DURATION,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Toast {
     pub(crate) kind: ToastKind,
     pub(crate) message: String,
     pub(crate) expires_at: Instant,
+}
+
+impl Toast {
+    /// Creates a toast that expires after the duration of its kind.
+    pub(crate) fn new(kind: ToastKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into().trim().to_owned(),
+            expires_at: Instant::now() + kind.duration(),
+        }
+    }
+
+    /// Creates an error toast.
+    pub(crate) fn error(message: impl Into<String>) -> Self {
+        Self::new(ToastKind::Error, message)
+    }
 }
 
 #[derive(Default)]
@@ -38,28 +62,23 @@ pub(crate) struct Toasts {
 
 impl Toasts {
     pub(crate) fn error(&mut self, message: impl Into<String>) {
-        self.push(ToastKind::Error, message, ERROR_TOAST_DURATION);
+        self.push(Toast::error(message));
     }
 
     #[cfg(test)]
     pub(crate) fn warning(&mut self, message: impl Into<String>) {
-        self.push(ToastKind::Warning, message, WARNING_TOAST_DURATION);
+        self.push(Toast::new(ToastKind::Warning, message));
     }
 
-    fn push(&mut self, kind: ToastKind, message: impl Into<String>, duration: Duration) {
-        let now = Instant::now();
-        self.prune_expired(now);
-        let message = message.into().trim().to_owned();
-        if message.is_empty() {
+    /// Shows `toast`, replacing an identical one and dropping the oldest beyond the limit.
+    pub(crate) fn push(&mut self, toast: Toast) {
+        if toast.message.is_empty() {
             return;
         }
+        self.prune_expired(Instant::now());
         self.items
-            .retain(|existing| !(existing.kind == kind && existing.message == message));
-        self.items.push(Toast {
-            kind,
-            message,
-            expires_at: now + duration,
-        });
+            .retain(|existing| !(existing.kind == toast.kind && existing.message == toast.message));
+        self.items.push(toast);
         if self.items.len() > MAX_VISIBLE_TOASTS {
             let overflow = self.items.len() - MAX_VISIBLE_TOASTS;
             self.items.drain(..overflow);

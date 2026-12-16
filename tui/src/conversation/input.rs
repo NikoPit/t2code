@@ -7,9 +7,9 @@ use ratatui::style::Style;
 use ratatui_image::{Resize, picker::Picker, protocol::Protocol};
 use ratatui_textarea::{TextArea, WrapMode};
 use t2code_app::conversation::TranscriptContent;
-use t2code_harness::{ApprovalDecision, HarnessSet, PromptImage};
+use t2code_harness::{ApprovalDecision, ElicitationRequest, HarnessSet, PromptImage};
 
-use super::super::{Screen, Tui};
+use super::super::{Screen, Tui, effects::Effect, toast::Toast};
 use super::{ConversationView, ElicitationCommand, PendingImage};
 
 pub(crate) type ClipboardImageLoader =
@@ -86,6 +86,7 @@ pub(crate) fn image_preview(picker: &Picker, image: &PromptImage) -> Option<Prot
 impl Tui {
     pub(crate) fn open_conversation(&mut self) {
         self.app.mark_focused_completion_seen();
+        self.report_unread_store_error();
         let sent_image_previews = std::mem::take(&mut self.conversation.sent_image_previews);
         self.conversation = ConversationView::default();
         self.conversation.sent_image_previews = sent_image_previews;
@@ -131,45 +132,42 @@ impl Tui {
         self.screen = Screen::Conversation;
     }
 
-    pub(crate) async fn handle_conversation_event(
-        &mut self,
-        event: Event,
-        harnesses: &(impl HarnessSet + ?Sized),
-    ) {
+    /// Applies `event` to the conversation and returns the effects the loop has to perform.
+    pub(crate) fn handle_conversation_event(&mut self, event: Event) -> Vec<Effect> {
         if self.threads.models.is_open() {
-            self.threads.models.handle_event(event, &mut self.app);
-            if let Some(error) = self.threads.models.take_save_error() {
-                self.toasts.error(error);
-            }
-            return;
+            return self.threads.models.handle_event(event, &mut self.app);
         }
         match event {
-            Event::Key(key) => self.handle_conversation_key(key, harnesses).await,
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.conversation.scroll_history_lines(3),
-                MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
-                MouseEventKind::Moved => {
-                    self.conversation
-                        .set_hover_position(Some((mouse.column, mouse.row)));
-                }
-                MouseEventKind::Down(MouseButton::Left) => {
-                    if self
-                        .conversation
-                        .remove_pending_image_at(mouse.column, mouse.row)
-                    {
-                        return;
+            Event::Key(key) => self.handle_conversation_key(key),
+            Event::Mouse(mouse) => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => self.conversation.scroll_history_lines(3),
+                    MouseEventKind::ScrollDown => self.conversation.scroll_history_lines(-3),
+                    MouseEventKind::Moved => {
+                        self.conversation
+                            .set_hover_position(Some((mouse.column, mouse.row)));
                     }
-                    match self.conversation.link_at(mouse.column, mouse.row) {
-                        Some(url) => {
-                            if let Err(error) = open::that(&url) {
-                                self.toasts.error(format!("Could not open link: {error}"));
-                            }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if self
+                            .conversation
+                            .remove_pending_image_at(mouse.column, mouse.row)
+                        {
+                            return Vec::new();
                         }
-                        None => self.conversation.selection.mouse(mouse),
+                        match self.conversation.link_at(mouse.column, mouse.row) {
+                            Some(url) => {
+                                return vec![Effect::OpenUrl {
+                                    url,
+                                    elicitation: None,
+                                }];
+                            }
+                            None => self.conversation.selection.mouse(mouse),
+                        }
                     }
+                    _ => self.conversation.selection.mouse(mouse),
                 }
-                _ => self.conversation.selection.mouse(mouse),
-            },
+                Vec::new()
+            }
             Event::Paste(text) => {
                 let session = self
                     .app
@@ -177,41 +175,37 @@ impl Tui {
                     .focused_session()
                     .expect("thread is open");
                 if !session.approvals.is_empty() {
-                    return;
+                    return Vec::new();
                 }
                 if let Some(request) = session.elicitations.front().cloned() {
                     if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
                         state.handle_paste(&request, &text);
                     }
-                    return;
+                    return Vec::new();
                 }
                 if text.is_empty() {
-                    self.paste_image(true);
-                } else {
-                    self.conversation.reset_prompt_history_navigation();
-                    self.conversation.input.insert_str(text);
+                    return self.paste_image();
                 }
+                self.conversation.reset_prompt_history_navigation();
+                self.conversation.input.insert_str(text);
+                Vec::new()
             }
-            _ => {}
+            _ => Vec::new(),
         }
     }
 
-    async fn handle_conversation_key(
-        &mut self,
-        key: KeyEvent,
-        harnesses: &(impl HarnessSet + ?Sized),
-    ) {
+    fn handle_conversation_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if self.conversation.context_open {
             if key.code == KeyCode::Esc
                 || (key.code == KeyCode::Char('q') && key.modifiers.is_empty())
             {
                 self.conversation.context_open = false;
             }
-            return;
+            return Vec::new();
         }
         if key.code == KeyCode::Esc && self.conversation.selection.active() {
             self.conversation.selection.clear();
-            return;
+            return Vec::new();
         }
         let session = self
             .app
@@ -222,13 +216,12 @@ impl Tui {
         let has_elicitation = !session.elicitations.is_empty();
         if key.code == KeyCode::Esc {
             if !has_approval && has_elicitation {
-                self.handle_elicitation_key(key).await;
-                return;
+                return self.handle_elicitation_key(key);
             }
             if !self.app.cancel_run() && !self.toasts.clear() {
-                self.show_threads();
+                return self.show_threads();
             }
-            return;
+            return Vec::new();
         }
 
         if key.code == KeyCode::Char('t')
@@ -238,7 +231,7 @@ impl Tui {
             self.conversation.expanded_activity_groups =
                 !self.conversation.expanded_activity_groups;
             self.conversation.invalidate_transcript_cache();
-            return;
+            return Vec::new();
         }
 
         if key.code == KeyCode::Char('t')
@@ -247,7 +240,7 @@ impl Tui {
         {
             self.conversation.full_activity_details = !self.conversation.full_activity_details;
             self.conversation.invalidate_transcript_cache();
-            return;
+            return Vec::new();
         }
 
         if !has_elicitation
@@ -260,18 +253,15 @@ impl Tui {
                 .iter()
                 .all(|line| line.is_empty())
         {
-            self.show_threads();
-            return;
+            return self.show_threads();
         }
 
         if has_approval {
-            self.handle_approval_key(key).await;
-            return;
+            return self.handle_approval_key(key);
         }
 
         if has_elicitation {
-            self.handle_elicitation_key(key).await;
-            return;
+            return self.handle_elicitation_key(key);
         }
 
         let input = self.conversation.input.lines().join("\n");
@@ -284,12 +274,12 @@ impl Tui {
                         .command_suggestion_selected
                         .checked_sub(1)
                         .unwrap_or(suggestions.len() - 1);
-                    return;
+                    return Vec::new();
                 }
                 KeyCode::Down => {
                     self.conversation.command_suggestion_selected =
                         (self.conversation.command_suggestion_selected + 1) % suggestions.len();
-                    return;
+                    return Vec::new();
                 }
                 KeyCode::Tab | KeyCode::Enter => {
                     let index = self
@@ -300,28 +290,28 @@ impl Tui {
                     self.conversation
                         .set_input_text(suggestions[index].0.name());
                     self.conversation.command_suggestion_selected = 0;
-                    return;
+                    return Vec::new();
                 }
                 _ => {}
             }
         }
 
-        if key.code == KeyCode::Tab && key.modifiers.is_empty() {
-            if let Some(completed) = super::commands::complete(&input) {
-                self.conversation.reset_prompt_history_navigation();
-                self.conversation.set_input_text(completed);
-                return;
-            }
+        if key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+            && let Some(completed) = super::commands::complete(&input)
+        {
+            self.conversation.reset_prompt_history_navigation();
+            self.conversation.set_input_text(completed);
+            return Vec::new();
         }
 
         if key.code == KeyCode::Enter {
             self.conversation.reset_prompt_history_navigation();
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 self.conversation.input.insert_newline();
-            } else {
-                self.submit_prompt(harnesses).await;
+                return Vec::new();
             }
-            return;
+            return vec![Effect::SubmitPrompt];
         }
 
         if key.code == KeyCode::Backspace
@@ -333,12 +323,11 @@ impl Tui {
                 .all(|line| line.is_empty())
             && self.conversation.remove_last_pending_image()
         {
-            return;
+            return Vec::new();
         }
 
         if is_image_paste_key(key.code, key.modifiers) {
-            self.paste_image(true);
-            return;
+            return self.paste_image();
         }
 
         if !self.handle_prompt_history_key(key)
@@ -348,6 +337,7 @@ impl Tui {
         {
             self.conversation.reset_prompt_history_navigation();
         }
+        Vec::new()
     }
 
     fn handle_prompt_history_key(&mut self, key: KeyEvent) -> bool {
@@ -430,17 +420,22 @@ impl Tui {
         true
     }
 
-    fn paste_image(&mut self, report_error: bool) {
+    /// Adds the image on the clipboard, or returns a toast when there is none.
+    fn paste_image(&mut self) -> Vec<Effect> {
         match (self.clipboard_image_loader)(self.image_picker.clone()) {
-            Ok((image, preview)) => self.conversation.add_pasted_image(image, preview),
-            Err(error) if report_error => self.toasts.error(format!("Image paste failed: {error}")),
-            Err(_) => {}
+            Ok((image, preview)) => {
+                self.conversation.add_pasted_image(image, preview);
+                Vec::new()
+            }
+            Err(error) => vec![Effect::Toast(Toast::error(format!(
+                "Image paste failed: {error}"
+            )))],
         }
     }
 
-    async fn handle_approval_key(&mut self, key: KeyEvent) {
+    fn handle_approval_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if self.handle_history_scroll_key(key.code) {
-            return;
+            return Vec::new();
         }
         let decision = match key.code {
             KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Allow),
@@ -456,16 +451,17 @@ impl Tui {
                 .approvals
                 .front(),
         ) {
-            let id = approval.id.clone();
-            if let Err(error) = self.app.respond_to_approval(id, decision).await {
-                self.toasts.error(error.to_string());
-            }
+            return vec![Effect::RespondToApproval {
+                id: approval.id.clone(),
+                decision,
+            }];
         }
+        Vec::new()
     }
 
-    async fn handle_elicitation_key(&mut self, key: KeyEvent) {
+    fn handle_elicitation_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if self.handle_history_scroll_key(key.code) {
-            return;
+            return Vec::new();
         }
         let Some(request) = self
             .app
@@ -476,36 +472,57 @@ impl Tui {
             .front()
             .cloned()
         else {
-            return;
+            return Vec::new();
         };
         let command = self
             .conversation
             .sync_elicitation(Some(&request))
             .and_then(|state| state.handle_key(&request, key));
         match command {
-            Some(ElicitationCommand::Respond(action)) => {
-                if let Err(error) = self.app.respond_to_elicitation(request.id, action).await {
-                    self.toasts.error(error.to_string());
-                }
-            }
-            Some(ElicitationCommand::OpenUrl(url)) => {
-                let result = open::that(&url).map_err(|error| error.to_string());
-                if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
-                    state.mark_url_opened(result);
-                }
-            }
-            None => {}
+            Some(ElicitationCommand::Respond(action)) => vec![Effect::RespondToElicitation {
+                id: request.id,
+                action,
+            }],
+            Some(ElicitationCommand::OpenUrl(url)) => vec![Effect::OpenUrl {
+                url,
+                elicitation: Some(request),
+            }],
+            None => Vec::new(),
         }
     }
 
-    async fn submit_prompt(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
+    /// Opens `url`, reporting the outcome to `elicitation`'s prompt or as an error toast.
+    pub(crate) fn open_url(&mut self, url: &str, elicitation: Option<&ElicitationRequest>) {
+        let result = open::that(url).map_err(|error| error.to_string());
+        match elicitation {
+            Some(request) => {
+                if let Some(state) = self.conversation.sync_elicitation(Some(request)) {
+                    state.mark_url_opened(result);
+                }
+            }
+            None => {
+                if let Err(error) = result {
+                    self.toasts.error(format!("Could not open link: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Sends the prompt in the composer and returns the effects its command asks for.
+    pub(crate) async fn submit_prompt(
+        &mut self,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) -> Vec<Effect> {
         let prompt = self.conversation.input.lines().join("\n");
+        let mut effects = Vec::new();
         if let Some(command) = super::commands::parse(&prompt) {
             match command {
                 super::commands::Command::Fork => {
                     match self.app.fork_focused_thread(harnesses).await {
                         Ok(()) => self.open_conversation(),
-                        Err(error) => self.toasts.error(format!("{error:#}")),
+                        Err(error) => {
+                            effects.push(Effect::Toast(Toast::error(format!("{error:#}"))));
+                        }
                     }
                 }
                 super::commands::Command::Model => {
@@ -521,14 +538,14 @@ impl Tui {
                     let current_model = current_thread
                         .map(|thread| thread.model.clone())
                         .filter(|model| !model.is_empty() && model != "unknown");
-                    self.threads.models.open(
+                    effects.extend(self.threads.models.open(
                         Some(&harness_id),
                         self.app.focused_model_settings(),
                         ModelPickerTarget::CurrentThread {
                             harness_id: harness_id.clone(),
                             current_model,
                         },
-                    );
+                    ));
                     self.conversation.clear_prompt();
                 }
                 super::commands::Command::Context => {
@@ -536,7 +553,7 @@ impl Tui {
                     self.conversation.context_open = true;
                 }
             }
-            return;
+            return effects;
         }
         let pending_images = std::mem::take(&mut self.conversation.pending_images);
         let images = pending_images
@@ -570,9 +587,10 @@ impl Tui {
             }
             Err(error) => {
                 self.conversation.pending_images = pending_images;
-                self.toasts.error(format!("{error:#}"));
+                effects.push(Effect::Toast(Toast::error(format!("{error:#}"))));
             }
         }
+        effects
     }
 }
 

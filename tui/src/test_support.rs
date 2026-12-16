@@ -1,4 +1,7 @@
-use super::{HarnessDescriptor, Screen, Tui};
+use super::{
+    HarnessDescriptor, Screen, Tui,
+    effects::{self, InputContext},
+};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui_image::{picker::Picker, protocol::Protocol};
 use t2code_app::{
@@ -78,12 +81,22 @@ pub(super) fn mouse_scroll(kind: MouseEventKind) -> Event {
     })
 }
 
+/// Handles `event` and performs the effects it asks for, as the event loop does.
 pub(super) async fn dispatch(ui: &mut Tui, event: Event, harnesses: &(impl HarnessSet + ?Sized)) {
     assert!(
-        ui.handle_terminal_event(event, harnesses)
-            .await
-            .is_continue()
+        !dispatch_quit(ui, event, harnesses).await,
+        "unexpected quit"
     );
+}
+
+/// Handles `event`, performs its effects and returns whether it asked the app to quit.
+pub(super) async fn dispatch_quit(
+    ui: &mut Tui,
+    event: Event,
+    harnesses: &(impl HarnessSet + ?Sized),
+) -> bool {
+    let effects = ui.handle_terminal_event(event, &InputContext::default());
+    effects::perform_all(ui, effects, harnesses).await
 }
 
 pub(super) fn apply_run_event(ui: &mut Tui, event: RunEvent) {

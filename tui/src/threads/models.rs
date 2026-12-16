@@ -17,7 +17,7 @@ use t2code_harness::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::wrapping::truncate_with_ellipsis;
+use crate::{effects::Effect, toast::Toast, wrapping::truncate_with_ellipsis};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PickerModel {
@@ -65,17 +65,10 @@ pub(crate) struct ModelPickerView {
     pub(crate) loading: bool,
     error: Option<String>,
     harness_errors: Vec<String>,
-    pub(crate) refresh_requested: bool,
     target: ModelPickerTarget,
-    save_error: Option<String>,
 }
 
 impl ModelPickerView {
-    /// Takes the error from the last failed model save, if any.
-    pub(crate) fn take_save_error(&mut self) -> Option<String> {
-        self.save_error.take()
-    }
-
     fn find_model(&self, harness_id: Option<&HarnessId>, model_id: &str) -> Option<&PickerModel> {
         if let Some(harness_id) = harness_id.filter(|id| !id.is_empty())
             && let Some(entry) = self
@@ -97,27 +90,30 @@ impl ModelPickerView {
         self.stage.is_some()
     }
 
-    pub(crate) fn request_refresh(&mut self) {
+    /// Marks the catalog as loading and returns the effect that lists it again.
+    pub(crate) fn request_refresh(&mut self) -> Effect {
         self.loading = true;
         self.error = None;
         self.harness_errors.clear();
-        self.refresh_requested = true;
+        Effect::RefreshModels
     }
 
+    /// Shows the picker and returns the effect that lists the catalog when it is still empty.
     pub(crate) fn open(
         &mut self,
         harness_id: Option<&HarnessId>,
         settings: &ModelSettings,
         target: ModelPickerTarget,
-    ) {
+    ) -> Vec<Effect> {
         self.target = target;
         self.model_search = Search::default();
         self.effort_search = Search::default();
         let selected = self.initial_model_index(harness_id, settings);
         self.stage = Some(Stage::Models { selected });
         if self.models.is_empty() && !self.loading {
-            self.request_refresh();
+            return vec![self.request_refresh()];
         }
+        Vec::new()
     }
 
     /// Merges per-harness model catalog results into the picker.
@@ -479,7 +475,8 @@ impl ModelPickerView {
         self.reconcile_selection();
     }
 
-    pub(crate) fn handle_event(&mut self, event: Event, app: &mut App) {
+    /// Applies `event` to the picker and returns the effects the loop has to perform.
+    pub(crate) fn handle_event(&mut self, event: Event, app: &mut App) -> Vec<Effect> {
         let searching = self.search().active;
         let code = match event {
             Event::Paste(text) if searching => {
@@ -487,14 +484,14 @@ impl ModelPickerView {
                     .query
                     .extend(text.chars().filter(|ch| !ch.is_control()));
                 self.reconcile_selection();
-                return;
+                return Vec::new();
             }
             Event::Key(key) => {
                 if key.code == KeyCode::Esc && key.modifiers.is_empty()
                     || key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL
                 {
                     self.cancel();
-                    return;
+                    return Vec::new();
                 }
                 if let Some(code) = Self::navigation_key(key, searching) {
                     code
@@ -504,49 +501,44 @@ impl ModelPickerView {
                             self.search_mut().query.pop();
                         }
                         KeyCode::Char(ch) if !ch.is_control() => self.search_mut().query.push(ch),
-                        KeyCode::Enter => {
-                            self.accept(app);
-                            return;
-                        }
-                        _ => return,
+                        KeyCode::Enter => return self.accept(app),
+                        _ => return Vec::new(),
                     }
                     self.reconcile_selection();
-                    return;
+                    return Vec::new();
                 } else if key.modifiers.is_empty()
                     || key.code == KeyCode::Char('/') && key.modifiers == KeyModifiers::SHIFT
                 {
                     key.code
                 } else {
-                    return;
+                    return Vec::new();
                 }
             }
             Event::Mouse(mouse) if mouse.modifiers.is_empty() => match mouse.kind {
                 MouseEventKind::ScrollUp => KeyCode::Up,
                 MouseEventKind::ScrollDown => KeyCode::Down,
-                _ => return,
+                _ => return Vec::new(),
             },
-            _ => return,
+            _ => return Vec::new(),
         };
         if matches!(code, KeyCode::Left | KeyCode::Char('h')) {
             if matches!(self.stage, Some(Stage::Efforts { .. })) {
                 self.go_back();
             }
-            return;
+            return Vec::new();
         }
         if code == KeyCode::Char('/') {
             self.search_mut().active = true;
-            return;
+            return Vec::new();
         }
         if (self.error.is_some() || !self.harness_errors.is_empty()) && code == KeyCode::Char('r') {
-            self.request_refresh();
-            return;
+            return vec![self.request_refresh()];
         }
         if self.loading || self.models.is_empty() {
-            return;
+            return Vec::new();
         }
         if code == KeyCode::Enter {
-            self.accept(app);
-            return;
+            return self.accept(app);
         }
         if let KeyCode::Char(ch @ '1'..='9') = code {
             let index = ch as usize - '1' as usize;
@@ -557,22 +549,22 @@ impl ModelPickerView {
                     self.stage = Some(Stage::Models {
                         selected: Some(index),
                     });
-                    self.accept(app);
+                    return self.accept(app);
                 }
                 Some(Stage::Efforts { model, .. }) if index < self.efforts(model).len() => {
                     self.stage = Some(Stage::Efforts {
                         model,
                         selected: index,
                     });
-                    self.accept(app);
+                    return self.accept(app);
                 }
                 _ => {}
             }
-            return;
+            return Vec::new();
         }
         let selectable = self.selectable_indices();
         if selectable.is_empty() {
-            return;
+            return Vec::new();
         }
         let page_size = self.visible_rows.max(1);
         match self.stage.as_mut() {
@@ -590,28 +582,28 @@ impl ModelPickerView {
             }
             None => {}
         }
+        Vec::new()
     }
 
-    fn accept(&mut self, app: &mut App) {
+    fn accept(&mut self, app: &mut App) -> Vec<Effect> {
         if self.loading || self.error.is_some() {
-            return;
+            return Vec::new();
         }
         if self.visible_indices().is_empty() {
             self.go_back();
-            return;
+            return Vec::new();
         }
         match self.stage {
             Some(Stage::Models { selected }) => {
                 let Some(model) = selected else {
-                    return;
+                    return Vec::new();
                 };
                 if !self.is_model_enabled(model) {
-                    return;
+                    return Vec::new();
                 }
                 let efforts = self.efforts(model);
                 if efforts.len() == 1 && !matches!(efforts[0].effort.as_str(), "max" | "ultra") {
-                    self.apply_selection(model, &efforts[0].effort, app);
-                    return;
+                    return self.apply_selection(model, &efforts[0].effort, app);
                 }
                 let (current_harness, current) = match &self.target {
                     ModelPickerTarget::NewThread => {
@@ -643,31 +635,37 @@ impl ModelPickerView {
                     .unwrap_or(0);
                 self.stage = Some(Stage::Efforts { model, selected });
                 self.effort_search = Search::default();
+                Vec::new()
             }
             Some(Stage::Efforts { model, selected }) => {
-                self.apply_selection(model, &self.efforts(model)[selected].effort, app);
+                self.apply_selection(model, &self.efforts(model)[selected].effort, app)
             }
-            None => {}
+            None => Vec::new(),
         }
     }
 
-    fn apply_selection(&mut self, model: usize, effort: &str, app: &mut App) {
+    /// Records the chosen model and returns a toast effect when saving it failed.
+    fn apply_selection(&mut self, model: usize, effort: &str, app: &mut App) -> Vec<Effect> {
         let entry = &self.models[model];
         let settings = ModelSettings {
             model: Some(entry.model.id.clone()),
             reasoning_effort: (effort != "default").then(|| effort.to_owned()),
         };
+        let mut effects = Vec::new();
         match &self.target {
             ModelPickerTarget::NewThread => {
                 if let Err(error) =
                     app.save_new_thread_model(Some(entry.harness_id.clone()), settings)
                 {
-                    self.save_error = Some(format!("Could not save model selection: {error:#}"));
+                    effects.push(Effect::Toast(Toast::error(format!(
+                        "Could not save model selection: {error:#}"
+                    ))));
                 }
             }
             ModelPickerTarget::CurrentThread { .. } => app.set_focused_model_settings(settings),
         }
         self.stage = None;
+        effects
     }
 
     pub(super) fn footer(
@@ -869,6 +867,7 @@ mod tests {
     use super::*;
     use crate::{
         HarnessDescriptor, Screen, Tui,
+        effects::InputContext,
         test_support::{dispatch, key, mouse_scroll, test_harnesses, test_refresh_results},
     };
     use std::sync::Arc;
@@ -1417,7 +1416,10 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
         for code in ['n', 'a', 'w'] {
             let event = key(KeyCode::Char(code));
-            assert!(ui.thread_action_for_event(&event).is_none());
+            assert!(
+                ui.thread_action_for_event(&event, &InputContext::default())
+                    .is_none()
+            );
             dispatch(&mut ui, event, &harness).await;
         }
         assert!(harness.created_settings.lock().unwrap().is_empty());
@@ -1454,7 +1456,8 @@ mod tests {
             test_harnesses(),
             t2code_app::Config::default(),
         );
-        ui.threads.models.request_refresh();
+        // Mark the catalog as loading without performing the listing it asks for.
+        let _ = ui.threads.models.request_refresh();
         dispatch(&mut ui, key(KeyCode::Char('n')), &harness).await;
         assert!(harness.created_settings.lock().unwrap().is_empty());
         dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
@@ -1472,8 +1475,9 @@ mod tests {
         assert!(text.contains("catalog unavailable"));
         assert!(!text.contains("r Retry"));
         dispatch(&mut ui, key(KeyCode::Char('r')), &harness).await;
-        assert!(ui.threads.models.loading);
-        assert!(ui.threads.models.refresh_requested);
+        let text = render(&mut ui, 100, 14);
+        assert!(!text.contains("catalog unavailable"));
+        assert!(text.contains("Test model"));
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
         assert!(!ui.threads.models.is_open());
         ui.threads.models.apply_catalogs(
