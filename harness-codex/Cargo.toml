@@ -4,11 +4,16 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-agent-client-protocol.workspace = true
-t2code-harness.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-t2code-harness-acp.workspace = true
+shlex.workspace = true
+t2code-harness.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
+tokio-util.workspace = true
+which.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true
