@@ -10,7 +10,7 @@ use t2code_harness::{
 };
 
 use super::{
-    PendingFollowUp, PromptSubmission, TranscriptContent, TranscriptEntry, TranscriptMessageId,
+    PendingSteer, PromptSubmission, TranscriptContent, TranscriptEntry, TranscriptMessageId,
 };
 
 /// Backend session handle plus whether a prompt turn is running on it.
@@ -75,7 +75,7 @@ pub struct ThreadSession {
     pub(crate) model_settings: ModelSettings,
     pub current_thread: Option<HarnessThread>,
     pub transcript: Vec<TranscriptEntry>,
-    pub pending_follow_ups: Vec<PendingFollowUp>,
+    pub pending_steers: Vec<PendingSteer>,
     pub session: SessionState,
     pub context_usage: Option<ContextUsage>,
     active_run_transcript_start: usize,
@@ -84,7 +84,7 @@ pub struct ThreadSession {
     pub approvals: VecDeque<ApprovalRequest>,
     pub elicitations: VecDeque<ElicitationRequest>,
     next_local_entry_id: usize,
-    next_follow_up_id: u64,
+    next_steer_id: u64,
 }
 
 impl ThreadSession {
@@ -95,7 +95,7 @@ impl ThreadSession {
             model_settings: ModelSettings::default(),
             current_thread: None,
             transcript: Vec::new(),
-            pending_follow_ups: Vec::new(),
+            pending_steers: Vec::new(),
             session: SessionState::Disconnected,
             context_usage: None,
             active_run_transcript_start: 0,
@@ -104,7 +104,7 @@ impl ThreadSession {
             approvals: VecDeque::new(),
             elicitations: VecDeque::new(),
             next_local_entry_id: 0,
-            next_follow_up_id: 0,
+            next_steer_id: 0,
         }
     }
 
@@ -141,7 +141,7 @@ impl ThreadSession {
         self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
-        self.pending_follow_ups.clear();
+        self.pending_steers.clear();
         self.status = None;
     }
 
@@ -315,13 +315,13 @@ impl ThreadSession {
                     self.sync_background_status();
                 }
             }
-            RunEvent::FollowUpAccepted { id, text } => {
+            RunEvent::SteerAccepted { id, text } => {
                 if let Some(index) = self
-                    .pending_follow_ups
+                    .pending_steers
                     .iter()
                     .position(|pending| pending.id == id)
                 {
-                    let pending = self.pending_follow_ups.remove(index);
+                    let pending = self.pending_steers.remove(index);
                     self.push_entry(TranscriptEntry {
                         id: format!("accepted-{id}").into(),
                         content: TranscriptContent::User {
@@ -332,9 +332,9 @@ impl ThreadSession {
                     self.active_run_transcript_start = self.transcript.len();
                 }
             }
-            RunEvent::FollowUpRejected { id, error } => {
+            RunEvent::SteerRejected { id, error } => {
                 if let Some(pending) = self
-                    .pending_follow_ups
+                    .pending_steers
                     .iter_mut()
                     .find(|pending| pending.id == id)
                 {
@@ -360,7 +360,7 @@ impl ThreadSession {
                 self.sync_waiting_status();
             }
             RunEvent::Finished(outcome) => {
-                for pending in &mut self.pending_follow_ups {
+                for pending in &mut self.pending_steers {
                     if pending.error.is_none() {
                         pending.error = Some("Run ended before delivery was confirmed".to_owned());
                     }
@@ -399,7 +399,7 @@ impl ThreadSession {
     }
 
     pub(super) fn run_disconnected(&mut self) {
-        for pending in &mut self.pending_follow_ups {
+        for pending in &mut self.pending_steers {
             if pending.error.is_none() {
                 pending.error = Some("Run ended before delivery was confirmed".to_owned());
             }
@@ -498,21 +498,21 @@ impl ThreadSession {
             let Some(session) = self.session.handle() else {
                 return Ok(PromptSubmission::Ignored);
             };
-            self.next_follow_up_id = self.next_follow_up_id.wrapping_add(1);
-            let id = format!("local-follow-up-{}", self.next_follow_up_id);
-            match session.queue_follow_up(id.clone(), prompt.clone(), images.clone()) {
+            self.next_steer_id = self.next_steer_id.wrapping_add(1);
+            let id = format!("local-steer-{}", self.next_steer_id);
+            match session.steer(id.clone(), prompt.clone(), images.clone()) {
                 Ok(()) => {
                     let entry_id = TranscriptMessageId::from(format!("accepted-{id}"));
-                    self.pending_follow_ups.push(PendingFollowUp {
+                    self.pending_steers.push(PendingSteer {
                         id,
                         text: prompt,
                         images: images.clone(),
                         error: None,
                     });
-                    return Ok(PromptSubmission::QueuedFollowUp { entry_id });
+                    return Ok(PromptSubmission::Steered { entry_id });
                 }
                 Err(error) => {
-                    anyhow::bail!("Could not queue follow-up: {error}");
+                    anyhow::bail!("Could not steer the running turn: {error}");
                 }
             }
         }

@@ -142,8 +142,8 @@ impl App {
         self.conversation.load_unread_thread_store(harness_id, path)
     }
 
-    pub fn take_failed_follow_up(&mut self) -> Option<conversation::PendingFollowUp> {
-        self.conversation.take_failed_follow_up()
+    pub fn take_failed_steer(&mut self) -> Option<conversation::PendingSteer> {
+        self.conversation.take_failed_steer()
     }
 
     /// Loads saved app state for all configured harnesses before threads are fetched.

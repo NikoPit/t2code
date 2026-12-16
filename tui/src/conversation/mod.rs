@@ -184,7 +184,7 @@ impl ConversationView {
             }
             _ => None,
         };
-        let pending_lines = pending_follow_up_lines(conversation, frame.area().width);
+        let pending_lines = pending_steer_lines(conversation, frame.area().width);
         let pending_height = pending_lines.len().min(5) as u16;
         let command_input = self.input.lines().join("\n");
         let command_suggestions = commands::suggestions(&command_input).collect::<Vec<_>>();
@@ -1070,30 +1070,30 @@ fn wrapped_input_line_count(lines: &[String], width: u16) -> usize {
         .max(1)
 }
 
-fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line<'static>> {
-    if conversation.pending_follow_ups.is_empty() || width == 0 {
+fn pending_steer_lines(conversation: &ThreadSession, width: u16) -> Vec<Line<'static>> {
+    if conversation.pending_steers.is_empty() || width == 0 {
         return Vec::new();
     }
 
-    let pending = &conversation.pending_follow_ups;
+    let pending = &conversation.pending_steers;
     let mut lines = Vec::new();
     let first_visible = pending.len().saturating_sub(2);
     if first_visible > 0 {
         let noun = if first_visible == 1 {
-            "follow-up"
+            "steer"
         } else {
-            "follow-ups"
+            "steers"
         };
         lines.push(Line::from(Span::styled(
             truncate_with_ellipsis(&format!("{first_visible} earlier {noun}"), width),
             Style::default().fg(Color::DarkGray),
         )));
     }
-    for follow_up in &pending[first_visible..] {
-        let label = if follow_up.error.is_some() {
+    for pending_steer in &pending[first_visible..] {
+        let label = if pending_steer.error.is_some() {
             "(Send failed)"
         } else {
-            "(Follow-up)"
+            "(Steering)"
         };
         let label_width = UnicodeWidthStr::width(label) as u16;
         let show_label = width >= label_width + 4;
@@ -1102,7 +1102,7 @@ fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line
         } else {
             width
         };
-        let preview = follow_up
+        let preview = pending_steer
             .text
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -1110,7 +1110,7 @@ fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line
         let marker = if text_width == 1 { "▎" } else { "▎ " };
         let marker_width = UnicodeWidthStr::width(marker) as u16;
         let text = truncate_with_ellipsis(&preview, text_width.saturating_sub(marker_width));
-        let style = if follow_up.error.is_some() {
+        let style = if pending_steer.error.is_some() {
             Style::default().fg(Color::Yellow)
         } else {
             Style::default().fg(Color::DarkGray)
@@ -1128,7 +1128,7 @@ fn pending_follow_up_lines(conversation: &ThreadSession, width: u16) -> Vec<Line
             ));
         }
         lines.push(line);
-        if let Some(error) = &follow_up.error {
+        if let Some(error) = &pending_steer.error {
             lines.push(Line::from(Span::styled(
                 truncate_with_ellipsis(&format!("  {error}"), width),
                 Style::default().fg(Color::Red),
@@ -1186,7 +1186,7 @@ mod tests {
     use image::ImageEncoder;
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_app::{
-        conversation::{PendingFollowUp, TranscriptEntry},
+        conversation::{PendingSteer, TranscriptEntry},
         test_support::focused_session_mut,
     };
     use t2code_harness::{
@@ -2711,7 +2711,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enter_sends_the_active_run_composer_as_a_follow_up() {
+    async fn enter_steers_the_active_run_composer() {
         let harness = TestHarness::default();
         let mut ui = conversation_ui();
         let (_events, event_rx) = mpsc::channel(1);
@@ -2725,8 +2725,8 @@ mod tests {
             ));
         }
         let backend = tokio::spawn(async move {
-            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
-                panic!("expected FollowUp command");
+            let Some(SessionCommand::Steer(request)) = commands.recv().await else {
+                panic!("expected Steer command");
             };
             assert_eq!(request.text, "please check this");
             request.id
@@ -2750,11 +2750,11 @@ mod tests {
                 .conversation()
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups
+                .pending_steers
                 .len(),
             1
         );
-        let lines = pending_follow_up_lines(
+        let lines = pending_steer_lines(
             ui.app
                 .conversation()
                 .focused_session()
@@ -2764,11 +2764,11 @@ mod tests {
         assert_eq!(lines.len(), 1);
         let row = lines[0].to_string();
         assert!(row.starts_with("▎ please check this"));
-        assert!(row.ends_with("(Follow-up)"));
+        assert!(row.ends_with("(Steering)"));
         assert_eq!(UnicodeWidthStr::width(row.as_str()), 60);
         apply_run_event(
             &mut ui,
-            RunEvent::FollowUpAccepted {
+            RunEvent::SteerAccepted {
                 id,
                 text: "please check this".to_owned(),
             },
@@ -2788,21 +2788,21 @@ mod tests {
                 .conversation()
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups
+                .pending_steers
                 .is_empty()
         );
         assert!(harness.started_prompts.lock().unwrap().is_empty());
     }
 
     #[test]
-    fn rejected_follow_up_stays_visible_above_the_composer() {
+    fn rejected_steer_stays_visible_above_the_composer() {
         let mut ui = conversation_ui();
         ui.conversation.input.insert_str("another draft");
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
-            .pending_follow_ups
-            .push(PendingFollowUp {
-                id: "follow-up-1".to_owned(),
+            .pending_steers
+            .push(PendingSteer {
+                id: "steer-1".to_owned(),
                 text: "please check this".to_owned(),
                 images: Vec::new(),
                 error: Some("turn already completed".to_owned()),
@@ -2810,14 +2810,14 @@ mod tests {
 
         apply_run_event(
             &mut ui,
-            RunEvent::FollowUpRejected {
-                id: "follow-up-1".to_owned(),
+            RunEvent::SteerRejected {
+                id: "steer-1".to_owned(),
                 error: HarnessError::Other("turn already completed".to_owned()),
             },
         );
 
         assert_eq!(ui.conversation.input.lines(), &["another draft"]);
-        let lines = pending_follow_up_lines(
+        let lines = pending_steer_lines(
             ui.app
                 .conversation()
                 .focused_session()
@@ -2833,7 +2833,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_follow_up_returns_to_an_empty_composer() {
+    fn rejected_steer_returns_to_an_empty_composer() {
         let mut ui = conversation_ui();
         let image = PromptImage {
             mime_type: "image/png".to_owned(),
@@ -2841,9 +2841,9 @@ mod tests {
         };
         focused_session_mut(&mut ui.app)
             .expect("thread is open")
-            .pending_follow_ups
-            .push(PendingFollowUp {
-                id: "follow-up-1".to_owned(),
+            .pending_steers
+            .push(PendingSteer {
+                id: "steer-1".to_owned(),
                 text: "please check this".to_owned(),
                 images: vec![image.clone()],
                 error: None,
@@ -2851,8 +2851,8 @@ mod tests {
 
         apply_run_event(
             &mut ui,
-            RunEvent::FollowUpRejected {
-                id: "follow-up-1".to_owned(),
+            RunEvent::SteerRejected {
+                id: "steer-1".to_owned(),
                 error: HarnessError::Other("turn already completed".to_owned()),
             },
         );
@@ -2865,13 +2865,13 @@ mod tests {
                 .conversation()
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups
+                .pending_steers
                 .is_empty()
         );
         assert_eq!(ui.toasts.items().len(), 1);
         assert_eq!(
             ui.toasts.items()[0].message,
-            "Could not send follow-up: turn already completed"
+            "Could not steer: turn already completed"
         );
     }
 }

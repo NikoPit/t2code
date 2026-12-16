@@ -27,8 +27,8 @@ pub enum PromptSubmission {
     /// Recorded the user message under `entry_id`, but sending it to the agent failed and appended
     /// an error to the transcript.
     SendFailed { entry_id: TranscriptMessageId },
-    /// Queued a follow-up on the in-progress turn; once accepted it appears under `entry_id`.
-    QueuedFollowUp { entry_id: TranscriptMessageId },
+    /// Injected a steer into the in-progress turn; once accepted it appears under `entry_id`.
+    Steered { entry_id: TranscriptMessageId },
 }
 
 impl PromptSubmission {
@@ -38,7 +38,7 @@ impl PromptSubmission {
             Self::Ignored => None,
             Self::Sent { entry_id }
             | Self::SendFailed { entry_id }
-            | Self::QueuedFollowUp { entry_id } => Some(entry_id),
+            | Self::Steered { entry_id } => Some(entry_id),
         }
     }
 
@@ -47,7 +47,7 @@ impl PromptSubmission {
             Self::Ignored => None,
             Self::Sent { entry_id }
             | Self::SendFailed { entry_id }
-            | Self::QueuedFollowUp { entry_id } => Some(entry_id),
+            | Self::Steered { entry_id } => Some(entry_id),
         }
     }
 }
@@ -59,7 +59,7 @@ pub struct TranscriptEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingFollowUp {
+pub struct PendingSteer {
     pub id: String,
     pub text: String,
     pub images: Vec<t2code_harness::PromptImage>,
@@ -240,13 +240,13 @@ impl Conversation {
         self.unread_threads.take_pending_save_error()
     }
 
-    pub(crate) fn take_failed_follow_up(&mut self) -> Option<PendingFollowUp> {
+    pub(crate) fn take_failed_steer(&mut self) -> Option<PendingSteer> {
         let session = self.focused_session_mut()?;
         let index = session
-            .pending_follow_ups
+            .pending_steers
             .iter()
             .rposition(|pending| pending.error.is_some())?;
-        Some(session.pending_follow_ups.remove(index))
+        Some(session.pending_steers.remove(index))
     }
 
     pub(super) fn sessions_mut(
@@ -541,7 +541,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn active_run_submissions_are_sent_as_follow_ups() {
+    async fn active_run_submissions_steer_the_running_turn() {
         let harness = TestHarness::default();
         let mut app = conversation_app();
         let (events, receiver) = mpsc::channel(1);
@@ -563,8 +563,8 @@ mod tests {
             data: b"image".to_vec().into(),
         };
         let backend = tokio::spawn(async move {
-            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
-                panic!("expected FollowUp command");
+            let Some(SessionCommand::Steer(request)) = commands.recv().await else {
+                panic!("expected Steer command");
             };
             assert_eq!(request.text, "check this result");
             assert_eq!(request.images.len(), 1);
@@ -575,7 +575,7 @@ mod tests {
             app.submit_prompt("  check this result  ".to_owned(), vec![image], &harness)
                 .await
                 .unwrap(),
-            PromptSubmission::QueuedFollowUp { .. }
+            PromptSubmission::Steered { .. }
         ));
         assert!(
             app.conversation
@@ -588,7 +588,7 @@ mod tests {
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups
+                .pending_steers
                 .len(),
             1
         );
@@ -596,12 +596,12 @@ mod tests {
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups[0]
+                .pending_steers[0]
                 .text,
             "check this result"
         );
         let id = backend.await.unwrap();
-        app.apply_run_event(RunEvent::FollowUpAccepted {
+        app.apply_run_event(RunEvent::SteerAccepted {
             id,
             text: "check this result".to_owned(),
         });
@@ -619,7 +619,7 @@ mod tests {
             .expect("thread is open")
             .transcript[0];
         let TranscriptContent::User { images, .. } = &transcript.content else {
-            panic!("accepted follow-up should be a user message");
+            panic!("an accepted steer should be a user message");
         };
         assert_eq!(images.len(), 1);
         assert_eq!(
@@ -642,7 +642,7 @@ mod tests {
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups
+                .pending_steers
                 .is_empty()
         );
         assert!(AgentStatus::Working.show_spinner());
@@ -651,7 +651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_follow_up_stays_out_of_the_transcript_and_sets_error_status() {
+    async fn rejected_steer_stays_out_of_the_transcript_and_sets_error_status() {
         let harness = TestHarness::default();
         let mut app = conversation_app();
         let (_events, receiver) = mpsc::channel(1);
@@ -668,8 +668,8 @@ mod tests {
             ));
         }
         let backend = tokio::spawn(async move {
-            let Some(SessionCommand::FollowUp(request)) = commands.recv().await else {
-                panic!("expected FollowUp command");
+            let Some(SessionCommand::Steer(request)) = commands.recv().await else {
+                panic!("expected Steer command");
             };
             request.id
         });
@@ -678,18 +678,18 @@ mod tests {
             app.submit_prompt("please continue".to_owned(), Vec::new(), &harness)
                 .await
                 .unwrap(),
-            PromptSubmission::QueuedFollowUp { .. }
+            PromptSubmission::Steered { .. }
         ));
         let id = backend.await.unwrap();
         assert_eq!(
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups
+                .pending_steers
                 .len(),
             1
         );
-        app.apply_run_event(RunEvent::FollowUpRejected {
+        app.apply_run_event(RunEvent::SteerRejected {
             id,
             error: HarnessError::Other("turn already completed".to_owned()),
         });
@@ -704,7 +704,7 @@ mod tests {
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups[0]
+                .pending_steers[0]
                 .text,
             "please continue"
         );
@@ -712,7 +712,7 @@ mod tests {
             app.conversation
                 .focused_session()
                 .expect("thread is open")
-                .pending_follow_ups[0]
+                .pending_steers[0]
                 .error
                 .as_deref(),
             Some("turn already completed")
@@ -1029,27 +1029,27 @@ mod tests {
     }
 
     #[test]
-    fn rejected_follow_up_formats_a_known_error_in_pending_state() {
+    fn rejected_steer_formats_a_known_error_in_pending_state() {
         let mut app = conversation_app();
         app.conversation
             .focused_session_mut()
             .expect("thread is open")
-            .pending_follow_ups
-            .push(PendingFollowUp {
-                id: "follow-up-1".to_owned(),
+            .pending_steers
+            .push(PendingSteer {
+                id: "steer-1".to_owned(),
                 text: "please continue".to_owned(),
                 images: Vec::new(),
                 error: None,
             });
         app.apply_run_event(RunEvent::Status(AgentStatus::Working));
-        app.apply_run_event(RunEvent::FollowUpRejected {
-            id: "follow-up-1".to_owned(),
+        app.apply_run_event(RunEvent::SteerRejected {
+            id: "steer-1".to_owned(),
             error: HarnessError::Timeout,
         });
 
         let session = app.conversation.focused_session().expect("thread is open");
         assert_eq!(
-            session.pending_follow_ups[0].error.as_deref(),
+            session.pending_steers[0].error.as_deref(),
             Some("The agent did not respond in time.")
         );
         assert_eq!(session.status, Some(AgentStatus::Working));
