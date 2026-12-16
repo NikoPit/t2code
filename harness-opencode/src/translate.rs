@@ -368,7 +368,6 @@ fn file_change(input: &Value, metadata: &Value) -> Option<FileChange> {
                 .is_some_and(|exists| !exists)
                 || input
                     .get("oldString")
-                    .or_else(|| input.get("oldString"))
                     .or_else(|| input.get("old_string"))
                     .and_then(Value::as_str)
                     .is_some_and(|old| old.is_empty());
