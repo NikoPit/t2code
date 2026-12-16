@@ -136,13 +136,6 @@ impl Tui {
         event: Event,
         harnesses: &(impl HarnessSet + ?Sized),
     ) {
-        if self.threads.models.is_open() {
-            self.threads.models.handle_event(event, &mut self.app);
-            if let Some(error) = self.threads.models.take_save_error() {
-                self.toasts.error(error);
-            }
-            return;
-        }
         match event {
             Event::Key(key) => self.handle_conversation_key(key, harnesses).await,
             Event::Mouse(mouse) => match mouse.kind {
@@ -201,30 +194,11 @@ impl Tui {
         key: KeyEvent,
         harnesses: &(impl HarnessSet + ?Sized),
     ) {
-        if self.conversation.context_open {
-            if key.code == KeyCode::Esc
-                || (key.code == KeyCode::Char('q') && key.modifiers.is_empty())
-            {
-                self.conversation.context_open = false;
-            }
-            return;
-        }
         if key.code == KeyCode::Esc && self.conversation.selection.active() {
             self.conversation.selection.clear();
             return;
         }
-        let session = self
-            .app
-            .conversation()
-            .focused_session()
-            .expect("thread is open");
-        let has_approval = !session.approvals.is_empty();
-        let has_elicitation = !session.elicitations.is_empty();
         if key.code == KeyCode::Esc {
-            if !has_approval && has_elicitation {
-                self.handle_elicitation_key(key).await;
-                return;
-            }
             if !self.app.cancel_run() && !self.toasts.clear() {
                 self.show_threads();
             }
@@ -250,8 +224,7 @@ impl Tui {
             return;
         }
 
-        if !has_elicitation
-            && key.code == KeyCode::Left
+        if key.code == KeyCode::Left
             && key.modifiers.is_empty()
             && self
                 .conversation
@@ -261,16 +234,6 @@ impl Tui {
                 .all(|line| line.is_empty())
         {
             self.show_threads();
-            return;
-        }
-
-        if has_approval {
-            self.handle_approval_key(key).await;
-            return;
-        }
-
-        if has_elicitation {
-            self.handle_elicitation_key(key).await;
             return;
         }
 
@@ -438,7 +401,7 @@ impl Tui {
         }
     }
 
-    async fn handle_approval_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_approval_key(&mut self, key: KeyEvent) {
         if self.handle_history_scroll_key(key.code) {
             return;
         }
@@ -463,7 +426,7 @@ impl Tui {
         }
     }
 
-    async fn handle_elicitation_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_elicitation_key(&mut self, key: KeyEvent) {
         if self.handle_history_scroll_key(key.code) {
             return;
         }

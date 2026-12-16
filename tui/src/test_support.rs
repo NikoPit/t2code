@@ -1,4 +1,4 @@
-use super::{HarnessDescriptor, Screen, Tui};
+use super::{HarnessDescriptor, Screen, Step, Tui};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui_image::{picker::Picker, protocol::Protocol};
 use t2code_app::{
@@ -79,11 +79,12 @@ pub(super) fn mouse_scroll(kind: MouseEventKind) -> Event {
 }
 
 pub(super) async fn dispatch(ui: &mut Tui, event: Event, harnesses: &(impl HarnessSet + ?Sized)) {
-    assert!(
-        ui.handle_terminal_event(event, harnesses)
-            .await
-            .is_continue()
-    );
+    match ui.handle_terminal_event(event, harnesses).await {
+        // The event loop starts thread actions and awaits them while it keeps drawing; a test
+        // that dispatches one key just finishes it.
+        Step::ThreadAction(action) => ui.run_thread_action(action, harnesses).await,
+        step => assert!(step.is_continue()),
+    }
 }
 
 pub(super) fn apply_run_event(ui: &mut Tui, event: RunEvent) {
