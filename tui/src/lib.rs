@@ -2,6 +2,7 @@ mod conversation;
 mod footer;
 mod loading;
 mod markdown;
+mod mode;
 mod selection;
 mod threads;
 mod toast;
@@ -12,7 +13,6 @@ mod test_support;
 
 use std::{
     hash::{Hash, Hasher},
-    ops::ControlFlow,
     path::PathBuf,
     time::Duration,
 };
@@ -22,8 +22,8 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
 };
@@ -35,6 +35,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use conversation::{
     ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
 };
+use mode::Mode;
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
 use t2code_harness::{HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
@@ -77,6 +78,29 @@ enum Screen {
     Loading,
     Threads,
     Conversation,
+}
+
+/// What the event loop should do after an input event.
+enum Step {
+    /// Keep running.
+    Continue,
+    /// Leave the app.
+    Quit,
+    /// Start `action` against the harness set.
+    ThreadAction(threads::ThreadAction),
+}
+
+#[cfg(test)]
+impl Step {
+    /// Whether the event left the app running.
+    fn is_continue(&self) -> bool {
+        matches!(self, Self::Continue)
+    }
+
+    /// Whether the event asked the app to quit.
+    fn is_quit(&self) -> bool {
+        matches!(self, Self::Quit)
+    }
 }
 
 /// Display metadata for a registered harness.
@@ -186,82 +210,196 @@ impl Tui {
         }
     }
 
-    fn confirm_quit(&mut self) -> ControlFlow<()> {
+    fn confirm_quit(&mut self) -> Step {
         let now = Instant::now();
         if self.quit_deadline.is_some_and(|deadline| now < deadline) {
-            return ControlFlow::Break(());
+            return Step::Quit;
         }
         self.quit_deadline = Some(now + QUIT_CONFIRMATION_TIMEOUT);
-        ControlFlow::Continue(())
+        Step::Continue
     }
 
+    /// Handles one input event and reports what the loop should do about it.
+    ///
+    /// [`Tui::mode`] decides which surface sees the event, so a popup claims its keys before
+    /// the screen underneath and before the keys that act on the whole app.
     async fn handle_terminal_event(
         &mut self,
         event: Event,
         harnesses: &(impl HarnessSet + ?Sized),
-    ) -> ControlFlow<()> {
+    ) -> Step {
         self.reset_quit_on_input(&event);
-        if self.screen == Screen::Threads && self.threads.is_searching() {
-            self.handle_threads_event(event, harnesses).await;
-            return ControlFlow::Continue(());
+        let Event::Key(key) = event else {
+            return self.handle_background_event(event, harnesses).await;
+        };
+        // A release never acts, and a held key only repeats where the mode allows it.
+        if key.kind == KeyEventKind::Release
+            || key.kind == KeyEventKind::Repeat && !self.allows_repeat(key)
+        {
+            return Step::Continue;
         }
-        if let Event::Key(key) = &event {
-            let picker_navigation = self.threads.models.is_open()
-                && key.kind == KeyEventKind::Repeat
-                && self.threads.models.accepts_repeat(*key);
-            if key.kind != KeyEventKind::Press
-                && self.thread_action_for_event(&event).is_none()
-                && !picker_navigation
-            {
-                return ControlFlow::Continue(());
-            }
-            if self.threads.models.is_open()
-                && key.code == KeyCode::Char('c')
-                && key.modifiers == KeyModifiers::CONTROL
-            {
-                self.threads.models.handle_event(event, &mut self.app);
-                if let Some(error) = self.threads.models.take_save_error() {
-                    self.toasts.error(error);
-                }
-                return ControlFlow::Continue(());
-            }
-            if is_copy_key(key.code, key.modifiers) {
-                if self.screen == Screen::Conversation
-                    && let Some(text) = self.conversation.selection.text()
+        match self.mode() {
+            Mode::QuitConfirm => self.handle_app_key(key).unwrap_or(Step::Continue),
+            Mode::Picker => self.handle_picker_event(event),
+            Mode::ArchiveConfirm => self.handle_archive_confirm_event(&event),
+            Mode::Approval => self.handle_approval_event(key).await,
+            Mode::Elicitation => self.handle_elicitation_event(key).await,
+            Mode::ContextUsage => {
+                if key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('q') && key.modifiers.is_empty())
                 {
-                    self.quit_deadline = None;
-                    let payload = BASE64_STANDARD.encode(text);
-                    let sequence = if std::env::var_os("TMUX").is_some() {
-                        format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")
-                    } else {
-                        format!("\x1b]52;c;{payload}\x07")
-                    };
-                    use std::io::Write;
-                    let mut stdout = std::io::stdout().lock();
-                    let _ = stdout.write_all(sequence.as_bytes());
-                    let _ = stdout.flush();
-                    return ControlFlow::Continue(());
+                    self.conversation.context_open = false;
                 }
-                if key.modifiers == KeyModifiers::CONTROL {
-                    return self.confirm_quit();
+                Step::Continue
+            }
+            Mode::Menu => {
+                if let Some(action) = self.thread_action_for_event(&event) {
+                    return Step::ThreadAction(action);
                 }
-                return ControlFlow::Continue(());
+                if let Some(step) = self.handle_app_key(key) {
+                    return step;
+                }
+                self.handle_threads_event(event).await;
+                Step::Continue
             }
-            if matches!(self.screen, Screen::Threads | Screen::Loading)
-                && !self.threads.models.is_open()
-                && key.code == KeyCode::Char('q')
-                && key.modifiers.is_empty()
-            {
-                return ControlFlow::Break(());
+            // The search field takes the letters the menu would use, so it takes the keys that
+            // act on the whole app as well.
+            Mode::MenuSearch => {
+                if let Some(action) = self.thread_action_for_event(&event) {
+                    return Step::ThreadAction(action);
+                }
+                self.handle_threads_event(event).await;
+                Step::Continue
             }
+            Mode::Conversation => {
+                if let Some(step) = self.handle_app_key(key) {
+                    return step;
+                }
+                self.handle_conversation_event(event, harnesses).await;
+                Step::Continue
+            }
+            Mode::Loading => self.handle_app_key(key).unwrap_or(Step::Continue),
         }
+    }
 
+    /// Routes the events that carry no key: a paste, a mouse report or a resize.
+    ///
+    /// A popup owns the keyboard, not the mouse, so these keep going to the screen underneath.
+    async fn handle_background_event(
+        &mut self,
+        event: Event,
+        harnesses: &(impl HarnessSet + ?Sized),
+    ) -> Step {
+        if self.threads.models.is_open() {
+            return self.handle_picker_event(event);
+        }
         match self.screen {
             Screen::Loading => {}
-            Screen::Threads => self.handle_threads_event(event, harnesses).await,
+            Screen::Threads => self.handle_threads_event(event).await,
             Screen::Conversation => self.handle_conversation_event(event, harnesses).await,
         }
-        ControlFlow::Continue(())
+        Step::Continue
+    }
+
+    fn handle_picker_event(&mut self, event: Event) -> Step {
+        self.threads.models.handle_event(event, &mut self.app);
+        if let Some(error) = self.threads.models.take_save_error() {
+            self.toasts.error(error);
+        }
+        Step::Continue
+    }
+
+    /// The confirmation answers only its own keys: `y` archives and Escape backs out.
+    /// Everything else, `q` included, is swallowed so a popup cannot quit the app.
+    fn handle_archive_confirm_event(&mut self, event: &Event) -> Step {
+        match self.thread_action_for_event(event) {
+            Some(action) => Step::ThreadAction(action),
+            None => Step::Continue,
+        }
+    }
+
+    /// Handles the keys that act on the whole app, and reports `None` for every other key.
+    fn handle_app_key(&mut self, key: KeyEvent) -> Option<Step> {
+        if is_copy_key(key.code, key.modifiers) {
+            if self.screen == Screen::Conversation
+                && let Some(text) = self.conversation.selection.text()
+            {
+                self.quit_deadline = None;
+                copy_to_clipboard(&text);
+                return Some(Step::Continue);
+            }
+            if key.modifiers == KeyModifiers::CONTROL {
+                return Some(self.confirm_quit());
+            }
+            return Some(Step::Continue);
+        }
+        if matches!(self.screen, Screen::Threads | Screen::Loading)
+            && !self.threads.models.is_open()
+            && key.code == KeyCode::Char('q')
+            && key.modifiers.is_empty()
+        {
+            return Some(Step::Quit);
+        }
+        None
+    }
+
+    /// Keys that still reach the conversation around a popup: the activity details, leaving to
+    /// the thread menu and the copy shortcut. Reports whether the key was handled here.
+    fn handle_dialogue_passthrough(&mut self, key: KeyEvent, may_leave: bool) -> bool {
+        if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.conversation.expanded_activity_groups =
+                    !self.conversation.expanded_activity_groups;
+            } else {
+                self.conversation.full_activity_details = !self.conversation.full_activity_details;
+            }
+            self.conversation.invalidate_transcript_cache();
+            return true;
+        }
+        if may_leave
+            && key.code == KeyCode::Left
+            && key.modifiers.is_empty()
+            && self
+                .conversation
+                .input
+                .lines()
+                .iter()
+                .all(|line| line.is_empty())
+        {
+            self.show_threads();
+            return true;
+        }
+        false
+    }
+
+    async fn handle_approval_event(&mut self, key: KeyEvent) -> Step {
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            if !self.app.cancel_run() && !self.toasts.clear() {
+                self.show_threads();
+            }
+            return Step::Continue;
+        }
+        if let Some(step) = self.handle_app_key(key) {
+            return step;
+        }
+        if !self.handle_dialogue_passthrough(key, true) {
+            self.handle_approval_key(key).await;
+        }
+        Step::Continue
+    }
+
+    async fn handle_elicitation_event(&mut self, key: KeyEvent) -> Step {
+        if key.code == KeyCode::Esc {
+            self.handle_elicitation_key(key).await;
+            return Step::Continue;
+        }
+        if let Some(step) = self.handle_app_key(key) {
+            return step;
+        }
+        if !self.handle_dialogue_passthrough(key, false) {
+            self.handle_elicitation_key(key).await;
+        }
+        Step::Continue
     }
 
     #[cfg(test)]
@@ -407,6 +545,20 @@ impl Tui {
             self.toasts.error(format!("Could not save draft: {error}"));
         }
     }
+}
+
+/// Puts `text` on the terminal clipboard, through tmux when the app runs inside it.
+fn copy_to_clipboard(text: &str) {
+    let payload = BASE64_STANDARD.encode(text);
+    let sequence = if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{payload}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{payload}\x07")
+    };
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(sequence.as_bytes());
+    let _ = stdout.flush();
 }
 
 fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
@@ -641,23 +793,24 @@ where
                 ui.spinner_frame = ui.spinner_frame.wrapping_add(1);
             }
             RuntimeInput::Terminal(Some(Ok(event))) => {
-                ui.reset_quit_on_input(&event);
                 if pending_action.is_some() {
-                    if is_quit_key(&event) && ui.confirm_quit().is_break() {
+                    // Nothing but a second Ctrl+C gets through while a thread action runs.
+                    ui.reset_quit_on_input(&event);
+                    if is_quit_key(&event) && matches!(ui.confirm_quit(), Step::Quit) {
                         break;
                     }
                     continue;
                 }
-                if let Some(action) = ui.thread_action_for_event(&event) {
-                    if matches!(action, threads::ThreadAction::Archive(_)) {
-                        thread_load = None;
-                    }
-                    pending_action = ui.start_thread_action(action, harnesses).await;
-                } else {
-                    let should_quit = ui.handle_terminal_event(event, harnesses).await.is_break();
-                    ui.save_current_draft();
-                    if should_quit {
-                        break;
+                let step = ui.handle_terminal_event(event, harnesses).await;
+                ui.save_current_draft();
+                match step {
+                    Step::Continue => {}
+                    Step::Quit => break,
+                    Step::ThreadAction(action) => {
+                        if matches!(action, threads::ThreadAction::Archive(_)) {
+                            thread_load = None;
+                        }
+                        pending_action = ui.start_thread_action(action, harnesses).await;
                     }
                 }
             }
@@ -1359,7 +1512,7 @@ mod tests {
                 .is_continue()
         );
         assert!(!shutdown.is_cancelled());
-        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+        assert!(ui.handle_terminal_event(quit, &harness).await.is_quit());
         ui.app.shutdown().await;
         assert!(producer.await.unwrap());
         assert!(shutdown.is_cancelled());
@@ -1392,7 +1545,7 @@ mod tests {
             KeyEventKind::Repeat,
         ));
         dispatch(&mut ui, repeat, &harness).await;
-        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+        assert!(ui.handle_terminal_event(quit, &harness).await.is_quit());
     }
 
     #[tokio::test]
@@ -1473,7 +1626,7 @@ mod tests {
         assert!(
             ui.handle_terminal_event(quit.clone(), &harness)
                 .await
-                .is_break()
+                .is_quit()
         );
 
         ui.app

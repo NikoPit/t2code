@@ -1024,8 +1024,14 @@ mod tests {
             KeyModifiers::CONTROL,
         ));
         assert!(ui.thread_action_for_event(&quit).is_none());
-        dispatch(&mut ui, quit.clone(), &harness).await;
-        assert!(ui.handle_terminal_event(quit, &harness).await.is_break());
+        // The confirmation owns the keyboard, so neither Ctrl+C nor `q` quits the app here.
+        assert!(ui.handle_terminal_event(quit, &harness).await.is_continue());
+        assert!(
+            ui.handle_terminal_event(key(KeyCode::Char('q')), &harness)
+                .await
+                .is_continue()
+        );
+        assert!(ui.threads.pending_archive.as_ref() == Some(&thread));
 
         let cancel = key(KeyCode::Esc);
         let action = ui.thread_action_for_event(&cancel).unwrap();
@@ -1468,7 +1474,7 @@ mod tests {
                 &harness
             )
             .await
-            .is_break()
+            .is_quit()
         );
         ui.app.shutdown().await;
         drop(ui);
@@ -1887,7 +1893,7 @@ mod tests {
         assert!(
             ui.handle_terminal_event(key(KeyCode::Char('q')), &harness)
                 .await
-                .is_break()
+                .is_quit()
         );
 
         ui.finish_thread_refresh(test_refresh_results(Ok(vec![test_thread()])), false);

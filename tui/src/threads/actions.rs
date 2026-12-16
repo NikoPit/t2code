@@ -175,6 +175,9 @@ impl Tui {
         }
     }
 
+    /// Runs `action` to completion. The event loop starts actions instead, so that it keeps
+    /// drawing while a harness works; the tests use this to await one without a loop.
+    #[cfg(test)]
     pub(crate) async fn run_thread_action(
         &mut self,
         action: ThreadAction,
@@ -315,22 +318,7 @@ impl Tui {
         }
     }
 
-    pub(crate) async fn handle_threads_event(
-        &mut self,
-        event: Event,
-        harnesses: &(impl HarnessSet + ?Sized),
-    ) {
-        if self.threads.models.is_open() {
-            self.threads.models.handle_event(event, &mut self.app);
-            if let Some(error) = self.threads.models.take_save_error() {
-                self.toasts.error(error);
-            }
-            return;
-        }
-        if let Some(action) = self.thread_action_for_event(&event) {
-            self.run_thread_action(action, harnesses).await;
-            return;
-        }
+    pub(crate) async fn handle_threads_event(&mut self, event: Event) {
         let key = match event {
             Event::Key(key) => key,
             Event::Paste(text) if self.threads.is_searching() => {
@@ -356,9 +344,6 @@ impl Tui {
             }
             _ => return,
         };
-        if self.threads.pending_archive.is_some() {
-            return;
-        }
         if self.threads.is_searching() {
             self.handle_thread_search_key(key);
             return;
