@@ -304,7 +304,11 @@ mod tests {
         let missing =
             CodexHarness::with_command(dir.join("missing-codex"), std::iter::empty::<&str>());
         assert!(!missing.is_installed());
-        assert!(CodexHarness::default().is_installed());
+
+        // The `codex` binary is not installed on every machine that runs the tests, so the
+        // installed case points at an executable that is guaranteed to exist.
+        let existing = std::env::current_exe().expect("test executable path");
+        assert!(CodexHarness::with_command(existing, std::iter::empty::<&str>()).is_installed());
     }
 
     #[tokio::test]
