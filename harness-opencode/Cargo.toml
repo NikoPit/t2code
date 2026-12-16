@@ -4,9 +4,17 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+t2code-harness.workspace = true
 t2code-harness-acp.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shlex.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process"] }
+tokio-util.workspace = true
+which.workspace = true
 
 [dev-dependencies]
-t2code-harness.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
