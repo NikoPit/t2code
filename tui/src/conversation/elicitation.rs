@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -12,7 +12,10 @@ use t2code_harness::{
     ElicitationRequest, ElicitationStringFormat, ElicitationValue,
 };
 
-use crate::wrapping::{ellipsis_line, wrap_with_indent};
+use crate::{
+    keys::{self, Binding, Key},
+    wrapping::{ellipsis_line, wrap_with_indent},
+};
 
 pub(super) const ELICITATION_MARKER_COLOR: Color = Color::Blue;
 
@@ -62,6 +65,32 @@ struct UrlState {
     opened: bool,
     open_error: Option<String>,
 }
+
+/// What a key asks of the prompt that asks for a URL to be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UrlIntent {
+    /// Opens the URL in the browser.
+    Open,
+    /// Answers the request without a value.
+    Accept,
+    Decline,
+    /// Dismisses the request.
+    Cancel,
+}
+
+/// The URL prompt's keys, in priority order.
+///
+/// The prompt holds no state for a binding to read, so its bindings share the unit context.
+const URL_BINDINGS: &[Binding<UrlIntent, ()>] = &[
+    Binding::new(Key::AnyModifiers(KeyCode::Esc), UrlIntent::Cancel),
+    Binding::new(Key::plain(KeyCode::Char('o')), UrlIntent::Open),
+    Binding::new(Key::plain(KeyCode::Char('O')), UrlIntent::Open),
+    Binding::new(Key::plain(KeyCode::Char('y')), UrlIntent::Accept),
+    Binding::new(Key::plain(KeyCode::Char('Y')), UrlIntent::Accept),
+    Binding::new(Key::AnyModifiers(KeyCode::Enter), UrlIntent::Accept),
+    Binding::new(Key::plain(KeyCode::Char('n')), UrlIntent::Decline),
+    Binding::new(Key::plain(KeyCode::Char('N')), UrlIntent::Decline),
+];
 
 impl ElicitationState {
     pub(super) fn for_request(request: &ElicitationRequest) -> Self {
@@ -127,31 +156,394 @@ impl ElicitationState {
         request: &ElicitationRequest,
         key: KeyEvent,
     ) -> Option<ElicitationCommand> {
-        if key.code == KeyCode::Esc {
-            return Some(ElicitationCommand::Respond(ElicitationAction::Cancel));
-        }
-
         match (&request.mode, &mut self.mode) {
-            (ElicitationMode::Url(url), ElicitationModeState::Url(_)) => match key.code {
-                KeyCode::Char('o' | 'O') if key.modifiers.is_empty() => {
-                    Some(ElicitationCommand::OpenUrl(url.url.clone()))
-                }
-                KeyCode::Char('y' | 'Y') if key.modifiers.is_empty() => Some(
-                    ElicitationCommand::Respond(ElicitationAction::Accept(BTreeMap::new())),
-                ),
-                KeyCode::Enter => Some(ElicitationCommand::Respond(ElicitationAction::Accept(
-                    BTreeMap::new(),
-                ))),
-                KeyCode::Char('n' | 'N') if key.modifiers.is_empty() => {
-                    Some(ElicitationCommand::Respond(ElicitationAction::Decline))
-                }
-                _ => None,
-            },
+            (ElicitationMode::Url(url), ElicitationModeState::Url(_)) => {
+                let intent = keys::resolve(URL_BINDINGS, key, &())?;
+                Some(match intent {
+                    UrlIntent::Open => ElicitationCommand::OpenUrl(url.url.clone()),
+                    UrlIntent::Accept => respond(ElicitationAction::Accept(BTreeMap::new())),
+                    UrlIntent::Decline => respond(ElicitationAction::Decline),
+                    UrlIntent::Cancel => respond(ElicitationAction::Cancel),
+                })
+            }
             (ElicitationMode::Form(form), ElicitationModeState::Form(state)) => {
                 state.handle_key(form, key)
             }
             _ => None,
         }
+    }
+}
+
+/// The command that answers the request with `action`.
+fn respond(action: ElicitationAction) -> ElicitationCommand {
+    ElicitationCommand::Respond(action)
+}
+
+/// What a key asks of a form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormIntent {
+    /// Answers the request with what the questions hold.
+    Submit,
+    /// Answers the request with a decline.
+    Decline,
+    /// Answers the request with a cancel.
+    Cancel,
+    /// Claims the key without changing anything, for the chords a form does not use.
+    Ignore,
+    /// Focuses the next question, wrapping around to the first.
+    NextQuestion,
+    /// Focuses the previous question, wrapping around to the last.
+    PreviousQuestion,
+    /// Moves a multi select's cursor `step` entries through its options.
+    MoveCursor(i8),
+    /// Moves a single select's cursor `step` entries through its options and takes the option
+    /// it lands on.
+    MoveChoice(i8),
+    /// Toggles the option the cursor is on.
+    Toggle,
+    /// Toggles the option that number names, counting from zero.
+    ToggleNumbered(usize),
+    /// Takes the option the cursor is on.
+    Choose,
+    /// Takes the option that number names, counting from zero.
+    ChooseNumbered(usize),
+    /// Takes the option the cursor is on and answers the question with it.
+    ChooseAndSubmit,
+    /// Turns a boolean answer around.
+    ToggleValue,
+    /// Answers a boolean question with that value.
+    SetValue(bool),
+    /// Edits the text field the key reaches.
+    Edit(TextEdit),
+}
+
+/// What a key does to a text field it reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextEdit {
+    /// Moves the cursor one character towards the start.
+    Left,
+    /// Moves the cursor one character towards the end.
+    Right,
+    /// Moves the cursor to the start of the value.
+    Start,
+    /// Moves the cursor to the end of the value.
+    End,
+    /// Deletes the character before the cursor.
+    Backspace,
+    /// Deletes the character under the cursor.
+    Delete,
+    /// Inserts the character the key carries.
+    Insert,
+}
+
+/// The state a form binding depends on.
+#[derive(Debug, Clone, Copy)]
+struct FormContext {
+    /// The form asks more than one question, so the keys that step between them apply instead
+    /// of a field's own cursor keys.
+    several: bool,
+    /// The question at hand was left unanswered by stepping away from it.
+    skipped: bool,
+    /// The question at hand lists entries for its cursor keys to move through.
+    cursorable: bool,
+}
+
+fn several(context: &FormContext) -> bool {
+    context.several
+}
+
+fn skipped(context: &FormContext) -> bool {
+    context.skipped
+}
+
+fn cursorable(context: &FormContext) -> bool {
+    context.cursorable
+}
+
+/// A key that holds CONTROL, whatever else is held with it.
+fn control(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// Enter with CONTROL, which answers the whole request as Ctrl+S does.
+fn control_enter(key: KeyEvent) -> bool {
+    key.code == KeyCode::Enter && control(key)
+}
+
+/// The keys every question of a form answers to, in priority order.
+///
+/// Esc dismisses the whole request and the ctrl chords answer it, and the other ctrl chords are
+/// claimed here so that a field never sees them. Tab and Right step forward through the
+/// questions, and Left and BackTab step back once there is more than one, so that a lone
+/// question keeps its arrow keys for its own cursor. Enter on a question that was left
+/// unanswered answers it as it stands instead of answering it again.
+const FORM_BINDINGS: &[Binding<FormIntent, FormContext>] = &[
+    Binding::new(Key::AnyModifiers(KeyCode::Esc), FormIntent::Cancel),
+    Binding::new(
+        Key::Exact(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        FormIntent::Decline,
+    ),
+    Binding::new(
+        Key::Exact(KeyCode::Char('D'), KeyModifiers::CONTROL),
+        FormIntent::Decline,
+    ),
+    Binding::new(
+        Key::Exact(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        FormIntent::Submit,
+    ),
+    Binding::new(
+        Key::Exact(KeyCode::Char('S'), KeyModifiers::CONTROL),
+        FormIntent::Submit,
+    ),
+    Binding::new(Key::Rule(control_enter), FormIntent::Submit),
+    Binding::new(Key::Rule(control), FormIntent::Ignore),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Left),
+        FormIntent::PreviousQuestion,
+    )
+    .when(several),
+    Binding::new(Key::AnyModifiers(KeyCode::Right), FormIntent::NextQuestion).when(several),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::BackTab),
+        FormIntent::PreviousQuestion,
+    ),
+    Binding::new(Key::AnyModifiers(KeyCode::Tab), FormIntent::NextQuestion),
+    Binding::new(Key::AnyModifiers(KeyCode::Enter), FormIntent::Submit).when(skipped),
+];
+
+/// The keys a form that asks no question at all answers to.
+const NO_QUESTION_BINDINGS: &[Binding<FormIntent, FormContext>] = &[
+    Binding::new(Key::AnyModifiers(KeyCode::Enter), FormIntent::Submit),
+    Binding::new(Key::AnyModifiers(KeyCode::Char('y')), FormIntent::Submit),
+    Binding::new(Key::AnyModifiers(KeyCode::Char('Y')), FormIntent::Submit),
+    Binding::new(Key::AnyModifiers(KeyCode::Char('n')), FormIntent::Decline),
+    Binding::new(Key::AnyModifiers(KeyCode::Char('N')), FormIntent::Decline),
+];
+
+/// A text field's keys, in priority order: the editing keys, then Enter to answer with what
+/// the field holds.
+const TEXT_BINDINGS: &[Binding<FormIntent, FormContext>] = &[
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Left),
+        FormIntent::Edit(TextEdit::Left),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Right),
+        FormIntent::Edit(TextEdit::Right),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Home),
+        FormIntent::Edit(TextEdit::Start),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::End),
+        FormIntent::Edit(TextEdit::End),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Backspace),
+        FormIntent::Edit(TextEdit::Backspace),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Delete),
+        FormIntent::Edit(TextEdit::Delete),
+    ),
+    Binding::new(Key::Character, FormIntent::Edit(TextEdit::Insert)),
+    Binding::new(Key::AnyModifiers(KeyCode::Enter), FormIntent::Submit),
+];
+
+/// The keys of the note a custom option asks for, in priority order.
+///
+/// Up and Down still move the option cursor, which is how the other options come back into
+/// reach; every other key reaches the note through [`TEXT_BINDINGS`].
+const CUSTOM_ANSWER_BINDINGS: &[Binding<FormIntent, FormContext>] = &[
+    Binding::new(Key::AnyModifiers(KeyCode::Up), FormIntent::MoveChoice(-1)),
+    Binding::new(Key::AnyModifiers(KeyCode::Down), FormIntent::MoveChoice(1)),
+];
+
+/// A single select's keys, in priority order.
+///
+/// The cursor keys take the option they land on, because the cursor is what Enter answers with,
+/// and the number keys take an option straight away. Enter answers the question instead when it
+/// lists no option.
+const SINGLE_SELECT_BINDINGS: &[Binding<FormIntent, FormContext>] = &[
+    Binding::new(Key::AnyModifiers(KeyCode::Up), FormIntent::MoveChoice(-1)).when(cursorable),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('k')),
+        FormIntent::MoveChoice(-1),
+    )
+    .when(cursorable),
+    Binding::new(Key::AnyModifiers(KeyCode::Down), FormIntent::MoveChoice(1)).when(cursorable),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('j')),
+        FormIntent::MoveChoice(1),
+    )
+    .when(cursorable),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Enter),
+        FormIntent::ChooseAndSubmit,
+    )
+    .when(cursorable),
+    Binding::new(Key::AnyModifiers(KeyCode::Enter), FormIntent::Submit),
+    Binding::new(Key::AnyModifiers(KeyCode::Char(' ')), FormIntent::Choose),
+    Binding::new(
+        Key::plain(KeyCode::Char('1')),
+        FormIntent::ChooseNumbered(0),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('2')),
+        FormIntent::ChooseNumbered(1),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('3')),
+        FormIntent::ChooseNumbered(2),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('4')),
+        FormIntent::ChooseNumbered(3),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('5')),
+        FormIntent::ChooseNumbered(4),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('6')),
+        FormIntent::ChooseNumbered(5),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('7')),
+        FormIntent::ChooseNumbered(6),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('8')),
+        FormIntent::ChooseNumbered(7),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('9')),
+        FormIntent::ChooseNumbered(8),
+    ),
+];
+
+/// A multi select's keys, in priority order.
+///
+/// The cursor keys only move the cursor here, since the toggles are what the question answers
+/// with, and the number keys toggle an option straight away.
+const MULTI_SELECT_BINDINGS: &[Binding<FormIntent, FormContext>] = &[
+    Binding::new(Key::AnyModifiers(KeyCode::Up), FormIntent::MoveCursor(-1)).when(cursorable),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('k')),
+        FormIntent::MoveCursor(-1),
+    )
+    .when(cursorable),
+    Binding::new(Key::AnyModifiers(KeyCode::Down), FormIntent::MoveCursor(1)).when(cursorable),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('j')),
+        FormIntent::MoveCursor(1),
+    )
+    .when(cursorable),
+    Binding::new(Key::AnyModifiers(KeyCode::Enter), FormIntent::Submit),
+    Binding::new(Key::AnyModifiers(KeyCode::Char(' ')), FormIntent::Toggle),
+    Binding::new(
+        Key::plain(KeyCode::Char('1')),
+        FormIntent::ToggleNumbered(0),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('2')),
+        FormIntent::ToggleNumbered(1),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('3')),
+        FormIntent::ToggleNumbered(2),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('4')),
+        FormIntent::ToggleNumbered(3),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('5')),
+        FormIntent::ToggleNumbered(4),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('6')),
+        FormIntent::ToggleNumbered(5),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('7')),
+        FormIntent::ToggleNumbered(6),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('8')),
+        FormIntent::ToggleNumbered(7),
+    ),
+    Binding::new(
+        Key::plain(KeyCode::Char('9')),
+        FormIntent::ToggleNumbered(8),
+    ),
+];
+
+/// A boolean question's keys, in priority order.
+const BOOLEAN_BINDINGS: &[Binding<FormIntent, FormContext>] = &[
+    Binding::new(Key::AnyModifiers(KeyCode::Enter), FormIntent::Submit),
+    Binding::new(Key::AnyModifiers(KeyCode::Up), FormIntent::ToggleValue),
+    Binding::new(Key::AnyModifiers(KeyCode::Down), FormIntent::ToggleValue),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char(' ')),
+        FormIntent::ToggleValue,
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('y')),
+        FormIntent::SetValue(true),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('Y')),
+        FormIntent::SetValue(true),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('1')),
+        FormIntent::SetValue(true),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('n')),
+        FormIntent::SetValue(false),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('N')),
+        FormIntent::SetValue(false),
+    ),
+    Binding::new(
+        Key::AnyModifiers(KeyCode::Char('2')),
+        FormIntent::SetValue(false),
+    ),
+];
+
+/// Which field takes a key, and therefore which table it is looked up in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    /// The form asks no question, so only the answers to the request as a whole are left.
+    NoQuestion,
+    /// A text field, which is also how an integer or a number is asked for.
+    Text,
+    /// The note a custom option asks for: it takes the typing, while Up and Down keep moving
+    /// the cursor of the select it belongs to.
+    CustomNote,
+    SingleSelect,
+    MultiSelect,
+    Boolean,
+}
+
+/// The intent `key` carries in the form: the one every question answers to first, then the one
+/// the field that takes the key declares.
+fn resolve_intent(kind: InputKind, key: KeyEvent, context: &FormContext) -> Option<FormIntent> {
+    if let Some(intent) = keys::resolve(FORM_BINDINGS, key, context) {
+        return Some(intent);
+    }
+    match kind {
+        InputKind::NoQuestion => keys::resolve(NO_QUESTION_BINDINGS, key, context),
+        InputKind::Text => keys::resolve(TEXT_BINDINGS, key, context),
+        InputKind::CustomNote => keys::resolve(CUSTOM_ANSWER_BINDINGS, key, context)
+            .or_else(|| keys::resolve(TEXT_BINDINGS, key, context)),
+        InputKind::SingleSelect => keys::resolve(SINGLE_SELECT_BINDINGS, key, context),
+        InputKind::MultiSelect => keys::resolve(MULTI_SELECT_BINDINGS, key, context),
+        InputKind::Boolean => keys::resolve(BOOLEAN_BINDINGS, key, context),
     }
 }
 
@@ -209,146 +601,250 @@ impl FormState {
     }
 
     fn handle_key(&mut self, form: &ElicitationForm, key: KeyEvent) -> Option<ElicitationCommand> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return match key.code {
-                KeyCode::Char('d' | 'D') => {
-                    Some(ElicitationCommand::Respond(ElicitationAction::Decline))
-                }
-                KeyCode::Char('s' | 'S') | KeyCode::Enter => self.try_submit(form),
-                _ => None,
-            };
-        }
-        if self.questions.is_empty() {
-            return match key.code {
-                KeyCode::Enter | KeyCode::Char('y' | 'Y') => self.try_submit(form),
-                KeyCode::Char('n' | 'N') => {
-                    Some(ElicitationCommand::Respond(ElicitationAction::Decline))
-                }
-                _ => None,
-            };
-        }
+        let intent = resolve_intent(self.input_kind(form), key, &self.context(form))?;
+        self.apply(form, intent, key)
+    }
 
+    /// The field the focused question asks about.
+    fn focused(&self) -> Option<usize> {
+        self.questions.get(self.focused_question).copied()
+    }
+
+    /// The state a key on the form is resolved against.
+    fn context(&self, form: &ElicitationForm) -> FormContext {
+        let focused = self.focused();
+        FormContext {
+            several: self.questions.len() > 1,
+            skipped: focused.is_some_and(|field| self.skipped[field]),
+            cursorable: focused.is_some_and(|field| entry_count(&form.fields[field].kind) > 0),
+        }
+    }
+
+    /// Which table a key is looked up in.
+    fn input_kind(&self, form: &ElicitationForm) -> InputKind {
+        let Some(field) = self.focused() else {
+            return InputKind::NoQuestion;
+        };
+        if self.input_field(form) != field {
+            return InputKind::CustomNote;
+        }
+        match &self.fields[field] {
+            FieldState::Text { .. } => InputKind::Text,
+            FieldState::SingleSelect { .. } => InputKind::SingleSelect,
+            FieldState::MultiSelect { .. } => InputKind::MultiSelect,
+            FieldState::Boolean { .. } => InputKind::Boolean,
+        }
+    }
+
+    /// Applies the intent a key carries and returns the command the form asks the loop for.
+    fn apply(
+        &mut self,
+        form: &ElicitationForm,
+        intent: FormIntent,
+        key: KeyEvent,
+    ) -> Option<ElicitationCommand> {
+        match intent {
+            FormIntent::Submit => {
+                self.take_custom_choice(form);
+                self.try_submit(form)
+            }
+            FormIntent::Decline => Some(respond(ElicitationAction::Decline)),
+            FormIntent::Cancel => Some(respond(ElicitationAction::Cancel)),
+            FormIntent::Ignore => None,
+            FormIntent::NextQuestion => {
+                self.focus_question(1);
+                None
+            }
+            FormIntent::PreviousQuestion => {
+                self.focus_question(-1);
+                None
+            }
+            FormIntent::MoveCursor(step) => {
+                self.move_cursor(form, step);
+                None
+            }
+            FormIntent::MoveChoice(step) => {
+                self.move_choice(form, step);
+                None
+            }
+            FormIntent::Toggle => {
+                self.toggle(self.cursor());
+                None
+            }
+            FormIntent::ToggleNumbered(index) => {
+                self.toggle(index);
+                None
+            }
+            FormIntent::Choose => {
+                self.choose(form, self.cursor());
+                None
+            }
+            FormIntent::ChooseNumbered(index) => {
+                self.choose(form, index);
+                None
+            }
+            FormIntent::ChooseAndSubmit => {
+                if self.choose(form, self.cursor()) {
+                    self.try_submit(form)
+                } else {
+                    None
+                }
+            }
+            FormIntent::ToggleValue => {
+                self.answer_boolean(None);
+                None
+            }
+            FormIntent::SetValue(value) => {
+                self.answer_boolean(Some(value));
+                None
+            }
+            FormIntent::Edit(edit) => {
+                self.edit(form, edit, key);
+                None
+            }
+        }
+    }
+
+    /// Focuses the question `step` places away, wrapping around, and marks the one left behind
+    /// as skipped unless it was answered.
+    fn focus_question(&mut self, step: i8) {
         let count = self.questions.len();
-        let navigation = match key.code {
-            KeyCode::Left if count > 1 => Some((self.focused_question + count - 1) % count),
-            KeyCode::Right if count > 1 => Some((self.focused_question + 1) % count),
-            KeyCode::BackTab => Some((self.focused_question + count - 1) % count),
-            KeyCode::Tab => Some((self.focused_question + 1) % count),
-            _ => None,
-        };
-        if let Some(index) = navigation {
-            let current = self.questions[self.focused_question];
-            if index != self.focused_question && !self.confirmed[current] {
-                self.skipped[current] = true;
-            }
-            self.focused_question = index;
-            self.error = None;
-            return None;
+        if count == 0 {
+            return;
         }
+        let index = (self.focused_question as isize + isize::from(step)).rem_euclid(count as isize)
+            as usize;
+        let current = self.questions[self.focused_question];
+        if index != self.focused_question && !self.confirmed[current] {
+            self.skipped[current] = true;
+        }
+        self.focused_question = index;
+        self.error = None;
+    }
 
-        let field = self.questions[self.focused_question];
+    /// The option the focused field's cursor is on.
+    fn cursor(&self) -> usize {
+        match self.focused().map(|field| &self.fields[field]) {
+            Some(
+                FieldState::SingleSelect { cursor, .. } | FieldState::MultiSelect { cursor, .. },
+            ) => *cursor,
+            _ => 0,
+        }
+    }
+
+    /// Moves a multi select's cursor `step` entries through its options, leaving the toggles
+    /// alone.
+    fn move_cursor(&mut self, form: &ElicitationForm, step: i8) {
+        let Some(field) = self.focused() else {
+            return;
+        };
+        let count = entry_count(&form.fields[field].kind);
+        let FieldState::MultiSelect { cursor, .. } = &mut self.fields[field] else {
+            return;
+        };
+        *cursor = move_option(*cursor, count, step);
+    }
+
+    /// Moves a single select's cursor `step` entries through its options and takes the option
+    /// it lands on.
+    fn move_choice(&mut self, form: &ElicitationForm, step: i8) {
+        let Some(field) = self.focused() else {
+            return;
+        };
+        let count = entry_count(&form.fields[field].kind);
+        let FieldState::SingleSelect { cursor, selected } = &mut self.fields[field] else {
+            return;
+        };
+        *cursor = move_option(*cursor, count, step);
+        *selected = Some(*cursor);
+        self.skipped[field] = false;
+        self.confirmed[field] = false;
+        self.error = None;
+    }
+
+    /// Takes the option at `index`, and reports whether the question lists that many options.
+    fn choose(&mut self, form: &ElicitationForm, index: usize) -> bool {
+        let Some(field) = self.focused() else {
+            return false;
+        };
+        if index >= entry_count(&form.fields[field].kind) {
+            return false;
+        }
+        let FieldState::SingleSelect { cursor, selected } = &mut self.fields[field] else {
+            return false;
+        };
+        *cursor = index;
+        *selected = Some(index);
+        self.skipped[field] = false;
+        self.confirmed[field] = false;
+        self.error = None;
+        true
+    }
+
+    /// Toggles the option at `index` of a multi select.
+    fn toggle(&mut self, index: usize) {
+        let Some(field) = self.focused() else {
+            return;
+        };
+        let FieldState::MultiSelect { cursor, selected } = &mut self.fields[field] else {
+            return;
+        };
+        let Some(chosen) = selected.get_mut(index) else {
+            return;
+        };
+        *chosen = !*chosen;
+        *cursor = index;
+        self.skipped[field] = false;
+        self.confirmed[field] = false;
+        self.error = None;
+    }
+
+    /// Answers a boolean question with `answer`, or turns its answer around when there is none.
+    fn answer_boolean(&mut self, answer: Option<bool>) {
+        let Some(field) = self.focused() else {
+            return;
+        };
+        let FieldState::Boolean { value } = &mut self.fields[field] else {
+            return;
+        };
+        *value = answer.unwrap_or(!*value);
+        self.skipped[field] = false;
+        self.confirmed[field] = false;
+    }
+
+    /// Edits the text field the key reaches: the focused one, or the note a custom option asks
+    /// for.
+    fn edit(&mut self, form: &ElicitationForm, edit: TextEdit, key: KeyEvent) {
+        let Some(field) = self.focused() else {
+            return;
+        };
         let input = self.input_field(form);
-        if input != field && !matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            if let FieldState::SingleSelect { cursor, selected } = &mut self.fields[field] {
-                *selected = Some(*cursor);
-            }
-            self.skipped[field] = false;
-            if key.code == KeyCode::Enter {
-                return self.try_submit(form);
-            }
-            edit_text(&mut self.fields[input], key);
-            self.confirmed[field] = false;
-            self.error = None;
-            return None;
+        if input != field {
+            // The note is what its question answers with.
+            self.take_custom_choice(form);
         }
-        if key.code == KeyCode::Enter && self.skipped[field] {
-            return self.try_submit(form);
-        }
+        self.skipped[field] = false;
+        edit_text(&mut self.fields[input], edit, key);
+        self.confirmed[field] = false;
+        self.error = None;
+    }
 
-        let numbered_option = match key {
-            KeyEvent {
-                code: KeyCode::Char(digit @ '1'..='9'),
-                modifiers: KeyModifiers::NONE,
-                kind: KeyEventKind::Press,
-                ..
-            } => Some((digit as u8 - b'1') as usize),
-            _ => None,
+    /// Takes the option a custom answer's note belongs to, and drops the mark that its question
+    /// was left unanswered.
+    ///
+    /// The note is what such a question answers with, so both answering it and typing into it
+    /// take the option the note belongs to.
+    fn take_custom_choice(&mut self, form: &ElicitationForm) {
+        let Some(field) = self.focused() else {
+            return;
         };
-
-        match (&form.fields[field].kind, &mut self.fields[field]) {
-            (
-                ElicitationFieldKind::SingleSelect { options, .. },
-                FieldState::SingleSelect { cursor, selected },
-            ) => match key.code {
-                KeyCode::Enter if options.is_empty() => return self.try_submit(form),
-                KeyCode::Enter | KeyCode::Char(' ' | '1'..='9') => {
-                    let index = if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
-                        *cursor
-                    } else {
-                        numbered_option?
-                    };
-                    options.get(index)?;
-                    *cursor = index;
-                    *selected = Some(index);
-                    self.skipped[field] = false;
-                    self.confirmed[field] = false;
-                    self.error = None;
-                    if key.code == KeyCode::Enter {
-                        return self.try_submit(form);
-                    }
-                }
-                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if !options.is_empty() => {
-                    *cursor = move_option(*cursor, options.len(), key.code);
-                    *selected = Some(*cursor);
-                    self.skipped[field] = false;
-                    self.confirmed[field] = false;
-                    self.error = None;
-                }
-                _ => {}
-            },
-            (_, FieldState::MultiSelect { cursor, selected }) => match key.code {
-                KeyCode::Enter => return self.try_submit(form),
-                KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') if !selected.is_empty() => {
-                    *cursor = move_option(*cursor, selected.len(), key.code);
-                }
-                KeyCode::Char(' ' | '1'..='9') => {
-                    let index = if key.code == KeyCode::Char(' ') {
-                        *cursor
-                    } else {
-                        numbered_option?
-                    };
-                    let slot = selected.get_mut(index)?;
-                    *slot = !*slot;
-                    self.skipped[field] = false;
-                    self.confirmed[field] = false;
-                    *cursor = index;
-                    self.error = None;
-                }
-                _ => {}
-            },
-            (_, FieldState::Boolean { value }) => {
-                match key.code {
-                    KeyCode::Enter => return self.try_submit(form),
-                    KeyCode::Up | KeyCode::Down | KeyCode::Char(' ') => *value = !*value,
-                    KeyCode::Char('y' | 'Y' | '1') => *value = true,
-                    KeyCode::Char('n' | 'N' | '2') => *value = false,
-                    _ => return None,
-                }
-                self.skipped[field] = false;
-                self.confirmed[field] = false;
-            }
-            (_, state @ FieldState::Text { .. }) => {
-                if key.code == KeyCode::Enter {
-                    return self.try_submit(form);
-                }
-                edit_text(state, key);
-                self.skipped[field] = false;
-                self.confirmed[field] = false;
-                self.error = None;
-            }
-            _ => {}
+        if self.input_field(form) == field {
+            return;
         }
-        None
+        if let FieldState::SingleSelect { cursor, selected } = &mut self.fields[field] {
+            *selected = Some(*cursor);
+        }
+        self.skipped[field] = false;
     }
 
     fn try_submit(&mut self, form: &ElicitationForm) -> Option<ElicitationCommand> {
@@ -431,45 +927,57 @@ impl FormState {
     }
 }
 
-fn move_option(cursor: usize, count: usize, key: KeyCode) -> usize {
-    if matches!(key, KeyCode::Up | KeyCode::Char('k')) {
-        (cursor + count - 1) % count
-    } else {
-        (cursor + 1) % count
+/// The entries a field lists for its cursor to move through.
+fn entry_count(kind: &ElicitationFieldKind) -> usize {
+    match kind {
+        ElicitationFieldKind::SingleSelect { options, .. }
+        | ElicitationFieldKind::MultiSelect { options, .. } => options.len(),
+        _ => 0,
     }
 }
 
-fn edit_text(state: &mut FieldState, key: KeyEvent) {
+/// Moves `cursor` `step` entries through `count`, wrapping around.
+///
+/// `count` is never zero, because the bindings that ask for a move wait for a field that lists
+/// entries.
+fn move_option(cursor: usize, count: usize, step: i8) -> usize {
+    (cursor as isize + isize::from(step)).rem_euclid(count as isize) as usize
+}
+
+/// Applies `edit` to the text field `state`, inserting the character `key` carries when the edit
+/// asks for one.
+fn edit_text(state: &mut FieldState, edit: TextEdit, key: KeyEvent) {
     let FieldState::Text { value, cursor } = state else {
         return;
     };
-    match key.code {
-        KeyCode::Left => *cursor = cursor.saturating_sub(1),
-        KeyCode::Right => *cursor = (*cursor + 1).min(value.chars().count()),
-        KeyCode::Home => *cursor = 0,
-        KeyCode::End => *cursor = value.chars().count(),
-        KeyCode::Backspace if *cursor > 0 => {
-            value.replace_range(
-                char_to_byte_index(value, *cursor - 1)..char_to_byte_index(value, *cursor),
-                "",
-            );
-            *cursor -= 1;
+    match edit {
+        TextEdit::Left => *cursor = cursor.saturating_sub(1),
+        TextEdit::Right => *cursor = (*cursor + 1).min(value.chars().count()),
+        TextEdit::Start => *cursor = 0,
+        TextEdit::End => *cursor = value.chars().count(),
+        TextEdit::Backspace => {
+            if *cursor > 0 {
+                value.replace_range(
+                    char_to_byte_index(value, *cursor - 1)..char_to_byte_index(value, *cursor),
+                    "",
+                );
+                *cursor -= 1;
+            }
         }
-        KeyCode::Delete if *cursor < value.chars().count() => {
-            value.replace_range(
-                char_to_byte_index(value, *cursor)..char_to_byte_index(value, *cursor + 1),
-                "",
-            );
+        TextEdit::Delete => {
+            if *cursor < value.chars().count() {
+                value.replace_range(
+                    char_to_byte_index(value, *cursor)..char_to_byte_index(value, *cursor + 1),
+                    "",
+                );
+            }
         }
-        KeyCode::Char(character)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            value.insert(char_to_byte_index(value, *cursor), character);
-            *cursor += 1;
+        TextEdit::Insert => {
+            if let KeyCode::Char(character) = key.code {
+                value.insert(char_to_byte_index(value, *cursor), character);
+                *cursor += 1;
+            }
         }
-        _ => {}
     }
 }
 
@@ -1019,7 +1527,7 @@ fn render_text(lines: &mut Vec<Line<'static>>, state: &FieldState) {
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend};
     use t2code_harness::{
         ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm,
@@ -1536,5 +2044,258 @@ mod tests {
             state.handle_key(&request, key(KeyCode::Esc)),
             Some(ElicitationCommand::Respond(ElicitationAction::Cancel))
         ));
+    }
+
+    #[test]
+    fn the_shared_keys_answer_before_the_field_that_takes_them() {
+        let lone = FormContext {
+            several: false,
+            skipped: false,
+            cursorable: true,
+        };
+        let bare = FormContext {
+            cursorable: false,
+            ..lone
+        };
+        let several = FormContext {
+            several: true,
+            ..lone
+        };
+        let skipped = FormContext {
+            skipped: true,
+            ..lone
+        };
+        for (kind, pressed, context, expected) in [
+            // Every field answers to the shared keys.
+            (
+                InputKind::Text,
+                key(KeyCode::Esc),
+                lone,
+                Some(FormIntent::Cancel),
+            ),
+            (
+                InputKind::Boolean,
+                ctrl(KeyCode::Char('d')),
+                lone,
+                Some(FormIntent::Decline),
+            ),
+            (
+                InputKind::MultiSelect,
+                ctrl(KeyCode::Char('s')),
+                lone,
+                Some(FormIntent::Submit),
+            ),
+            (
+                InputKind::MultiSelect,
+                ctrl(KeyCode::Char('q')),
+                lone,
+                Some(FormIntent::Ignore),
+            ),
+            (
+                InputKind::Text,
+                key(KeyCode::Tab),
+                lone,
+                Some(FormIntent::NextQuestion),
+            ),
+            (
+                InputKind::Text,
+                key(KeyCode::Right),
+                several,
+                Some(FormIntent::NextQuestion),
+            ),
+            (
+                InputKind::Text,
+                key(KeyCode::Left),
+                several,
+                Some(FormIntent::PreviousQuestion),
+            ),
+            (
+                InputKind::Text,
+                key(KeyCode::BackTab),
+                several,
+                Some(FormIntent::PreviousQuestion),
+            ),
+            // A question that was left unanswered answers as it stands, whatever it lists.
+            (
+                InputKind::SingleSelect,
+                key(KeyCode::Enter),
+                skipped,
+                Some(FormIntent::Submit),
+            ),
+            // A text field keeps Left and Right for its cursor while it is the only question.
+            (
+                InputKind::Text,
+                key(KeyCode::Left),
+                lone,
+                Some(FormIntent::Edit(TextEdit::Left)),
+            ),
+            (
+                InputKind::Text,
+                key(KeyCode::Right),
+                lone,
+                Some(FormIntent::Edit(TextEdit::Right)),
+            ),
+            (
+                InputKind::Text,
+                key(KeyCode::Home),
+                lone,
+                Some(FormIntent::Edit(TextEdit::Start)),
+            ),
+            (
+                InputKind::Text,
+                key(KeyCode::Char('x')),
+                lone,
+                Some(FormIntent::Edit(TextEdit::Insert)),
+            ),
+            (InputKind::Text, key(KeyCode::Up), lone, None),
+            // A single select takes what its cursor lands on, and Enter answers with it.
+            (
+                InputKind::SingleSelect,
+                key(KeyCode::Up),
+                lone,
+                Some(FormIntent::MoveChoice(-1)),
+            ),
+            (
+                InputKind::SingleSelect,
+                key(KeyCode::Down),
+                lone,
+                Some(FormIntent::MoveChoice(1)),
+            ),
+            (
+                InputKind::SingleSelect,
+                key(KeyCode::Enter),
+                lone,
+                Some(FormIntent::ChooseAndSubmit),
+            ),
+            (
+                InputKind::SingleSelect,
+                key(KeyCode::Enter),
+                bare,
+                Some(FormIntent::Submit),
+            ),
+            (
+                InputKind::SingleSelect,
+                key(KeyCode::Char(' ')),
+                lone,
+                Some(FormIntent::Choose),
+            ),
+            (
+                InputKind::SingleSelect,
+                key(KeyCode::Char('2')),
+                lone,
+                Some(FormIntent::ChooseNumbered(1)),
+            ),
+            (InputKind::SingleSelect, key(KeyCode::Left), lone, None),
+            // A multi select only moves its cursor.
+            (
+                InputKind::MultiSelect,
+                key(KeyCode::Down),
+                lone,
+                Some(FormIntent::MoveCursor(1)),
+            ),
+            (
+                InputKind::MultiSelect,
+                key(KeyCode::Char(' ')),
+                lone,
+                Some(FormIntent::Toggle),
+            ),
+            (
+                InputKind::MultiSelect,
+                key(KeyCode::Char('2')),
+                lone,
+                Some(FormIntent::ToggleNumbered(1)),
+            ),
+            (
+                InputKind::MultiSelect,
+                key(KeyCode::Enter),
+                lone,
+                Some(FormIntent::Submit),
+            ),
+            // A boolean takes its answer from its own keys.
+            (
+                InputKind::Boolean,
+                key(KeyCode::Up),
+                lone,
+                Some(FormIntent::ToggleValue),
+            ),
+            (
+                InputKind::Boolean,
+                key(KeyCode::Char('n')),
+                lone,
+                Some(FormIntent::SetValue(false)),
+            ),
+            (
+                InputKind::Boolean,
+                key(KeyCode::Char('1')),
+                lone,
+                Some(FormIntent::SetValue(true)),
+            ),
+            (InputKind::Boolean, key(KeyCode::Char('x')), lone, None),
+            // A custom option's note takes the typing while the arrows keep moving the select.
+            (
+                InputKind::CustomNote,
+                key(KeyCode::Char('j')),
+                lone,
+                Some(FormIntent::Edit(TextEdit::Insert)),
+            ),
+            (
+                InputKind::CustomNote,
+                key(KeyCode::Up),
+                lone,
+                Some(FormIntent::MoveChoice(-1)),
+            ),
+            (
+                InputKind::CustomNote,
+                key(KeyCode::Enter),
+                lone,
+                Some(FormIntent::Submit),
+            ),
+            // A form without questions answers as a whole or not at all.
+            (
+                InputKind::NoQuestion,
+                key(KeyCode::Char('y')),
+                lone,
+                Some(FormIntent::Submit),
+            ),
+            (
+                InputKind::NoQuestion,
+                key(KeyCode::Char('n')),
+                lone,
+                Some(FormIntent::Decline),
+            ),
+            (InputKind::NoQuestion, key(KeyCode::Up), lone, None),
+        ] {
+            assert_eq!(
+                resolve_intent(kind, pressed, &context),
+                expected,
+                "{kind:?} {pressed:?} in {context:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_form_waits_for_presses() {
+        let context = FormContext {
+            several: true,
+            skipped: false,
+            cursorable: true,
+        };
+        let repeat = |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+        for kind in [
+            InputKind::NoQuestion,
+            InputKind::Text,
+            InputKind::CustomNote,
+            InputKind::SingleSelect,
+            InputKind::MultiSelect,
+            InputKind::Boolean,
+        ] {
+            for code in [KeyCode::Enter, KeyCode::Char('x'), KeyCode::Down] {
+                assert_eq!(
+                    resolve_intent(kind, repeat(code), &context),
+                    None,
+                    "{kind:?} {code:?}"
+                );
+            }
+        }
     }
 }
