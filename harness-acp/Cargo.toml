@@ -13,7 +13,7 @@ serde_json.workspace = true
 shlex.workspace = true
 similar.workspace = true
 t2code-harness.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tokio-util.workspace = true
 which.workspace = true
 

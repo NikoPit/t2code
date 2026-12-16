@@ -13,6 +13,7 @@ pub use elicitation::{
 pub use error::HarnessError;
 
 use std::{
+    fmt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -114,6 +115,86 @@ impl PartialEq<str> for HarnessId {
 impl PartialEq<&str> for HarnessId {
     fn eq(&self, other: &&str) -> bool {
         self.0 == *other
+    }
+}
+
+/// Version reported by the adapter binary a harness drives.
+///
+/// Pre-release and build suffixes are not represented, so `1.4.0-beta.2` reads as `1.4.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AdapterVersion {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl AdapterVersion {
+    #[must_use]
+    pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// Extracts the first version-like token from adapter output such as `codex-acp 1.4.0`.
+    ///
+    /// Missing components read as zero and suffixes after the numeric parts are ignored.
+    #[must_use]
+    pub fn parse(output: &str) -> Option<Self> {
+        output.split_whitespace().find_map(parse_version_token)
+    }
+}
+
+impl fmt::Display for AdapterVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+fn parse_version_token(token: &str) -> Option<AdapterVersion> {
+    let start = token.find(|character: char| character.is_ascii_digit())?;
+    let rest = &token[start..];
+    let end = rest
+        .find(|character: char| !(character.is_ascii_digit() || character == '.'))
+        .unwrap_or(rest.len());
+    let mut parts = rest[..end].trim_end_matches('.').split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().map_or(Some(0), |part| part.parse().ok())?;
+    parts
+        .next()
+        .is_none()
+        .then_some(AdapterVersion::new(major, minor, patch))
+}
+
+/// Adapter version range a harness supports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VersionRequirement {
+    /// The upstream version scheme is unknown, so any adapter version is accepted.
+    #[default]
+    Any,
+    /// The adapter must report at least this version.
+    AtLeast(AdapterVersion),
+}
+
+impl VersionRequirement {
+    #[must_use]
+    pub const fn at_least(major: u64, minor: u64, patch: u64) -> Self {
+        Self::AtLeast(AdapterVersion::new(major, minor, patch))
+    }
+
+    /// Describes how an observed version falls outside this requirement.
+    ///
+    /// Returns `None` when the requirement is open or the observed version is unknown.
+    #[must_use]
+    pub fn mismatch(self, observed: Option<AdapterVersion>) -> Option<String> {
+        let Self::AtLeast(minimum) = self else {
+            return None;
+        };
+        let observed = observed?;
+        (observed < minimum).then(|| format!("expects {minimum} or newer, found {observed}"))
     }
 }
 
@@ -530,6 +611,29 @@ pub trait Harness: Send + Sync {
         true
     }
 
+    /// Adapter version range this harness supports.
+    ///
+    /// Defaults to [`VersionRequirement::Any`], which accepts every adapter version.
+    fn version_requirement(&self) -> VersionRequirement {
+        VersionRequirement::Any
+    }
+
+    /// Version reported by the installed adapter, or `None` when it cannot be determined.
+    async fn adapter_version(&self) -> Option<AdapterVersion> {
+        None
+    }
+
+    /// Warns when the installed adapter falls outside [`Self::version_requirement`].
+    async fn version_warning(&self) -> Option<String> {
+        let requirement = self.version_requirement();
+        if requirement == VersionRequirement::Any {
+            return None;
+        }
+        requirement
+            .mismatch(self.adapter_version().await)
+            .map(|mismatch| format!("{} adapter {mismatch}", self.display_name()))
+    }
+
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>>;
 
     async fn list_models(&self, working_dir: &Path) -> Result<ModelCatalog>;
@@ -646,9 +750,12 @@ impl HarnessSet for HarnessRegistry {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
     struct StubHarness {
         id: &'static str,
         installed: bool,
+        requirement: VersionRequirement,
+        observed: Option<AdapterVersion>,
     }
 
     #[async_trait]
@@ -659,6 +766,14 @@ mod tests {
 
         fn is_installed(&self) -> bool {
             self.installed
+        }
+
+        fn version_requirement(&self) -> VersionRequirement {
+            self.requirement
+        }
+
+        async fn adapter_version(&self) -> Option<AdapterVersion> {
+            self.observed
         }
 
         async fn list_threads(&self, _working_dir: &Path) -> Result<Vec<HarnessThread>> {
@@ -703,14 +818,17 @@ mod tests {
             .with_if_installed(StubHarness {
                 id: "missing",
                 installed: false,
+                ..StubHarness::default()
             })
             .with_if_installed(StubHarness {
                 id: "first",
                 installed: true,
+                ..StubHarness::default()
             })
             .with_if_installed(StubHarness {
                 id: "second",
                 installed: true,
+                ..StubHarness::default()
             });
 
         let ids = registry
@@ -732,5 +850,87 @@ mod tests {
 
         let other = anyhow::Error::from(HarnessError::Timeout);
         assert!(!HarnessError::is_not_installed(&other));
+    }
+
+    #[test]
+    fn parses_versions_from_adapter_output() {
+        assert_eq!(
+            AdapterVersion::parse("codex-acp 1.4.0"),
+            Some(AdapterVersion::new(1, 4, 0))
+        );
+        assert_eq!(
+            AdapterVersion::parse("v0.13.2"),
+            Some(AdapterVersion::new(0, 13, 2))
+        );
+        assert_eq!(
+            AdapterVersion::parse("claude-agent-acp/2.1.0 (build 7f3a9c)"),
+            Some(AdapterVersion::new(2, 1, 0))
+        );
+        assert_eq!(
+            AdapterVersion::parse("1.9"),
+            Some(AdapterVersion::new(1, 9, 0))
+        );
+        assert_eq!(
+            AdapterVersion::parse("vibe-acp 1.0.0-rc.3"),
+            Some(AdapterVersion::new(1, 0, 0))
+        );
+        assert_eq!(
+            AdapterVersion::parse("3.2.1+build.5"),
+            Some(AdapterVersion::new(3, 2, 1))
+        );
+        assert_eq!(AdapterVersion::parse(""), None);
+        assert_eq!(AdapterVersion::parse("unknown"), None);
+        assert_eq!(AdapterVersion::parse("released 2025-01-02"), None);
+    }
+
+    #[test]
+    fn compares_versions_numerically() {
+        assert!(AdapterVersion::new(1, 10, 0) > AdapterVersion::new(1, 9, 9));
+        assert!(AdapterVersion::new(2, 0, 0) > AdapterVersion::new(1, 99, 99));
+        assert_eq!(
+            VersionRequirement::at_least(1, 4, 0).mismatch(Some(AdapterVersion::new(1, 3, 9))),
+            Some("expects 1.4.0 or newer, found 1.3.9".to_owned())
+        );
+        assert_eq!(
+            VersionRequirement::at_least(1, 4, 0).mismatch(Some(AdapterVersion::new(2, 0, 0))),
+            None
+        );
+        assert_eq!(
+            VersionRequirement::Any.mismatch(Some(AdapterVersion::new(0, 0, 1))),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn warns_when_the_installed_adapter_is_older_than_declared() {
+        let harness = StubHarness {
+            id: "stub",
+            installed: true,
+            requirement: VersionRequirement::at_least(1, 4, 0),
+            observed: Some(AdapterVersion::new(1, 3, 9)),
+        };
+        assert_eq!(
+            harness.version_warning().await.as_deref(),
+            Some("stub adapter expects 1.4.0 or newer, found 1.3.9")
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_warn_without_a_requirement_or_a_known_version() {
+        let unknown_version = StubHarness {
+            id: "stub",
+            installed: true,
+            requirement: VersionRequirement::at_least(1, 4, 0),
+            observed: None,
+        };
+        assert_eq!(unknown_version.version_warning().await, None);
+
+        let any_requirement = StubHarness {
+            id: "stub",
+            installed: true,
+            observed: Some(AdapterVersion::new(0, 0, 1)),
+            ..StubHarness::default()
+        };
+        assert_eq!(any_requirement.version_warning().await, None);
     }
 }

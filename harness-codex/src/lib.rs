@@ -28,6 +28,7 @@ t2code_harness_acp::define_acp_harness! {
             request_options: elicitation::request_options,
             reply_text: elicitation::reply_text,
         },
+        version_requirement: any,
         initialize_meta: codex_client_meta(),
     }
 }

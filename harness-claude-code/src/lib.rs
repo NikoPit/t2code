@@ -7,6 +7,7 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Claude Code",
         default_command: "claude-agent-acp",
         default_args: [],
+        version_requirement: any,
     }
 }
 

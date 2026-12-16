@@ -12,7 +12,6 @@ use unicode_width::UnicodeWidthStr;
 use super::wrapping::{truncate_with_ellipsis, wrap_with_indent};
 
 const ERROR_TOAST_DURATION: Duration = Duration::from_secs(5);
-#[cfg(test)]
 const WARNING_TOAST_DURATION: Duration = Duration::from_secs(3);
 const MAX_VISIBLE_TOASTS: usize = 3;
 const MAX_TOAST_WIDTH: u16 = 56;
@@ -41,7 +40,6 @@ impl Toasts {
         self.push(ToastKind::Error, message, ERROR_TOAST_DURATION);
     }
 
-    #[cfg(test)]
     pub(crate) fn warning(&mut self, message: impl Into<String>) {
         self.push(ToastKind::Warning, message, WARNING_TOAST_DURATION);
     }

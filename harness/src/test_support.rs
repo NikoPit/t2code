@@ -6,8 +6,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Harness, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog, ModelSettings,
-    ReasoningEffort, SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
+    AdapterVersion, Harness, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog,
+    ModelSettings, ReasoningEffort, SessionCommand, SessionHandle, ThreadMessage,
+    ThreadMessageContent, VersionRequirement,
 };
 
 #[derive(Default)]
@@ -28,6 +29,8 @@ pub struct TestHarness {
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
+    pub version_requirement: VersionRequirement,
+    pub adapter_version: Option<AdapterVersion>,
 }
 
 impl TestHarness {
@@ -62,6 +65,14 @@ impl Harness for TestHarness {
 
     fn display_name(&self) -> &'static str {
         self.harness_display_name.unwrap_or("Test")
+    }
+
+    fn version_requirement(&self) -> VersionRequirement {
+        self.version_requirement
+    }
+
+    async fn adapter_version(&self) -> Option<AdapterVersion> {
+        self.adapter_version
     }
 
     async fn list_threads(&self, _: &std::path::Path) -> Result<Vec<HarnessThread>> {

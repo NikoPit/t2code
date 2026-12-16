@@ -6,6 +6,9 @@
 ///
 /// The optional `elicitation_hooks` expression supplies an [`ElicitationHooks`](crate::ElicitationHooks)
 /// struct for this adapter.
+///
+/// The optional `version_requirement` field accepts `any` when the upstream adapter version scheme
+/// is unknown, or a `(major, minor, patch)` tuple for the oldest supported adapter version.
 #[macro_export]
 macro_rules! define_acp_harness {
     (
@@ -17,6 +20,7 @@ macro_rules! define_acp_harness {
             default_args: [$($default_arg:expr),* $(,)?]
             $(, hidden_tool_call_id_prefixes: [$($hidden_prefix:expr),* $(,)?])?
             $(, elicitation_hooks: $elicitation_hooks:expr)?
+            $(, version_requirement: $version_requirement:tt)?
             $(, initialize_meta: $initialize_meta:expr)? $(,)?
         }
     ) => {
@@ -56,6 +60,10 @@ macro_rules! define_acp_harness {
                 let harness = harness.identity($id, $display_name);
                 $(let harness = harness.with_elicitation_hooks($elicitation_hooks);)?
                 $(let harness = harness.with_client_meta($initialize_meta);)?
+                $(
+                    let harness = harness
+                        .with_version_requirement($crate::__acp_version_requirement!($version_requirement));
+                )?
                 let harness = harness $( $(.hide_tool_call_id_prefix($hidden_prefix))* )?;
                 Self { inner: harness }
             }
@@ -79,6 +87,18 @@ macro_rules! define_acp_harness {
 
             fn is_installed(&self) -> bool {
                 self.inner.is_installed()
+            }
+
+            fn version_requirement(
+                &self,
+            ) -> $crate::__private::t2code_harness::VersionRequirement {
+                $crate::__private::t2code_harness::Harness::version_requirement(&self.inner)
+            }
+
+            async fn adapter_version(
+                &self,
+            ) -> Option<$crate::__private::t2code_harness::AdapterVersion> {
+                $crate::__private::t2code_harness::Harness::adapter_version(&self.inner).await
             }
 
             async fn list_threads(
@@ -140,5 +160,17 @@ macro_rules! define_acp_harness {
                 self.inner.open_session(working_dir, thread_id).await
             }
         }
+    };
+}
+
+/// Expands a `define_acp_harness!` version declaration into an adapter version requirement.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __acp_version_requirement {
+    (any) => {
+        $crate::__private::t2code_harness::VersionRequirement::Any
+    };
+    (($major:literal, $minor:literal, $patch:literal)) => {
+        $crate::__private::t2code_harness::VersionRequirement::at_least($major, $minor, $patch)
     };
 }

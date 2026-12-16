@@ -7,6 +7,7 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Hermes",
         default_command: "hermes",
         default_args: ["acp"],
+        version_requirement: any,
     }
 }
 

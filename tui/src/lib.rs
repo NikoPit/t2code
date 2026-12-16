@@ -36,7 +36,7 @@ use conversation::{
     ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
 };
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
-use t2code_harness::{HarnessId, HarnessSet, RunEvent};
+use t2code_harness::{HarnessId, HarnessSet, RunEvent, VersionRequirement};
 use threads::{ThreadListView, models::HarnessCatalogResult};
 
 const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -149,6 +149,12 @@ impl Tui {
             .first()
             .map(|descriptor| descriptor.id.clone())
             .unwrap_or_else(|| HarnessId::from("test"))
+    }
+
+    fn show_version_warnings(&mut self, warnings: Vec<String>) {
+        for warning in warnings {
+            self.toasts.warning(warning);
+        }
     }
 
     /// Shows the screen drawn while the initial thread listing is in flight.
@@ -490,6 +496,7 @@ enum RuntimeInput {
     ThreadsLoaded(Vec<HarnessThreadListResult>),
     ModelsLoaded(Vec<HarnessCatalogResult>),
     ThreadActionFinished(threads::actions::ThreadActionOutcome),
+    VersionWarnings(Vec<String>),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
     AnimationTick,
     QuitConfirmationExpired,
@@ -569,6 +576,7 @@ where
         .then(|| Box::pin(load_threads(ui.app.working_dir().to_path_buf(), harnesses)));
     let mut initial_thread_load_pending = load_initial_threads;
     let mut model_load = None;
+    let mut version_check = Some(Box::pin(load_version_warnings(harnesses)));
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -613,6 +621,8 @@ where
                 if model_load.is_some() => RuntimeInput::ModelsLoaded(result),
             outcome = async { pending_action.as_mut().expect("thread action is pending").await },
                 if pending_action.is_some() => RuntimeInput::ThreadActionFinished(outcome),
+            warnings = async { version_check.as_mut().expect("version check is pending").await },
+                if version_check.is_some() => RuntimeInput::VersionWarnings(warnings),
             event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
             _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
         };
@@ -632,6 +642,10 @@ where
             RuntimeInput::ThreadActionFinished(outcome) => {
                 pending_action = None;
                 ui.finish_thread_action(outcome);
+            }
+            RuntimeInput::VersionWarnings(warnings) => {
+                version_check = None;
+                ui.show_version_warnings(warnings);
             }
             RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
             RuntimeInput::RunUpdate(None) => {}
@@ -678,6 +692,20 @@ async fn load_threads(
         .await
 }
 
+async fn load_version_warnings(harnesses: &(impl HarnessSet + ?Sized)) -> Vec<String> {
+    join_all(
+        harnesses
+            .harnesses()
+            .into_iter()
+            .filter(|harness| harness.version_requirement() != VersionRequirement::Any)
+            .map(|harness| harness.version_warning()),
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 async fn load_models(
     working_dir: PathBuf,
     harnesses: &(impl HarnessSet + ?Sized),
@@ -711,12 +739,43 @@ mod tests {
     use crossterm::event::KeyEvent;
     use t2code_app::test_support::{focused_session_mut, git_repository, threads_mut};
     use t2code_harness::{
-        ActivityStatus, AgentActivity, AgentActivityKind, HarnessThread, RunOutcome,
-        SessionCommand, SessionHandle,
+        ActivityStatus, AdapterVersion, AgentActivity, AgentActivityKind, HarnessRegistry,
+        HarnessThread, RunOutcome, SessionCommand, SessionHandle, VersionRequirement,
         test_support::{TestHarness, test_thread},
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn outdated_adapter_versions_become_dismissible_warnings() {
+        let harnesses = HarnessRegistry::default()
+            .with(TestHarness {
+                version_requirement: VersionRequirement::at_least(1, 4, 0),
+                adapter_version: Some(AdapterVersion::new(1, 3, 9)),
+                ..TestHarness::with_identity("outdated", "Outdated")
+            })
+            .with(TestHarness {
+                version_requirement: VersionRequirement::at_least(1, 4, 0),
+                adapter_version: None,
+                ..TestHarness::with_identity("unknown", "Unknown")
+            });
+
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.show_version_warnings(load_version_warnings(&harnesses).await);
+
+        let toasts = ui.toasts.items();
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].kind, crate::toast::ToastKind::Warning);
+        assert_eq!(
+            toasts[0].message,
+            "Outdated adapter expects 1.4.0 or newer, found 1.3.9"
+        );
+        assert!(ui.toasts.clear());
+    }
 
     #[test]
     fn copy_shortcut_accepts_command_c_for_macos_and_control_c_elsewhere() {

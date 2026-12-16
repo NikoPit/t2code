@@ -21,11 +21,13 @@ use agent_client_protocol::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use tokio::time::timeout;
+use t2code_harness::AdapterVersion;
+use tokio::{process::Command, time::timeout};
 
 pub(crate) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 pub(crate) type TestTransportFactory = Arc<dyn Fn() -> DynConnectTo<Client> + Send + Sync>;
@@ -57,6 +59,31 @@ pub(crate) fn resolve_cwd(working_dir: &Path) -> Result<PathBuf> {
     Ok(std::env::current_dir()
         .context("could not determine current working directory")?
         .join(working_dir))
+}
+
+/// Asks the configured adapter for its version, returning `None` when it cannot be determined.
+pub(crate) async fn probe_adapter_version(config: &AcpAgentConfig) -> Option<AdapterVersion> {
+    probe_adapter_version_within(config, VERSION_PROBE_TIMEOUT).await
+}
+
+async fn probe_adapter_version_within(
+    config: &AcpAgentConfig,
+    limit: Duration,
+) -> Option<AdapterVersion> {
+    let mut command = Command::new(config.command());
+    command
+        .args(config.arguments())
+        .arg("--version")
+        .envs(config.environment())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(limit, command.output()).await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    AdapterVersion::parse(&stdout).or_else(|| AdapterVersion::parse(&stderr))
 }
 
 pub(crate) fn initialize_request(client_meta: Option<Meta>) -> InitializeRequest {
@@ -151,7 +178,11 @@ mod tests {
     use super::*;
 
     fn create_executable(path: &Path) {
-        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        create_script(path, "#!/bin/sh\n");
+    }
+
+    fn create_script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -159,6 +190,57 @@ mod tests {
             perms.set_mode(0o755);
             std::fs::set_permissions(path, perms).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    fn script_config(body: &str) -> (tempfile::TempDir, AcpAgentConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-adapter");
+        create_script(&bin, body);
+        let config = AcpAgentConfig::new(bin);
+        (dir, config)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probes_adapter_version_from_stdout_and_stderr() {
+        let (_dir, config) = script_config("#!/bin/sh\necho 'fake-adapter 1.4.2'\n");
+        assert_eq!(
+            probe_adapter_version(&config).await,
+            Some(AdapterVersion::new(1, 4, 2))
+        );
+
+        let (_dir, config) = script_config("#!/bin/sh\necho 'fake-adapter 0.13.0-rc.1' >&2\n");
+        assert_eq!(
+            probe_adapter_version(&config).await,
+            Some(AdapterVersion::new(0, 13, 0))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_reports_unknown_for_failing_or_unparsable_output() {
+        let (_dir, config) = script_config("#!/bin/sh\necho '1.2.3'\nexit 2\n");
+        assert_eq!(probe_adapter_version(&config).await, None);
+
+        let (_dir, config) = script_config("#!/bin/sh\necho 'no version here'\n");
+        assert_eq!(probe_adapter_version(&config).await, None);
+
+        let (dir, _config) = script_config("#!/bin/sh\necho '1.2.3'\n");
+        let missing = AcpAgentConfig::new(dir.path().join("missing-adapter"));
+        assert_eq!(probe_adapter_version(&missing).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_gives_up_on_a_hanging_adapter() {
+        let (_dir, config) = script_config("#!/bin/sh\nsleep 30\n");
+        let started = std::time::Instant::now();
+        assert_eq!(
+            probe_adapter_version_within(&config, Duration::from_millis(200)).await,
+            None
+        );
+        assert!(started.elapsed() < VERSION_PROBE_TIMEOUT);
     }
 
     #[test]

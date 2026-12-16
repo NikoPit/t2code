@@ -38,8 +38,9 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
-    ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness, HarnessError,
-    HarnessId, HarnessThread, LoadedThread, ModelCatalog, ModelSettings, SessionHandle,
+    AdapterVersion, ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness,
+    HarnessError, HarnessId, HarnessThread, LoadedThread, ModelCatalog, ModelSettings,
+    SessionHandle, VersionRequirement,
 };
 use tokio::time::timeout;
 
@@ -47,7 +48,7 @@ use tokio::time::timeout;
 use connection::TestTransportFactory;
 use connection::{
     REQUEST_TIMEOUT, build_transport, close_session_if_supported, initialize_connection,
-    is_command_installed, resolve_cwd, send_request, send_request_raw,
+    is_command_installed, probe_adapter_version, resolve_cwd, send_request, send_request_raw,
 };
 use error::{is_fatal_session_error, is_not_found};
 use models::{
@@ -148,6 +149,7 @@ pub struct AcpHarness {
     hidden_tool_call_id_prefixes: Vec<String>,
     elicitation_hooks: Option<ElicitationHooks>,
     client_meta: Option<Meta>,
+    version_requirement: VersionRequirement,
     pending_first_turn: Arc<Mutex<HashSet<String>>>,
     model_cache: Arc<Mutex<ModelMetadataCache>>,
     next_run_id: Arc<AtomicU64>,
@@ -167,6 +169,7 @@ impl fmt::Debug for AcpHarness {
                 &self.hidden_tool_call_id_prefixes,
             )
             .field("elicitation_hooks", &self.elicitation_hooks.is_some())
+            .field("version_requirement", &self.version_requirement)
             .finish()
     }
 }
@@ -189,6 +192,7 @@ impl AcpHarness {
             hidden_tool_call_id_prefixes: Vec::new(),
             elicitation_hooks: None,
             client_meta: None,
+            version_requirement: VersionRequirement::Any,
             pending_first_turn: Arc::new(Mutex::new(HashSet::new())),
             model_cache: Arc::new(Mutex::new(ModelMetadataCache::default())),
             next_run_id: Arc::new(AtomicU64::new(0)),
@@ -295,6 +299,13 @@ impl AcpHarness {
     #[must_use]
     pub fn with_client_meta(mut self, meta: Meta) -> Self {
         self.client_meta = Some(meta);
+        self
+    }
+
+    /// Declares the adapter version range this harness supports.
+    #[must_use]
+    pub fn with_version_requirement(mut self, requirement: VersionRequirement) -> Self {
+        self.version_requirement = requirement;
         self
     }
 
@@ -445,6 +456,14 @@ impl Harness for AcpHarness {
             return true;
         }
         is_command_installed(self.config.command())
+    }
+
+    fn version_requirement(&self) -> VersionRequirement {
+        self.version_requirement
+    }
+
+    async fn adapter_version(&self) -> Option<AdapterVersion> {
+        probe_adapter_version(&self.config).await
     }
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
@@ -2828,5 +2847,70 @@ mod tests {
             state.closed_sessions.lock().unwrap().as_slice(),
             &["sess-1"]
         );
+    }
+
+    crate::define_acp_harness! {
+        struct RequiredVersionHarness {
+            id: "required-version",
+            display_name: "Required",
+            default_command: "required-acp",
+            default_args: [],
+            version_requirement: (1, 4, 0),
+        }
+    }
+
+    crate::define_acp_harness! {
+        struct AnyVersionHarness {
+            id: "any-version",
+            display_name: "Any",
+            default_command: "any-acp",
+            default_args: [],
+            version_requirement: any,
+        }
+    }
+
+    #[test]
+    fn macro_records_the_declared_version_requirement() {
+        assert_eq!(
+            Harness::version_requirement(&RequiredVersionHarness::default()),
+            VersionRequirement::at_least(1, 4, 0)
+        );
+        assert_eq!(
+            Harness::version_requirement(&AnyVersionHarness::default()),
+            VersionRequirement::Any
+        );
+        assert_eq!(
+            Harness::version_requirement(&AcpHarness::new("plain-acp")),
+            VersionRequirement::Any
+        );
+        assert_eq!(
+            RequiredVersionHarness::default().acp().id(),
+            "required-version"
+        );
+        assert_eq!(AnyVersionHarness::default().acp().id(), "any-version");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrapper_warns_only_for_an_outdated_adapter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("required-acp");
+        std::fs::write(&bin, "#!/bin/sh\necho 'required-acp 1.3.9'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outdated = RequiredVersionHarness::with_command(&bin, std::iter::empty::<&str>());
+        assert_eq!(
+            Harness::adapter_version(&outdated).await,
+            Some(AdapterVersion::new(1, 3, 9))
+        );
+        assert_eq!(
+            Harness::version_warning(&outdated).await.as_deref(),
+            Some("Required adapter expects 1.4.0 or newer, found 1.3.9")
+        );
+
+        let open_requirement = AnyVersionHarness::with_command(&bin, std::iter::empty::<&str>());
+        assert_eq!(Harness::version_warning(&open_requirement).await, None);
     }
 }
