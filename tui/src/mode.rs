@@ -18,6 +18,8 @@ pub(crate) enum Mode {
     MenuSearch,
     /// The model picker, on either of its pages.
     Picker,
+    /// The permission mode picker.
+    PermissionPicker,
     /// The question asked before a thread is archived.
     ArchiveConfirm,
     /// The conversation screen, with the composer focused.
@@ -56,6 +58,9 @@ impl Tui {
     }
 
     fn conversation_mode(&self) -> Mode {
+        if self.conversation.permissions.is_open() {
+            return Mode::PermissionPicker;
+        }
         let session = self.app.conversation().focused_session();
         if session.is_some_and(|session| !session.approvals.is_empty()) {
             return Mode::Approval;
@@ -81,6 +86,7 @@ impl Tui {
                     || (key.code == KeyCode::Char('l') && key.modifiers.is_empty())
             }
             Mode::Picker => self.threads.models.accepts_repeat(key),
+            Mode::PermissionPicker => self.conversation.permissions.accepts_repeat(key),
             _ => false,
         }
     }

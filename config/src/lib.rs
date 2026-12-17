@@ -3,11 +3,12 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::Deserialize;
+use t2code_harness::PermissionMode;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub auto_approve_requests: bool,
+    pub permission_mode: PermissionMode,
     /// Threads shown per working directory before the rest are collapsed. `0` shows all.
     pub threads_per_directory: usize,
 }
@@ -15,7 +16,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            auto_approve_requests: false,
+            permission_mode: PermissionMode::Default,
             threads_per_directory: 5,
         }
     }
@@ -48,15 +49,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_manual_approval() {
+    fn defaults_to_default_permission_mode() {
         let config: Config = toml::from_str("").unwrap();
-        assert!(!config.auto_approve_requests);
+        assert_eq!(config.permission_mode, PermissionMode::Default);
     }
 
     #[test]
-    fn reads_auto_approval_setting() {
-        let config: Config = toml::from_str("auto_approve_requests = true").unwrap();
-        assert!(config.auto_approve_requests);
+    fn reads_permission_mode_setting() {
+        let default: Config = toml::from_str(r#"permission_mode = "default""#).unwrap();
+        assert_eq!(default.permission_mode, PermissionMode::Default);
+
+        let read_only: Config = toml::from_str(r#"permission_mode = "read_only""#).unwrap();
+        assert_eq!(read_only.permission_mode, PermissionMode::ReadOnly);
+
+        let auto_approve: Config = toml::from_str(r#"permission_mode = "auto_approve""#).unwrap();
+        assert_eq!(auto_approve.permission_mode, PermissionMode::AutoApprove);
     }
 
     #[test]
@@ -70,5 +77,6 @@ mod tests {
     #[test]
     fn rejects_unknown_options() {
         assert!(toml::from_str::<Config>("unknown_option = true").is_err());
+        assert!(toml::from_str::<Config>("auto_approve_requests = true").is_err());
     }
 }

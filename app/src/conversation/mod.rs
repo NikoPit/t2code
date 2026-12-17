@@ -3,7 +3,9 @@ use std::{collections::HashMap, path::PathBuf};
 #[cfg(test)]
 use t2code_harness::AgentActivityKind;
 pub use t2code_harness::TranscriptMessageId;
-use t2code_harness::{AgentActivity, HarnessId, HarnessThread, LoadedThread, RunEvent};
+use t2code_harness::{
+    AgentActivity, HarnessId, HarnessThread, LoadedThread, PermissionMode, RunEvent,
+};
 
 mod run;
 mod session;
@@ -121,15 +123,17 @@ pub struct Conversation {
     pub(super) sessions: HashMap<SessionId, ThreadSession>,
     focused: Option<SessionId>,
     next_session_id: SessionId,
+    default_permission_mode: PermissionMode,
 }
 
 impl Conversation {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(default_permission_mode: PermissionMode) -> Self {
         Self {
             unread_threads: Default::default(),
             sessions: HashMap::new(),
             focused: None,
             next_session_id: 0,
+            default_permission_mode,
         }
     }
 
@@ -149,7 +153,7 @@ impl Conversation {
 
         self.next_session_id = self.next_session_id.wrapping_add(1);
         let id = self.next_session_id;
-        let mut session = ThreadSession::new();
+        let mut session = ThreadSession::new(self.default_permission_mode);
         session.open(thread, loaded_thread);
         self.sessions.insert(id, session);
         self.focused = Some(id);
@@ -389,7 +393,7 @@ mod tests {
 
     #[test]
     fn opening_thread_replaces_state_with_its_saved_messages() {
-        let mut screen = Conversation::new();
+        let mut screen = Conversation::new(PermissionMode::Default);
         screen.open(
             HarnessThread {
                 id: "thread-1".to_owned(),
@@ -791,7 +795,7 @@ mod tests {
         let mut app = App::new(
             std::env::temp_dir(),
             crate::Config {
-                auto_approve_requests: true,
+                permission_mode: PermissionMode::AutoApprove,
                 ..crate::Config::default()
             },
         );
@@ -1736,39 +1740,114 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_prompt_propagates_permission_mode_from_config() {
+    async fn submit_prompt_propagates_session_permission_mode_and_runtime_override() {
         let default_harness = TestHarness::default();
         let mut default_app = App::new(std::env::temp_dir(), crate::Config::default());
         default_app
             .conversation
             .open(test_thread(), LoadedThread::default());
+        assert_eq!(
+            default_app.focused_permission_mode(),
+            PermissionMode::Default
+        );
         default_app
             .submit_prompt("hello".to_owned(), Vec::new(), &default_harness)
             .await
             .unwrap();
         assert_eq!(
             *default_harness.started_permission_modes.lock().unwrap(),
-            vec![t2code_harness::PermissionMode::Default]
+            vec![PermissionMode::Default]
+        );
+
+        default_app.apply_run_event(RunEvent::Finished(t2code_harness::RunOutcome::Succeeded));
+        default_app.set_focused_permission_mode(PermissionMode::ReadOnly);
+        assert_eq!(
+            default_app.focused_permission_mode(),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(
+            default_app.config().permission_mode,
+            PermissionMode::Default
+        );
+        default_app
+            .submit_prompt("second".to_owned(), Vec::new(), &default_harness)
+            .await
+            .unwrap();
+        assert_eq!(
+            *default_harness.started_permission_modes.lock().unwrap(),
+            vec![PermissionMode::Default, PermissionMode::ReadOnly]
         );
 
         let auto_harness = TestHarness::default();
         let mut auto_app = App::new(
             std::env::temp_dir(),
             crate::Config {
-                auto_approve_requests: true,
+                permission_mode: PermissionMode::AutoApprove,
                 ..crate::Config::default()
             },
         );
         auto_app
             .conversation
             .open(test_thread(), LoadedThread::default());
+        assert_eq!(
+            auto_app.focused_permission_mode(),
+            PermissionMode::AutoApprove
+        );
         auto_app
             .submit_prompt("hello".to_owned(), Vec::new(), &auto_harness)
             .await
             .unwrap();
         assert_eq!(
             *auto_harness.started_permission_modes.lock().unwrap(),
-            vec![t2code_harness::PermissionMode::AutoApprove]
+            vec![PermissionMode::AutoApprove]
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_auto_approve_override_auto_approves_requests_without_changing_config() {
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        app.conversation
+            .open(test_thread(), LoadedThread::default());
+        app.set_focused_permission_mode(PermissionMode::AutoApprove);
+        assert_eq!(app.config().permission_mode, PermissionMode::Default);
+
+        let (event_tx, event_rx) = mpsc::channel(2);
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            session.session = SessionState::InTurn(SessionHandle::new(
+                event_rx,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+        }
+        event_tx
+            .send(RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-2".to_owned(),
+                description: "cargo test".to_owned(),
+            }))
+            .await
+            .unwrap();
+        event_tx
+            .send(RunEvent::Status(AgentStatus::Working))
+            .await
+            .unwrap();
+
+        let update = app.next_run_event().await.unwrap();
+        assert!(matches!(
+            update.event,
+            Some(RunEvent::Status(AgentStatus::Working))
+        ));
+        let Some(SessionCommand::Approval(response)) = cmd_rx.recv().await else {
+            panic!("expected Approval command");
+        };
+        assert_eq!(response.id, "approval-2");
+        assert!(matches!(
+            response.decision,
+            t2code_harness::ApprovalDecision::Allow
+        ));
     }
 }

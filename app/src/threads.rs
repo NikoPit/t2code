@@ -328,7 +328,7 @@ impl crate::App {
         self.mark_thread_creation_pending();
         let working_dir = self.working_dir.clone();
         let settings = self.new_thread_model.settings().clone();
-        let permission_mode = self.permission_mode();
+        let permission_mode = self.config.permission_mode;
         let harness = harnesses.resolve_harness(self.new_thread_model.harness_id());
         let use_worktree = self.worktree_mode() == crate::WorktreeMode::On;
         async move {
@@ -495,6 +495,7 @@ impl crate::App {
             .clone()
             .context("focused conversation has no thread")?;
         let model_settings = source_session.model_settings.clone();
+        let permission_mode = source_session.permission_mode;
         let working_dir = source_thread
             .working_dir
             .clone()
@@ -528,6 +529,7 @@ impl crate::App {
         self.conversation.open(forked_thread, loaded_thread);
         if let Some(session) = self.conversation.focused_session_mut() {
             session.model_settings = model_settings;
+            session.permission_mode = permission_mode;
         }
         if let Some(session) = self.conversation.focused_session() {
             self.threads.upsert_session_thread(session);
@@ -1431,12 +1433,16 @@ mod tests {
             *default_harness.created_permission_modes.lock().unwrap(),
             vec![t2code_harness::PermissionMode::Default]
         );
+        assert_eq!(
+            default_app.focused_permission_mode(),
+            t2code_harness::PermissionMode::Default
+        );
 
         let auto_harness = TestHarness::default();
         let mut auto_app = App::new(
             PathBuf::from("workspace"),
             crate::Config {
-                auto_approve_requests: true,
+                permission_mode: t2code_harness::PermissionMode::AutoApprove,
                 ..crate::Config::default()
             },
         );
@@ -1444,6 +1450,10 @@ mod tests {
         assert_eq!(
             *auto_harness.created_permission_modes.lock().unwrap(),
             vec![t2code_harness::PermissionMode::AutoApprove]
+        );
+        assert_eq!(
+            auto_app.focused_permission_mode(),
+            t2code_harness::PermissionMode::AutoApprove
         );
     }
 }

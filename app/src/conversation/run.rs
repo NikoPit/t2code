@@ -1,7 +1,8 @@
 use futures_util::future::{pending, poll_fn};
 use std::task::Poll;
 use t2code_harness::{
-    AgentStatus, ApprovalDecision, ElicitationAction, HarnessSet, PromptImage, RunEvent,
+    AgentStatus, ApprovalDecision, ElicitationAction, HarnessSet, PermissionMode, PromptImage,
+    RunEvent,
 };
 
 use super::{PromptSubmission, RunUpdate, SessionId};
@@ -37,9 +38,9 @@ impl App {
                 continue;
             }
             let update = RunUpdate { session_id, event };
-            if self.config.auto_approve_requests
-                && let Some(RunEvent::ApprovalRequired(request)) = &update.event
+            if let Some(RunEvent::ApprovalRequired(request)) = &update.event
                 && let Some(session) = self.conversation.session_mut(session_id)
+                && session.permission_mode == PermissionMode::AutoApprove
                 && let Some(handle) = session.session.handle()
                 && handle
                     .respond(request.id.clone(), ApprovalDecision::Allow)
@@ -159,13 +160,12 @@ impl App {
             .as_ref()
             .map(|thread| thread.harness_id.clone());
         let harness = harnesses.resolve_harness(harness_id.as_ref())?;
-        let permission_mode = self.permission_mode();
         let session = self
             .conversation
             .focused_session_mut()
             .expect("focused session remains available");
         let submission = session
-            .submit_prompt(working_dir, prompt, images, permission_mode, harness)
+            .submit_prompt(working_dir, prompt, images, harness)
             .await?;
         if submission.entry_id().is_some() {
             self.threads.record_activity(session);

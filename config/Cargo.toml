@@ -7,4 +7,5 @@ edition.workspace = true
 anyhow.workspace = true
 directories.workspace = true
 serde.workspace = true
+t2code-harness.workspace = true
 toml.workspace = true

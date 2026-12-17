@@ -241,6 +241,10 @@ impl Tui {
         match self.mode() {
             Mode::QuitConfirm => self.handle_app_key(key).unwrap_or(Step::Continue),
             Mode::Picker => self.handle_picker_event(event),
+            Mode::PermissionPicker => {
+                self.conversation.permissions.handle_key(key, &mut self.app);
+                Step::Continue
+            }
             Mode::ArchiveConfirm => self.handle_archive_confirm_event(&event),
             Mode::Approval => self.handle_approval_event(key).await,
             Mode::Elicitation => self.handle_elicitation_event(key).await,

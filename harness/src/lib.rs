@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Controls how a harness backend handles tool approvals and sandbox permissions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     /// Use the backend's default approval and sandbox behavior.
     #[default]

@@ -1,8 +1,8 @@
 # Configuration Options
 
-## `auto_approve_requests`
+## `permission_mode`
 
-Boolean, defaults to `false`. When set to `true`, t2code automatically allows all approval requests.
+String, defaults to `"default"`. Valid values are `"default"`, `"read_only"`, and `"auto_approve"`.
 
 ## `threads_per_directory`
 
