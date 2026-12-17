@@ -566,6 +566,9 @@ pub trait Harness: Send + Sync {
     fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {
         None
     }
+
+    /// Gracefully terminates any persistent backend resources (such as a shared app server).
+    async fn shutdown(&self);
 }
 
 /// Ordered collection of harnesses available to the application.
@@ -715,6 +718,8 @@ mod tests {
         ) -> Result<SessionHandle> {
             Err(HarnessError::NotInstalled.into())
         }
+
+        async fn shutdown(&self) {}
     }
 
     #[test]

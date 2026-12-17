@@ -1609,6 +1609,10 @@ mod tests {
             ) -> anyhow::Result<SessionHandle> {
                 Err(anyhow::anyhow!("start failed"))
             }
+
+            async fn shutdown(&self) {
+                self.0.shutdown().await
+            }
         }
 
         let harness = StartFailingHarness(TestHarness::default());

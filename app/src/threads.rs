@@ -705,6 +705,10 @@ mod tests {
         async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle> {
             self.inner.open_session(working_dir, thread_id).await
         }
+
+        async fn shutdown(&self) {
+            self.inner.shutdown().await
+        }
     }
 
     fn thread(id: &str, working_dir: &str) -> HarnessThread {

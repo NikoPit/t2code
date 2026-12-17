@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -30,6 +31,7 @@ pub struct TestHarness {
     pub archived_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub session_forks: Arc<Mutex<Vec<String>>>,
     pub closed_sessions: Arc<Mutex<Vec<String>>>,
+    pub shutdown_calls: Arc<AtomicUsize>,
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
@@ -227,5 +229,9 @@ impl Harness for TestHarness {
 
     fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {
         self.event_rx.lock().unwrap().take()
+    }
+
+    async fn shutdown(&self) {
+        self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
     }
 }
