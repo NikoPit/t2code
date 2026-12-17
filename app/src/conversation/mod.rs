@@ -104,10 +104,6 @@ impl TranscriptEntry {
                 AgentActivityKind::McpCall { tool, .. } => tool,
                 AgentActivityKind::Thinking { text } => text,
                 AgentActivityKind::ContextCompaction { .. } => "Compacted",
-                AgentActivityKind::Plan { steps } => {
-                    steps.first().map_or("Plan", |step| step.label.as_str())
-                }
-                AgentActivityKind::Subagent { name, .. } => name,
             },
         }
     }

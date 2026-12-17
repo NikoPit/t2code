@@ -244,27 +244,6 @@ pub enum AgentActivityKind {
         summary: String,
         error: Option<String>,
     },
-    Plan {
-        steps: Vec<PlanStep>,
-    },
-    Subagent {
-        name: String,
-        task: String,
-        output: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanStep {
-    pub label: String,
-    pub status: PlanStepStatus,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlanStepStatus {
-    Pending,
-    InProgress,
-    Completed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

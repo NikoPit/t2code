@@ -10,8 +10,7 @@ use syntect::{
     parsing::SyntaxSet,
 };
 use t2code_harness::{
-    ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind, PlanStep,
-    PlanStepStatus,
+    ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
 };
 
 use super::super::wrapping::{
@@ -92,17 +91,6 @@ pub(super) fn render_activity(
                 output.push_str(error);
             }
             (action.to_owned(), String::new(), output)
-        }
-        AgentActivityKind::Plan { steps } => {
-            return render_plan(action, steps, width, show_full);
-        }
-        AgentActivityKind::Subagent { name, task, output } => {
-            let label = if name.is_empty() {
-                action.to_owned()
-            } else {
-                format!("{action} {name}")
-            };
-            (label, task.clone(), output.clone().unwrap_or_default())
         }
     };
     let heading = if input.is_empty() {
@@ -193,41 +181,6 @@ fn render_file_changes(
     lines
 }
 
-fn render_plan(
-    action: &str,
-    steps: &[PlanStep],
-    width: u16,
-    show_full: bool,
-) -> Vec<Line<'static>> {
-    let heading = if steps.is_empty() {
-        action.to_owned()
-    } else {
-        let completed = steps
-            .iter()
-            .filter(|step| step.status == PlanStepStatus::Completed)
-            .count();
-        format!("{action} ({completed}/{})", steps.len())
-    };
-    let mut lines = render_heading(&heading, action, width, show_full);
-    if !steps.is_empty() {
-        let rendered = steps
-            .iter()
-            .map(|step| format!("{} {}", plan_step_marker(step.status), step.label))
-            .collect::<Vec<_>>();
-        let dim = Style::default().fg(Color::DarkGray);
-        push_activity_body(
-            &mut lines,
-            rendered.iter().map(String::as_str),
-            width,
-            show_full,
-            |line| plan_step_style(line, show_full),
-            dim,
-            dim,
-        );
-    }
-    lines
-}
-
 fn render_heading(heading: &str, prefix: &str, width: u16, show_full: bool) -> Vec<Line<'static>> {
     if show_full {
         render_full_input(heading, prefix, width)
@@ -262,24 +215,6 @@ fn file_change_action(
         Some(ActivityStatus::Failed) => "Failed to edit",
         Some(ActivityStatus::Denied) => "Denied request to edit",
         Some(ActivityStatus::Cancelled) => "Cancelled edit",
-    }
-}
-
-fn plan_step_marker(status: PlanStepStatus) -> &'static str {
-    match status {
-        PlanStepStatus::Pending => "○",
-        PlanStepStatus::InProgress => "▸",
-        PlanStepStatus::Completed => "✓",
-    }
-}
-
-fn plan_step_style(line: &str, show_full: bool) -> Style {
-    if line.starts_with("✓ ") {
-        Style::default().fg(Color::Rgb(163, 190, 140))
-    } else if line.starts_with("▸ ") || show_full {
-        Style::default()
-    } else {
-        Style::default().fg(Color::DarkGray)
     }
 }
 
@@ -392,21 +327,6 @@ fn activity_action(activity: &AgentActivity) -> Option<&'static str> {
             Some(ActivityStatus::Failed) => "Failed to compact",
             Some(ActivityStatus::Denied) => "Denied request to compact",
             Some(ActivityStatus::Cancelled) => "Cancelled compaction",
-        },
-        AgentActivityKind::Plan { .. } => match activity.status {
-            None | Some(ActivityStatus::Completed) => "Plan",
-            Some(ActivityStatus::Running) => "Planning",
-            Some(ActivityStatus::Failed) => "Failed plan",
-            Some(ActivityStatus::Denied) => "Denied plan",
-            Some(ActivityStatus::Cancelled) => "Cancelled plan",
-        },
-        AgentActivityKind::Subagent { .. } => match activity.status {
-            None => "Subagent",
-            Some(ActivityStatus::Running) => "Running subagent",
-            Some(ActivityStatus::Completed) => "Ran subagent",
-            Some(ActivityStatus::Failed) => "Failed subagent",
-            Some(ActivityStatus::Denied) => "Denied subagent",
-            Some(ActivityStatus::Cancelled) => "Cancelled subagent",
         },
     })
 }
@@ -838,87 +758,6 @@ mod tests {
                 .map(Line::to_string)
                 .collect::<Vec<_>>(),
             ["  Edited"]
-        );
-    }
-
-    #[test]
-    fn plan_activity_renders_progress_and_step_indicators() {
-        let activity = AgentActivity {
-            status: Some(ActivityStatus::Running),
-            kind: AgentActivityKind::Plan {
-                steps: vec![
-                    PlanStep {
-                        label: "Inspect harness types".to_owned(),
-                        status: PlanStepStatus::Completed,
-                    },
-                    PlanStep {
-                        label: "Update TUI rendering".to_owned(),
-                        status: PlanStepStatus::InProgress,
-                    },
-                    PlanStep {
-                        label: "Run tests".to_owned(),
-                        status: PlanStepStatus::Pending,
-                    },
-                    PlanStep {
-                        label: "Open PR".to_owned(),
-                        status: PlanStepStatus::Pending,
-                    },
-                ],
-            },
-        };
-
-        let compact = render_activity(&activity, 80, false)
-            .iter()
-            .map(Line::to_string)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            compact,
-            [
-                "  Planning (1/4)",
-                "  ✓ Inspect harness types",
-                "  ▸ Update TUI rendering",
-                "  ○ Run tests",
-                "  + 1 line (ctrl+t to expand)",
-            ]
-        );
-
-        let full = render_activity(&activity, 80, true)
-            .iter()
-            .map(Line::to_string)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            full,
-            [
-                "  Planning (1/4)",
-                "    ✓ Inspect harness types",
-                "    ▸ Update TUI rendering",
-                "    ○ Run tests",
-                "    ○ Open PR",
-            ]
-        );
-    }
-
-    #[test]
-    fn subagent_activity_renders_name_task_and_output() {
-        let activity = AgentActivity {
-            status: Some(ActivityStatus::Completed),
-            kind: AgentActivityKind::Subagent {
-                name: "explorer".to_owned(),
-                task: "Find all activity callers".to_owned(),
-                output: Some("Found 4 files".to_owned()),
-            },
-        };
-
-        let rendered = render_activity(&activity, 80, false)
-            .iter()
-            .map(Line::to_string)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            rendered,
-            [
-                "  Ran subagent explorer Find all activity callers",
-                "  Found 4 files",
-            ]
         );
     }
 }
