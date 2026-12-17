@@ -139,6 +139,10 @@ macro_rules! define_acp_harness {
             > {
                 self.inner.open_session(working_dir, thread_id).await
             }
+
+            async fn shutdown(&self) {
+                self.inner.shutdown().await
+            }
         }
     };
 }
