@@ -863,6 +863,8 @@ impl Harness for AcpHarness {
             thread_id.to_owned(),
         ))
     }
+
+    async fn shutdown(&self) {}
 }
 
 #[cfg(test)]
