@@ -7,8 +7,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Harness, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog, ModelSettings,
-    ReasoningEffort, SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
+    Harness, HarnessEvent, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog,
+    ModelSettings, ReasoningEffort, RunEvent, SessionCommand, SessionHandle, ThreadMessage,
+    ThreadMessageContent,
 };
 
 #[derive(Default)]
@@ -23,6 +24,10 @@ pub struct TestHarness {
     pub started_settings: Arc<Mutex<Vec<ModelSettings>>>,
     pub model_catalog: Option<ModelCatalog>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+    pub loaded_thread_active_turn: bool,
+    pub opened_sessions: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
+    pub session_event_tx: Arc<Mutex<Option<mpsc::Sender<RunEvent>>>>,
+    pub event_rx: Mutex<Option<mpsc::Receiver<HarnessEvent>>>,
     pub archived_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub session_forks: Arc<Mutex<Vec<String>>>,
     pub closed_sessions: Arc<Mutex<Vec<String>>>,
@@ -165,6 +170,7 @@ impl Harness for TestHarness {
             }],
             context_usage: None,
             title: None,
+            active_turn: self.loaded_thread_active_turn,
         })
     }
 
@@ -173,6 +179,10 @@ impl Harness for TestHarness {
         working_dir: &std::path::Path,
         thread_id: &str,
     ) -> Result<SessionHandle> {
+        self.opened_sessions
+            .lock()
+            .unwrap()
+            .push((working_dir.to_owned(), thread_id.to_owned()));
         let started_settings = Arc::clone(&self.started_settings);
         let started_threads = Arc::clone(&self.started_threads);
         let started_prompts = Arc::clone(&self.started_prompts);
@@ -181,7 +191,8 @@ impl Harness for TestHarness {
         let closed_sessions = Arc::clone(&self.closed_sessions);
         let working_dir = working_dir.to_owned();
         let thread_id = thread_id.to_owned();
-        let (event_tx, events) = mpsc::channel(1);
+        let (event_tx, events) = mpsc::channel(16);
+        *self.session_event_tx.lock().unwrap() = Some(event_tx.clone());
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
@@ -214,6 +225,10 @@ impl Harness for TestHarness {
             }
         });
         Ok(SessionHandle::new(events, cmd_tx, shutdown).with_steering(false))
+    }
+
+    fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {
+        self.event_rx.lock().unwrap().take()
     }
 
     async fn shutdown(&self) {

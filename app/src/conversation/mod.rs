@@ -408,8 +408,7 @@ mod tests {
                         text: "Saved answer".to_owned(),
                     },
                 }],
-                context_usage: None,
-                title: None,
+                ..Default::default()
             },
         );
 
@@ -1340,8 +1339,7 @@ mod tests {
                         },
                     },
                 ],
-                context_usage: None,
-                title: None,
+                ..Default::default()
             },
         );
 
