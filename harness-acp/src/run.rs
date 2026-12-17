@@ -26,9 +26,9 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationMode, ElicitationRequest,
-    ElicitationResponse, HarnessError, ModelSettings, PromptImage, PromptInput, RunEvent,
-    RunOutcome, SessionCommand, SessionHandle, SteerRequest,
+    AgentStatus, ApprovalDecision, ApprovalRequest, ElicitationAction, ElicitationMode,
+    ElicitationRequest, ElicitationResponse, HarnessError, ModelSettings, PermissionMode,
+    PromptImage, PromptInput, RunEvent, RunOutcome, SessionCommand, SessionHandle, SteerRequest,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -554,6 +554,7 @@ async fn drive_session(
     }
     let mut next_approval_id = 0_u64;
     let mut pending_approvals = HashMap::<String, PendingApproval>::new();
+    let mut current_permission_mode = PermissionMode::default();
 
     let mut close_done = None;
 
@@ -608,6 +609,7 @@ async fn drive_session(
                         if !forward_permission(
                             permission,
                             responder,
+                            current_permission_mode,
                             &reducer,
                             &mut next_approval_id,
                             &mut pending_approvals,
@@ -626,6 +628,7 @@ async fn drive_session(
         match command {
             Some(SessionCommand::Prompt { input, ack }) => {
                 let _ = ack.send(Ok(()));
+                current_permission_mode = input.permission_mode;
                 let state = run_turn(
                     &connection,
                     &initialize,
@@ -746,6 +749,7 @@ async fn run_turn(
         }
     }
 
+    let permission_mode = input.permission_mode;
     let prompt_blocks = match build_prompt_blocks(
         input.prompt,
         input.images,
@@ -922,6 +926,7 @@ async fn run_turn(
                 if !forward_permission(
                     permission,
                     responder,
+                    permission_mode,
                     reducer,
                     next_approval_id,
                     pending_approvals,
@@ -1044,11 +1049,17 @@ async fn send_steering(
 async fn forward_permission(
     permission: RequestPermissionRequest,
     responder: Responder<RequestPermissionResponse>,
+    permission_mode: PermissionMode,
     reducer: &UpdateReducer,
     next_approval_id: &mut u64,
     pending_approvals: &mut HashMap<String, PendingApproval>,
     events: &mpsc::Sender<RunEvent>,
 ) -> bool {
+    if permission_mode == PermissionMode::FullAccess {
+        let reply = permission_response(&permission.options, ApprovalDecision::Allow);
+        let _ = responder.respond(reply);
+        return true;
+    }
     let description = approval_description(
         &permission,
         reducer.tool_call(&permission.tool_call.tool_call_id),

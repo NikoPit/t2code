@@ -1530,29 +1530,32 @@ mod tests {
         default_app.create_thread(&default_harness).await.unwrap();
         assert_eq!(
             *default_harness.created_permission_modes.lock().unwrap(),
-            vec![t2code_harness::PermissionMode::Default]
+            vec![t2code_harness::PermissionMode::Auto]
         );
         assert_eq!(
             default_app.focused_permission_mode(),
-            t2code_harness::PermissionMode::Default
+            t2code_harness::PermissionMode::Auto
         );
 
-        let auto_harness = TestHarness::default();
-        let mut auto_app = App::new(
+        let full_access_harness = TestHarness::default();
+        let mut full_access_app = App::new(
             PathBuf::from("workspace"),
             crate::Config {
-                permission_mode: t2code_harness::PermissionMode::AutoApprove,
+                permission_mode: t2code_harness::PermissionMode::FullAccess,
                 ..crate::Config::default()
             },
         );
-        auto_app.create_thread(&auto_harness).await.unwrap();
+        full_access_app
+            .create_thread(&full_access_harness)
+            .await
+            .unwrap();
         assert_eq!(
-            *auto_harness.created_permission_modes.lock().unwrap(),
-            vec![t2code_harness::PermissionMode::AutoApprove]
+            *full_access_harness.created_permission_modes.lock().unwrap(),
+            vec![t2code_harness::PermissionMode::FullAccess]
         );
         assert_eq!(
-            auto_app.focused_permission_mode(),
-            t2code_harness::PermissionMode::AutoApprove
+            full_access_app.focused_permission_mode(),
+            t2code_harness::PermissionMode::FullAccess
         );
     }
 

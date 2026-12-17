@@ -16,7 +16,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            permission_mode: PermissionMode::Default,
+            permission_mode: PermissionMode::Auto,
             threads_per_directory: 5,
         }
     }
@@ -49,21 +49,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_default_permission_mode() {
+    fn defaults_to_auto_permission_mode() {
         let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.permission_mode, PermissionMode::Default);
+        assert_eq!(config.permission_mode, PermissionMode::Auto);
     }
 
     #[test]
     fn reads_permission_mode_setting() {
-        let default: Config = toml::from_str(r#"permission_mode = "default""#).unwrap();
-        assert_eq!(default.permission_mode, PermissionMode::Default);
-
         let read_only: Config = toml::from_str(r#"permission_mode = "read_only""#).unwrap();
         assert_eq!(read_only.permission_mode, PermissionMode::ReadOnly);
 
-        let auto_approve: Config = toml::from_str(r#"permission_mode = "auto_approve""#).unwrap();
-        assert_eq!(auto_approve.permission_mode, PermissionMode::AutoApprove);
+        let auto: Config = toml::from_str(r#"permission_mode = "auto""#).unwrap();
+        assert_eq!(auto.permission_mode, PermissionMode::Auto);
+
+        let full_access: Config = toml::from_str(r#"permission_mode = "full_access""#).unwrap();
+        assert_eq!(full_access.permission_mode, PermissionMode::FullAccess);
     }
 
     #[test]

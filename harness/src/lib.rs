@@ -32,13 +32,14 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
-    /// Use the backend's default approval and sandbox behavior.
-    #[default]
-    Default,
-    /// Restrict the agent to read-only operations or require approval for writes.
+    /// Restrict to read-only operations; writes and modifications require approval.
     ReadOnly,
-    /// Allow tool execution without interactive approval prompts.
-    AutoApprove,
+    /// Automatically allow edits and commands within the workspace; ask for approval for
+    /// out-of-workspace or risky actions.
+    #[default]
+    Auto,
+    /// Unrestricted access without sandbox or approval prompts.
+    FullAccess,
 }
 
 #[derive(Debug, Clone)]

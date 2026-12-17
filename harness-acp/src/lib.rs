@@ -1675,7 +1675,7 @@ mod tests {
                     model: Some("model-b".to_owned()),
                     reasoning_effort: Some("high".to_owned()),
                 },
-                PermissionMode::Default,
+                PermissionMode::Auto,
             )
             .await
             .unwrap();
@@ -1839,7 +1839,7 @@ mod tests {
                 model: Some("model-b".to_owned()),
                 reasoning_effort: None,
             },
-            permission_mode: PermissionMode::Default,
+            permission_mode: PermissionMode::Auto,
         };
         for should_succeed in [false, true] {
             session.send_prompt(input.clone()).await.unwrap();
@@ -1872,7 +1872,7 @@ mod tests {
                 prompt: prompt.to_owned(),
                 images,
                 model_settings,
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -2298,7 +2298,7 @@ mod tests {
                         prompt: "Overlapping prompt".to_owned(),
                         images: Vec::new(),
                         model_settings: ModelSettings::default(),
-                        permission_mode: PermissionMode::Default,
+                        permission_mode: PermissionMode::Auto,
                     })
                     .await
                     .unwrap();
@@ -2534,11 +2534,7 @@ mod tests {
         };
         let harness = state.harness();
         let created = harness
-            .create_thread(
-                dir.path(),
-                &ModelSettings::default(),
-                PermissionMode::Default,
-            )
+            .create_thread(dir.path(), &ModelSettings::default(), PermissionMode::Auto)
             .await
             .unwrap();
         let mut handle = open_and_send(
@@ -2576,7 +2572,7 @@ mod tests {
                     model: Some("model-b".to_owned()),
                     reasoning_effort: Some("ultra-unsupported".to_owned()),
                 },
-                PermissionMode::Default,
+                PermissionMode::Auto,
             )
             .await
             .unwrap();
@@ -2647,7 +2643,7 @@ mod tests {
                 prompt: "First message".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -2665,7 +2661,7 @@ mod tests {
                 prompt: "Second message".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -2698,11 +2694,7 @@ mod tests {
         assert!(HarnessError::is_not_installed(&models_err));
 
         let create_err = harness
-            .create_thread(
-                dir.path(),
-                &ModelSettings::default(),
-                PermissionMode::Default,
-            )
+            .create_thread(dir.path(), &ModelSettings::default(), PermissionMode::Auto)
             .await
             .unwrap_err();
         assert!(HarnessError::is_not_installed(&create_err));
@@ -2737,7 +2729,7 @@ mod tests {
                 prompt: "Start background build".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -2780,7 +2772,7 @@ mod tests {
                 prompt: "Start background build".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -2834,7 +2826,7 @@ mod tests {
                 prompt: "Follow up".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -2854,5 +2846,78 @@ mod tests {
             state.closed_sessions.lock().unwrap().as_slice(),
             &["sess-1"]
         );
+    }
+
+    #[tokio::test]
+    async fn full_access_auto_approves_permissions_while_auto_and_read_only_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_permission: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
+
+        session
+            .send_prompt(PromptInput {
+                prompt: "Run with full access".to_owned(),
+                images: Vec::new(),
+                model_settings: ModelSettings::default(),
+                permission_mode: PermissionMode::FullAccess,
+            })
+            .await
+            .unwrap();
+        let mut saw_approval = false;
+        let mut outcome = None;
+        while let Some(event) = session.next_event().await {
+            match event {
+                RunEvent::ApprovalRequired(_) => saw_approval = true,
+                RunEvent::Finished(result) => {
+                    outcome = Some(result);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(!saw_approval);
+        assert_eq!(outcome, Some(RunOutcome::Succeeded));
+        assert!(matches!(
+            state.permission_outcomes.lock().unwrap().as_slice(),
+            [RequestPermissionOutcome::Selected(selected)] if selected.option_id.0.as_ref() == "allow"
+        ));
+
+        for mode in [PermissionMode::Auto, PermissionMode::ReadOnly] {
+            session
+                .send_prompt(PromptInput {
+                    prompt: format!("Run with {mode:?}"),
+                    images: Vec::new(),
+                    model_settings: ModelSettings::default(),
+                    permission_mode: mode,
+                })
+                .await
+                .unwrap();
+            let mut saw_approval = false;
+            let mut outcome = None;
+            while let Some(event) = session.next_event().await {
+                match event {
+                    RunEvent::ApprovalRequired(request) => {
+                        saw_approval = true;
+                        session
+                            .respond(request.id, ApprovalDecision::Allow)
+                            .await
+                            .unwrap();
+                    }
+                    RunEvent::Finished(result) => {
+                        outcome = Some(result);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(saw_approval, "expected ApprovalRequired for {mode:?}");
+            assert_eq!(outcome, Some(RunOutcome::Succeeded));
+        }
+
+        session.close().await;
     }
 }

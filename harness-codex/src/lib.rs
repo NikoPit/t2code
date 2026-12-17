@@ -165,7 +165,7 @@ mod tests {
                 reasoning_effort: Some("nonexistent_effort_level".to_owned()),
             };
             let turnless = harness
-                .create_thread(dir.path(), &alt_settings, PermissionMode::Default)
+                .create_thread(dir.path(), &alt_settings, PermissionMode::Auto)
                 .await
                 .unwrap();
             assert_ne!(turnless.model, "unknown");
@@ -196,7 +196,7 @@ mod tests {
             reasoning_effort: chosen_effort.clone(),
         };
         let created = harness
-            .create_thread(dir.path(), &settings, PermissionMode::Default)
+            .create_thread(dir.path(), &settings, PermissionMode::Auto)
             .await
             .unwrap();
         assert!(!created.id.is_empty());
@@ -217,7 +217,7 @@ mod tests {
                 prompt: "Reply with the exact word PONG and nothing else.".to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -269,7 +269,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -414,7 +414,7 @@ mod tests {
                     data: RED_1X1_PNG.to_vec().into(),
                 }],
                 model_settings: settings.clone(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -464,7 +464,7 @@ mod tests {
                 prompt: "Run `sleep 30` in the shell and then reply DONE.".to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -526,7 +526,7 @@ mod tests {
         };
 
         let created = harness
-            .create_thread(dir.path(), &settings, PermissionMode::Default)
+            .create_thread(dir.path(), &settings, PermissionMode::Auto)
             .await
             .unwrap();
         let mut active_id = created.id.clone();
@@ -539,7 +539,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -576,7 +576,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
-                permission_mode: PermissionMode::Default,
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();

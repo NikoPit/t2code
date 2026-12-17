@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn opening_thread_replaces_state_with_its_saved_messages() {
-        let mut screen = Conversation::new(PermissionMode::Default);
+        let mut screen = Conversation::new(PermissionMode::Auto);
         screen.open(
             HarnessThread {
                 id: "thread-1".to_owned(),
@@ -1699,17 +1699,14 @@ mod tests {
         default_app
             .conversation
             .open(test_thread(), LoadedThread::default());
-        assert_eq!(
-            default_app.focused_permission_mode(),
-            PermissionMode::Default
-        );
+        assert_eq!(default_app.focused_permission_mode(), PermissionMode::Auto);
         default_app
             .submit_prompt("hello".to_owned(), Vec::new(), &default_harness)
             .await
             .unwrap();
         assert_eq!(
             *default_harness.started_permission_modes.lock().unwrap(),
-            vec![PermissionMode::Default]
+            vec![PermissionMode::Auto]
         );
 
         default_app.apply_run_event(RunEvent::Finished(t2code_harness::RunOutcome::Succeeded));
@@ -1718,41 +1715,38 @@ mod tests {
             default_app.focused_permission_mode(),
             PermissionMode::ReadOnly
         );
-        assert_eq!(
-            default_app.config().permission_mode,
-            PermissionMode::Default
-        );
+        assert_eq!(default_app.config().permission_mode, PermissionMode::Auto);
         default_app
             .submit_prompt("second".to_owned(), Vec::new(), &default_harness)
             .await
             .unwrap();
         assert_eq!(
             *default_harness.started_permission_modes.lock().unwrap(),
-            vec![PermissionMode::Default, PermissionMode::ReadOnly]
+            vec![PermissionMode::Auto, PermissionMode::ReadOnly]
         );
 
-        let auto_harness = TestHarness::default();
-        let mut auto_app = App::new(
+        let full_access_harness = TestHarness::default();
+        let mut full_access_app = App::new(
             std::env::temp_dir(),
             crate::Config {
-                permission_mode: PermissionMode::AutoApprove,
+                permission_mode: PermissionMode::FullAccess,
                 ..crate::Config::default()
             },
         );
-        auto_app
+        full_access_app
             .conversation
             .open(test_thread(), LoadedThread::default());
         assert_eq!(
-            auto_app.focused_permission_mode(),
-            PermissionMode::AutoApprove
+            full_access_app.focused_permission_mode(),
+            PermissionMode::FullAccess
         );
-        auto_app
-            .submit_prompt("hello".to_owned(), Vec::new(), &auto_harness)
+        full_access_app
+            .submit_prompt("hello".to_owned(), Vec::new(), &full_access_harness)
             .await
             .unwrap();
         assert_eq!(
-            *auto_harness.started_permission_modes.lock().unwrap(),
-            vec![PermissionMode::AutoApprove]
+            *full_access_harness.started_permission_modes.lock().unwrap(),
+            vec![PermissionMode::FullAccess]
         );
     }
 }

@@ -11,22 +11,28 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::wrapping::truncate_with_ellipsis;
 
-const MODES: [(PermissionMode, &str, &str); 3] = [
-    (
-        PermissionMode::Default,
-        "Default",
-        "Use the backend's default approval behavior",
-    ),
-    (
-        PermissionMode::ReadOnly,
-        "Read-only",
-        "Restrict to read-only operations",
-    ),
-    (
-        PermissionMode::AutoApprove,
-        "Auto-approve",
-        "Allow tool execution without approval prompts",
-    ),
+struct PermissionModeOption {
+    mode: PermissionMode,
+    label: &'static str,
+    description: &'static str,
+}
+
+const OPTIONS: [PermissionModeOption; 3] = [
+    PermissionModeOption {
+        mode: PermissionMode::ReadOnly,
+        label: "Read-only",
+        description: "Restrict to read-only operations; writes require approval",
+    },
+    PermissionModeOption {
+        mode: PermissionMode::Auto,
+        label: "Auto",
+        description: "Allow edits and commands in workspace; ask for risky actions",
+    },
+    PermissionModeOption {
+        mode: PermissionMode::FullAccess,
+        label: "Full access",
+        description: "Unrestricted access without sandbox or approval prompts",
+    },
 ];
 
 #[derive(Default)]
@@ -40,9 +46,9 @@ impl PermissionPicker {
     }
 
     pub(crate) fn open(&mut self, current: PermissionMode) {
-        self.selected = MODES
+        self.selected = OPTIONS
             .iter()
-            .position(|(mode, _, _)| *mode == current)
+            .position(|option| option.mode == current)
             .or(Some(0));
     }
 
@@ -71,13 +77,13 @@ impl PermissionPicker {
         }
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.selected = Some((selected + MODES.len() - 1) % MODES.len());
+                self.selected = Some((selected + OPTIONS.len() - 1) % OPTIONS.len());
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.selected = Some((selected + 1) % MODES.len());
+                self.selected = Some((selected + 1) % OPTIONS.len());
             }
             KeyCode::Enter => {
-                app.set_focused_permission_mode(MODES[selected].0);
+                app.set_focused_permission_mode(OPTIONS[selected].mode);
                 self.close();
             }
             _ => {}
@@ -90,7 +96,7 @@ impl PermissionPicker {
         };
         let area = frame.area();
         let width = area.width.min(76);
-        let height = area.height.min((MODES.len() + 2) as u16);
+        let height = area.height.min((OPTIONS.len() + 2) as u16);
         let dialog = Rect {
             x: area.x + area.width.saturating_sub(width) / 2,
             y: area.y + area.height.saturating_sub(height) / 2,
@@ -104,18 +110,18 @@ impl PermissionPicker {
         let inner = block.inner(dialog);
         frame.render_widget(block, dialog);
 
-        let label_width = MODES
+        let label_width = OPTIONS
             .iter()
-            .map(|(_, label, _)| label.width())
+            .map(|option| option.label.width())
             .max()
             .unwrap_or(0);
         let row_width = usize::from(inner.width).saturating_sub(2);
-        let items = MODES
+        let items = OPTIONS
             .iter()
             .enumerate()
-            .map(|(index, (mode, label, description))| {
+            .map(|(index, option)| {
                 let is_selected = index == selected;
-                let is_active = *mode == active;
+                let is_active = option.mode == active;
                 let label_style = match (is_selected, is_active) {
                     (true, true) => Style::default()
                         .fg(Color::Cyan)
@@ -133,11 +139,12 @@ impl PermissionPicker {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
-                let padding = " ".repeat(label_width - label.width() + 2);
-                let available_desc = row_width.saturating_sub(label.width() + padding.width());
-                let desc = truncate_with_ellipsis(description, available_desc as u16);
+                let padding = " ".repeat(label_width - option.label.width() + 2);
+                let available_desc =
+                    row_width.saturating_sub(option.label.width() + padding.width());
+                let desc = truncate_with_ellipsis(option.description, available_desc as u16);
                 ListItem::new(Line::from(vec![
-                    Span::styled(*label, label_style),
+                    Span::styled(option.label, label_style),
                     Span::raw(padding),
                     Span::styled(desc, description_style),
                 ]))
@@ -208,25 +215,28 @@ mod tests {
         assert!(ui.conversation.input.lines().iter().all(|l| l.is_empty()));
 
         let rendered = render_text(&mut ui, 80, 20);
-        assert!(rendered.contains("Default"));
         assert!(rendered.contains("Read-only"));
-        assert!(rendered.contains("Auto-approve"));
+        assert!(rendered.contains("Auto"));
+        assert!(rendered.contains("Full access"));
 
-        // Down moves to Read-only, j moves to Auto-approve, k moves back to Read-only.
-        dispatch(&mut ui, key(KeyCode::Down), &harness).await;
+        // Starts on Auto (index 1). Up moves to Read-only (0), j moves to Auto (1),
+        // j moves to Full access (2), k moves back to Auto (1), Up moves to Read-only (0).
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('j')), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('j')), &harness).await;
         dispatch(&mut ui, key(KeyCode::Char('k')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Up), &harness).await;
         dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
 
         assert_eq!(ui.mode(), Mode::Conversation);
         assert_eq!(ui.app.focused_permission_mode(), PermissionMode::ReadOnly);
-        assert_eq!(ui.app.config().permission_mode, PermissionMode::Default);
+        assert_eq!(ui.app.config().permission_mode, PermissionMode::Auto);
     }
 
     #[tokio::test]
     async fn permissions_picker_escape_cancels_without_changing_mode() {
         let (mut ui, harness) = open_conversation_ui(t2code_app::Config {
-            permission_mode: PermissionMode::AutoApprove,
+            permission_mode: PermissionMode::FullAccess,
             ..t2code_app::Config::default()
         });
         ui.conversation.input.insert_str("/permissions");
@@ -238,9 +248,6 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
 
         assert_eq!(ui.mode(), Mode::Conversation);
-        assert_eq!(
-            ui.app.focused_permission_mode(),
-            PermissionMode::AutoApprove
-        );
+        assert_eq!(ui.app.focused_permission_mode(), PermissionMode::FullAccess);
     }
 }

@@ -2,7 +2,7 @@
 
 ## `permission_mode`
 
-String, defaults to `"default"`. Valid values are `"default"`, `"read_only"`, and `"auto_approve"`.
+String, defaults to `"auto"`. Valid values are `"read_only"`, `"auto"`, and `"full_access"`.
 
 ## `threads_per_directory`
 
