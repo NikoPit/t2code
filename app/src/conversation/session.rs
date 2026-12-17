@@ -152,6 +152,12 @@ impl ThreadSession {
         matches!(self.session, SessionState::InTurn(_))
     }
 
+    /// Attaches an already-open session handle for a turn that is currently running.
+    pub(crate) fn attach_active_turn(&mut self, handle: SessionHandle) {
+        self.session = SessionState::InTurn(handle);
+        self.status = Some(AgentStatus::Working);
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         self.has_active_turn() || !self.running_activity_ids.is_empty()
     }

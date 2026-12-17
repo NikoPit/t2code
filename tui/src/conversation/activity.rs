@@ -9,7 +9,9 @@ use syntect::{
     highlighting::{FontStyle, ThemeSet},
     parsing::SyntaxSet,
 };
-use t2code_harness::{ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind};
+use t2code_harness::{
+    ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind,
+};
 
 use super::super::wrapping::{
     ACTIVITY_INDENT, display_path, ellipsis_line, truncate_with_ellipsis, wrap_styled_line,
@@ -40,36 +42,8 @@ pub(super) fn render_activity(
             let input = display_command.as_ref().unwrap_or(command).clone();
             (action.to_owned(), input, output)
         }
-        AgentActivityKind::FileChange { change } => {
-            let path = display_path(Path::new(&change.path));
-            let description = match &change.kind {
-                FileChangeKind::Renamed { to } => {
-                    format!("{path} to {}", display_path(Path::new(to)))
-                }
-                _ => path,
-            };
-            let heading = format!("{action} {description}");
-            let mut lines = if show_full {
-                render_full_input(&heading, action, width)
-            } else {
-                render_compact_input(&heading, action, width)
-            };
-            if !change.diff.is_empty() {
-                let diff_lines = change
-                    .diff
-                    .lines()
-                    .filter(|line| show_full || !line.starts_with("@@"));
-                push_activity_body(
-                    &mut lines,
-                    diff_lines,
-                    width,
-                    show_full,
-                    diff_line_style,
-                    Style::default(),
-                    Style::default().fg(Color::DarkGray),
-                );
-            }
-            return lines;
+        AgentActivityKind::FileChange { changes } => {
+            return render_file_changes(activity.status, action, changes, width, show_full);
         }
         AgentActivityKind::Search {
             name,
@@ -169,6 +143,81 @@ fn render_thinking(text: &str, width: u16, show_full: bool) -> Vec<Line<'static>
     lines
 }
 
+fn render_file_changes(
+    status: Option<ActivityStatus>,
+    fallback_action: &str,
+    changes: &[FileChange],
+    width: u16,
+    show_full: bool,
+) -> Vec<Line<'static>> {
+    if changes.is_empty() {
+        return render_heading(fallback_action, fallback_action, width, show_full);
+    }
+
+    let mut lines = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::default());
+        }
+        let action = file_change_action(status, Some(&change.kind));
+        let heading = format!("{action} {}", file_change_description(change));
+        lines.extend(render_heading(&heading, action, width, show_full));
+        if !change.diff.is_empty() {
+            let diff_lines = change
+                .diff
+                .lines()
+                .filter(|line| show_full || !line.starts_with("@@"));
+            push_activity_body(
+                &mut lines,
+                diff_lines,
+                width,
+                show_full,
+                diff_line_style,
+                Style::default(),
+                Style::default().fg(Color::DarkGray),
+            );
+        }
+    }
+    lines
+}
+
+fn render_heading(heading: &str, prefix: &str, width: u16, show_full: bool) -> Vec<Line<'static>> {
+    if show_full {
+        render_full_input(heading, prefix, width)
+    } else {
+        render_compact_input(heading, prefix, width)
+    }
+}
+
+fn file_change_description(change: &FileChange) -> String {
+    let path = display_path(Path::new(&change.path));
+    match &change.kind {
+        FileChangeKind::Renamed { to } => {
+            format!("{path} to {}", display_path(Path::new(to)))
+        }
+        _ => path,
+    }
+}
+
+fn file_change_action(
+    status: Option<ActivityStatus>,
+    kind: Option<&FileChangeKind>,
+) -> &'static str {
+    match status {
+        None => "Edit",
+        Some(ActivityStatus::Running) => "Editing",
+        Some(ActivityStatus::Completed) => match kind {
+            Some(FileChangeKind::Added) => "Added",
+            Some(FileChangeKind::Modified) | None => "Edited",
+            Some(FileChangeKind::Deleted) => "Deleted",
+            Some(FileChangeKind::Renamed { .. }) => "Renamed",
+        },
+        Some(ActivityStatus::Failed) => "Failed to edit",
+        Some(ActivityStatus::Denied) => "Denied request to edit",
+        Some(ActivityStatus::Cancelled) => "Cancelled edit",
+    }
+}
+
 fn push_activity_body<'a>(
     lines: &mut Vec<Line<'static>>,
     source_lines: impl Iterator<Item = &'a str>,
@@ -235,19 +284,9 @@ fn activity_action(activity: &AgentActivity) -> Option<&'static str> {
             Some(ActivityStatus::Denied) => "Denied request to run",
             Some(ActivityStatus::Cancelled) => "Cancelled command",
         },
-        AgentActivityKind::FileChange { change } => match activity.status {
-            None => "Edit",
-            Some(ActivityStatus::Running) => "Editing",
-            Some(ActivityStatus::Completed) => match &change.kind {
-                FileChangeKind::Added => "Added",
-                FileChangeKind::Modified => "Edited",
-                FileChangeKind::Deleted => "Deleted",
-                FileChangeKind::Renamed { .. } => "Renamed",
-            },
-            Some(ActivityStatus::Failed) => "Failed to edit",
-            Some(ActivityStatus::Denied) => "Denied request to edit",
-            Some(ActivityStatus::Cancelled) => "Cancelled edit",
-        },
+        AgentActivityKind::FileChange { changes } => {
+            file_change_action(activity.status, changes.first().map(|change| &change.kind))
+        }
         AgentActivityKind::Search { .. } => match activity.status {
             None => "Search",
             Some(ActivityStatus::Running) => "Searching",
@@ -593,11 +632,11 @@ mod tests {
             let activity = AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::FileChange {
-                    change: t2code_harness::FileChange {
+                    changes: vec![t2code_harness::FileChange {
                         path: "src/file.rs".to_owned(),
                         kind,
                         diff: String::new(),
-                    },
+                    }],
                 },
             };
             for show_full in [false, true] {
@@ -615,11 +654,11 @@ mod tests {
             let activity = AgentActivity {
                 status,
                 kind: AgentActivityKind::FileChange {
-                    change: t2code_harness::FileChange {
+                    changes: vec![t2code_harness::FileChange {
                         path: "src/main.rs".to_owned(),
                         kind: FileChangeKind::Modified,
                         diff: String::new(),
-                    },
+                    }],
                 },
             };
             assert_eq!(
@@ -638,19 +677,87 @@ mod tests {
         let activity = AgentActivity {
             status: Some(ActivityStatus::Completed),
             kind: AgentActivityKind::FileChange {
-                change: t2code_harness::FileChange {
+                changes: vec![t2code_harness::FileChange {
                     path: home.join("src/main.rs").display().to_string(),
                     kind: FileChangeKind::Renamed {
                         to: home.join("src/lib.rs").display().to_string(),
                     },
                     diff: String::new(),
-                },
+                }],
             },
         };
 
         assert_eq!(
             render_activity(&activity, 80, false)[0].to_string(),
             "  Renamed ~/src/main.rs to ~/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn multi_file_change_renders_each_file_as_its_own_edit_block() {
+        let activity = AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::FileChange {
+                changes: vec![
+                    FileChange {
+                        path: "src/new.rs".to_owned(),
+                        kind: FileChangeKind::Added,
+                        diff: "+pub fn added() {}".to_owned(),
+                    },
+                    FileChange {
+                        path: "src/lib.rs".to_owned(),
+                        kind: FileChangeKind::Modified,
+                        diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
+                    },
+                ],
+            },
+        };
+
+        let compact = render_activity(&activity, 80, false)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            compact,
+            [
+                "  Added src/new.rs",
+                "  +pub fn added() {}",
+                "",
+                "  Edited src/lib.rs",
+                "  -old",
+                "  +new",
+            ]
+        );
+
+        let full = render_activity(&activity, 80, true)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            full,
+            [
+                "  Added src/new.rs",
+                "    +pub fn added() {}",
+                "",
+                "  Edited src/lib.rs",
+                "    @@ -1 +1 @@",
+                "    -old",
+                "    +new",
+            ]
+        );
+
+        let empty = AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::FileChange {
+                changes: Vec::new(),
+            },
+        };
+        assert_eq!(
+            render_activity(&empty, 80, false)
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>(),
+            ["  Edited"]
         );
     }
 }

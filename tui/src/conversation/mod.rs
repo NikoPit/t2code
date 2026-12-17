@@ -2181,11 +2181,11 @@ mod tests {
                         activity: AgentActivity {
                             status: Some(status),
                             kind: AgentActivityKind::FileChange {
-                                change: t2code_harness::FileChange {
+                                changes: vec![t2code_harness::FileChange {
                                     path: path.to_owned(),
                                     kind: FileChangeKind::Modified,
                                     diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
-                                },
+                                }],
                             },
                         },
                     },
