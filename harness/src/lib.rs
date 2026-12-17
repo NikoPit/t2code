@@ -207,7 +207,7 @@ pub enum AgentActivityKind {
         exit_code: Option<i32>,
     },
     FileChange {
-        change: FileChange,
+        changes: Vec<FileChange>,
     },
     Search {
         name: String,

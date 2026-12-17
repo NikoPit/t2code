@@ -290,11 +290,13 @@ mod tests {
                             } if output.contains("t2code_acp_ok") => {
                                 saw_cmd_with_output = true;
                             }
-                            AgentActivityKind::FileChange { change }
-                                if change.path.ends_with("note.txt")
-                                    && change.kind == FileChangeKind::Modified
-                                    && change.diff.contains("-beta")
-                                    && change.diff.contains("+BETA_EDITED") =>
+                            AgentActivityKind::FileChange { changes }
+                                if changes.iter().any(|change| {
+                                    change.path.ends_with("note.txt")
+                                        && change.kind == FileChangeKind::Modified
+                                        && change.diff.contains("-beta")
+                                        && change.diff.contains("+BETA_EDITED")
+                                }) =>
                             {
                                 saw_file_change = true;
                             }
@@ -374,9 +376,11 @@ mod tests {
                 ThreadMessageContent::Activity(activity)
                     if matches!(
                         &activity.kind,
-                        AgentActivityKind::FileChange { change }
-                            if change.path.ends_with("note.txt")
-                                && change.diff.contains("+BETA_EDITED")
+                        AgentActivityKind::FileChange { changes }
+                            if changes.iter().any(|change| {
+                                change.path.ends_with("note.txt")
+                                    && change.diff.contains("+BETA_EDITED")
+                            })
                     )
             )),
             "replayed history missing FileChange for note.txt: {history:?}"

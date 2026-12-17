@@ -2044,8 +2044,11 @@ mod tests {
                 if item_id.as_str() == "edit-1:file:src/lib.rs"
                     && matches!(
                         &activity.kind,
-                        AgentActivityKind::FileChange { change }
-                            if change.kind == FileChangeKind::Modified && change.diff == "-old\n+new"
+                        AgentActivityKind::FileChange { changes }
+                            if matches!(
+                                changes.as_slice(),
+                                [change] if change.kind == FileChangeKind::Modified && change.diff == "-old\n+new"
+                            )
                     )
         )));
         assert!(events.iter().any(|event| matches!(
