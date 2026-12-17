@@ -14,9 +14,14 @@ use t2code_harness::{
 };
 
 /// Result of loading a thread and, when a turn is already running, attaching its session.
-pub struct OpenedThread {
-    pub loaded: LoadedThread,
-    pub active_session: Option<SessionHandle>,
+pub enum OpenedThread {
+    /// No turn is running; the conversation stays disconnected until the user sends a prompt.
+    Disconnected(LoadedThread),
+    /// A turn is already running on the backend and its session has been attached.
+    InTurn {
+        loaded: LoadedThread,
+        session: SessionHandle,
+    },
 }
 
 /// Loads a thread's history and immediately opens a session when the backend reports an active turn.
@@ -27,15 +32,12 @@ pub async fn load_thread_for_open(
 ) -> Result<OpenedThread> {
     let harness = harnesses.resolve_harness(Some(&thread.harness_id))?;
     let loaded = harness.load_thread(working_dir, &thread.id).await?;
-    let active_session = if loaded.active_turn {
-        Some(harness.open_session(working_dir, &thread.id).await?)
+    if loaded.active_turn {
+        let session = harness.open_session(working_dir, &thread.id).await?;
+        Ok(OpenedThread::InTurn { loaded, session })
     } else {
-        None
-    };
-    Ok(OpenedThread {
-        loaded,
-        active_session,
-    })
+        Ok(OpenedThread::Disconnected(loaded))
+    }
 }
 
 /// Result of listing threads for a single harness.
@@ -412,10 +414,16 @@ impl crate::App {
     ) -> Result<()> {
         self.threads.active_operation = None;
         match result {
-            Ok(opened) => {
-                self.open_loaded_thread(thread, opened.loaded);
-                if let Some(handle) = opened.active_session
-                    && let Some(session) = self.conversation.focused_session_mut()
+            Ok(OpenedThread::Disconnected(loaded)) => {
+                self.open_loaded_thread(thread, loaded);
+                Ok(())
+            }
+            Ok(OpenedThread::InTurn {
+                loaded,
+                session: handle,
+            }) => {
+                self.open_loaded_thread(thread, loaded);
+                if let Some(session) = self.conversation.focused_session_mut()
                     && !session.has_active_turn()
                 {
                     session.attach_active_turn(handle);
