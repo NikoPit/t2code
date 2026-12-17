@@ -363,12 +363,15 @@ impl crate::App {
         self.mark_thread_creation_pending();
         let working_dir = self.working_dir.clone();
         let settings = self.new_thread_model.settings().clone();
+        let permission_mode = self.config.permission_mode;
         let harness = harnesses.resolve_harness(self.new_thread_model.harness_id());
         let use_worktree = self.worktree_mode() == crate::WorktreeMode::On;
         async move {
             let harness = harness?;
             if !use_worktree {
-                let mut thread = harness.create_thread(&working_dir, &settings).await?;
+                let mut thread = harness
+                    .create_thread(&working_dir, &settings, permission_mode)
+                    .await?;
                 if thread.harness_id.is_empty() {
                     thread.harness_id = HarnessId::from(harness.id());
                 }
@@ -376,7 +379,7 @@ impl crate::App {
             }
             let working_dir = crate::worktrees::create(working_dir).await?;
             let mut thread = harness
-                .create_thread(&working_dir, &settings)
+                .create_thread(&working_dir, &settings, permission_mode)
                 .await
                 .with_context(|| {
                     format!(
@@ -588,6 +591,7 @@ impl crate::App {
             .clone()
             .context("focused conversation has no thread")?;
         let model_settings = source_session.model_settings.clone();
+        let permission_mode = source_session.permission_mode;
         let working_dir = source_thread
             .working_dir
             .clone()
@@ -621,6 +625,7 @@ impl crate::App {
         self.conversation.open(forked_thread, loaded_thread);
         if let Some(session) = self.conversation.focused_session_mut() {
             session.model_settings = model_settings;
+            session.permission_mode = permission_mode;
         }
         if let Some(session) = self.conversation.focused_session() {
             self.threads.upsert_session_thread(session);
@@ -677,11 +682,14 @@ mod tests {
             &self,
             working_dir: &Path,
             settings: &t2code_harness::ModelSettings,
+            permission_mode: t2code_harness::PermissionMode,
         ) -> Result<HarnessThread> {
             if matches!(self.failure, Failure::Create) {
                 anyhow::bail!("create failed");
             }
-            self.inner.create_thread(working_dir, settings).await
+            self.inner
+                .create_thread(working_dir, settings, permission_mode)
+                .await
         }
 
         async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
@@ -1513,6 +1521,42 @@ mod tests {
         assert_eq!(app.threads.items[1].id, "old");
         app.apply_thread_refresh_results(listing());
         assert_eq!(app.threads.items[0].id, "old");
+    }
+
+    #[tokio::test]
+    async fn create_thread_propagates_permission_mode_from_config() {
+        let default_harness = TestHarness::default();
+        let mut default_app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        default_app.create_thread(&default_harness).await.unwrap();
+        assert_eq!(
+            *default_harness.created_permission_modes.lock().unwrap(),
+            vec![t2code_harness::PermissionMode::Auto]
+        );
+        assert_eq!(
+            default_app.focused_permission_mode(),
+            t2code_harness::PermissionMode::Auto
+        );
+
+        let full_access_harness = TestHarness::default();
+        let mut full_access_app = App::new(
+            PathBuf::from("workspace"),
+            crate::Config {
+                permission_mode: t2code_harness::PermissionMode::FullAccess,
+                ..crate::Config::default()
+            },
+        );
+        full_access_app
+            .create_thread(&full_access_harness)
+            .await
+            .unwrap();
+        assert_eq!(
+            *full_access_harness.created_permission_modes.lock().unwrap(),
+            vec![t2code_harness::PermissionMode::FullAccess]
+        );
+        assert_eq!(
+            full_access_app.focused_permission_mode(),
+            t2code_harness::PermissionMode::FullAccess
+        );
     }
 
     #[tokio::test]

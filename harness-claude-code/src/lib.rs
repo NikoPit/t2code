@@ -7,6 +7,12 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Claude Code",
         default_command: "claude-agent-acp",
         default_args: [],
+        permission_modes: Some(t2code_harness_acp::PermissionModeConfig {
+            config_id: "mode",
+            read_only: Some("plan"),
+            auto: Some("acceptEdits"),
+            full_access: Some("bypassPermissions"),
+        }),
     }
 }
 

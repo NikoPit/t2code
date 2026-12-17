@@ -34,7 +34,7 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ElicitationHooks, ModelMetadataCache,
+    ElicitationHooks, ModelMetadataCache, PermissionModeConfig,
     activity::{approval_description, permission_response},
     connection::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
@@ -42,7 +42,7 @@ use crate::{
     },
     elicitation::{from_acp_request, to_acp_response},
     error::{self, is_fatal_session_error, is_not_found},
-    models::{apply_model_settings, apply_session_config_overrides},
+    models::{apply_model_settings, apply_permission_mode, apply_session_config_overrides},
     transcript::UpdateReducer,
 };
 
@@ -50,6 +50,7 @@ pub(crate) struct SessionContext {
     pub(crate) elicitation_hooks: Option<ElicitationHooks>,
     pub(crate) display_name: &'static str,
     pub(crate) client_meta: Option<Meta>,
+    pub(crate) permission_modes: Option<PermissionModeConfig>,
     pub(crate) session_configs: Vec<(String, String)>,
     pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
     pub(crate) model_cache: Arc<Mutex<ModelMetadataCache>>,
@@ -746,6 +747,7 @@ async fn run_turn(
         }
     }
 
+    let permission_mode = input.permission_mode;
     let prompt_blocks = match build_prompt_blocks(
         input.prompt,
         input.images,
@@ -768,6 +770,7 @@ async fn run_turn(
     let applied_options = tokio::select! {
         result = async {
             let options = apply_model_settings(connection, session_id, current_options, &input.model_settings).await?;
+            let options = apply_permission_mode(connection, session_id, options, context.permission_modes, permission_mode).await?;
             apply_session_config_overrides(connection, session_id, options, &context.session_configs).await
         } => match result {
             Ok(options) => options,

@@ -36,19 +36,7 @@ impl App {
                 session.session_closed();
                 continue;
             }
-            let update = RunUpdate { session_id, event };
-            if self.config.auto_approve_requests
-                && let Some(RunEvent::ApprovalRequired(request)) = &update.event
-                && let Some(session) = self.conversation.session_mut(session_id)
-                && let Some(handle) = session.session.handle()
-                && handle
-                    .respond(request.id.clone(), ApprovalDecision::Allow)
-                    .await
-                    .is_ok()
-            {
-                continue;
-            }
-            return Some(update);
+            return Some(RunUpdate { session_id, event });
         }
     }
 

@@ -14,7 +14,8 @@ macro_rules! define_acp_harness {
             id: $id:expr,
             display_name: $display_name:expr,
             default_command: $default_command:expr,
-            default_args: [$($default_arg:expr),* $(,)?]
+            default_args: [$($default_arg:expr),* $(,)?],
+            permission_modes: $permission_modes:expr
             $(, hidden_tool_call_id_prefixes: [$($hidden_prefix:expr),* $(,)?])?
             $(, elicitation_hooks: $elicitation_hooks:expr)?
             $(, initialize_meta: $initialize_meta:expr)? $(,)?
@@ -53,7 +54,9 @@ macro_rules! define_acp_harness {
             /// Wraps a preconfigured [`AcpHarness`]($crate::AcpHarness) with this harness identity.
             #[must_use]
             pub fn from_acp(harness: $crate::AcpHarness) -> Self {
-                let harness = harness.identity($id, $display_name);
+                let harness = harness
+                    .identity($id, $display_name)
+                    .with_permission_modes($permission_modes);
                 $(let harness = harness.with_elicitation_hooks($elicitation_hooks);)?
                 $(let harness = harness.with_client_meta($initialize_meta);)?
                 let harness = harness $( $(.hide_tool_call_id_prefix($hidden_prefix))* )?;
@@ -103,10 +106,13 @@ macro_rules! define_acp_harness {
                 &self,
                 working_dir: &::std::path::Path,
                 settings: &$crate::__private::t2code_harness::ModelSettings,
+                permission_mode: $crate::__private::t2code_harness::PermissionMode,
             ) -> $crate::__private::anyhow::Result<
                 $crate::__private::t2code_harness::HarnessThread,
             > {
-                self.inner.create_thread(working_dir, settings).await
+                self.inner
+                    .create_thread(working_dir, settings, permission_mode)
+                    .await
             }
 
             async fn archive_thread(

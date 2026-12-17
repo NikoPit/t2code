@@ -494,6 +494,12 @@ impl Tui {
                     );
                     self.conversation.clear_prompt();
                 }
+                super::commands::Command::Permissions => {
+                    self.conversation.clear_prompt();
+                    self.conversation
+                        .permissions
+                        .open(self.app.focused_permission_mode());
+                }
                 super::commands::Command::Context => {
                     self.conversation.clear_prompt();
                     self.conversation.context_open = true;
