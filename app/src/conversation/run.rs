@@ -1,8 +1,7 @@
 use futures_util::future::{pending, poll_fn};
 use std::task::Poll;
 use t2code_harness::{
-    AgentStatus, ApprovalDecision, ElicitationAction, HarnessSet, PermissionMode, PromptImage,
-    RunEvent,
+    AgentStatus, ApprovalDecision, ElicitationAction, HarnessSet, PromptImage, RunEvent,
 };
 
 use super::{PromptSubmission, RunUpdate, SessionId};
@@ -37,19 +36,7 @@ impl App {
                 session.session_closed();
                 continue;
             }
-            let update = RunUpdate { session_id, event };
-            if let Some(RunEvent::ApprovalRequired(request)) = &update.event
-                && let Some(session) = self.conversation.session_mut(session_id)
-                && session.permission_mode == PermissionMode::AutoApprove
-                && let Some(handle) = session.session.handle()
-                && handle
-                    .respond(request.id.clone(), ApprovalDecision::Allow)
-                    .await
-                    .is_ok()
-            {
-                continue;
-            }
-            return Some(update);
+            return Some(RunUpdate { session_id, event });
         }
     }
 

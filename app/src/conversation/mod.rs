@@ -791,57 +791,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_auto_approves_requests_without_forwarding_them_to_the_tui() {
-        let mut app = App::new(
-            std::env::temp_dir(),
-            crate::Config {
-                permission_mode: PermissionMode::AutoApprove,
-                ..crate::Config::default()
-            },
-        );
-        app.conversation
-            .open(test_thread(), LoadedThread::default());
-        let (event_tx, event_rx) = mpsc::channel(2);
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        {
-            let session = app
-                .conversation
-                .focused_session_mut()
-                .expect("thread is open");
-            session.session = SessionState::InTurn(SessionHandle::new(
-                event_rx,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
-        }
-        event_tx
-            .send(RunEvent::ApprovalRequired(ApprovalRequest {
-                id: "approval-1".to_owned(),
-                description: "cargo test".to_owned(),
-            }))
-            .await
-            .unwrap();
-        event_tx
-            .send(RunEvent::Status(AgentStatus::Working))
-            .await
-            .unwrap();
-
-        let update = app.next_run_event().await.unwrap();
-        assert!(matches!(
-            update.event,
-            Some(RunEvent::Status(AgentStatus::Working))
-        ));
-        let Some(SessionCommand::Approval(response)) = cmd_rx.recv().await else {
-            panic!("expected Approval command");
-        };
-        assert_eq!(response.id, "approval-1");
-        assert!(matches!(
-            response.decision,
-            t2code_harness::ApprovalDecision::Allow
-        ));
-    }
-
-    #[tokio::test]
     async fn concurrent_sessions_keep_their_runs_and_route_background_events() {
         let thread_a = test_thread();
         let thread_b = HarnessThread {
@@ -1801,53 +1750,5 @@ mod tests {
             *auto_harness.started_permission_modes.lock().unwrap(),
             vec![PermissionMode::AutoApprove]
         );
-    }
-
-    #[tokio::test]
-    async fn runtime_auto_approve_override_auto_approves_requests_without_changing_config() {
-        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
-        app.conversation
-            .open(test_thread(), LoadedThread::default());
-        app.set_focused_permission_mode(PermissionMode::AutoApprove);
-        assert_eq!(app.config().permission_mode, PermissionMode::Default);
-
-        let (event_tx, event_rx) = mpsc::channel(2);
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        {
-            let session = app
-                .conversation
-                .focused_session_mut()
-                .expect("thread is open");
-            session.session = SessionState::InTurn(SessionHandle::new(
-                event_rx,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
-        }
-        event_tx
-            .send(RunEvent::ApprovalRequired(ApprovalRequest {
-                id: "approval-2".to_owned(),
-                description: "cargo test".to_owned(),
-            }))
-            .await
-            .unwrap();
-        event_tx
-            .send(RunEvent::Status(AgentStatus::Working))
-            .await
-            .unwrap();
-
-        let update = app.next_run_event().await.unwrap();
-        assert!(matches!(
-            update.event,
-            Some(RunEvent::Status(AgentStatus::Working))
-        ));
-        let Some(SessionCommand::Approval(response)) = cmd_rx.recv().await else {
-            panic!("expected Approval command");
-        };
-        assert_eq!(response.id, "approval-2");
-        assert!(matches!(
-            response.decision,
-            t2code_harness::ApprovalDecision::Allow
-        ));
     }
 }
