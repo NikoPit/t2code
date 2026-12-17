@@ -320,6 +320,10 @@ impl AgentStatus {
     }
 }
 
+/// Per-session event delivered through an open [`SessionHandle`].
+///
+/// Covers turn output, activities, approvals, elicitations, and in-session thread updates.
+/// For harness-wide, out-of-session notifications, see [`HarnessEvent`].
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(AgentStatus),
@@ -520,7 +524,10 @@ impl Drop for SessionHandle {
     }
 }
 
-/// Global server-pushed notification emitted by a harness backend.
+/// Harness-wide, out-of-session notification pushed by a backend.
+///
+/// Delivered through [`Harness::subscribe`] for thread index and lifecycle changes regardless of
+/// whether any [`SessionHandle`] is open. For per-session turn events, see [`RunEvent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HarnessEvent {
     /// A thread was created or updated on the backend.
@@ -562,7 +569,9 @@ pub trait Harness: Send + Sync {
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
 
-    /// Subscribes to global server-pushed thread events, when supported by the backend.
+    /// Subscribes to harness-wide [`HarnessEvent`]s, when supported by the backend.
+    ///
+    /// Per-session [`RunEvent`]s are delivered through [`SessionHandle`] instead.
     fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {
         None
     }
