@@ -90,7 +90,7 @@ impl PermissionPicker {
         }
     }
 
-    pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>, active: PermissionMode) {
+    pub(crate) fn draw(&self, frame: &mut ratatui::Frame<'_>) {
         let Some(selected) = self.selected else {
             return;
         };
@@ -121,16 +121,12 @@ impl PermissionPicker {
             .enumerate()
             .map(|(index, option)| {
                 let is_selected = index == selected;
-                let is_active = option.mode == active;
-                let label_style = match (is_selected, is_active) {
-                    (true, true) => Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                    (true, false) => Style::default()
+                let label_style = if is_selected {
+                    Style::default()
                         .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                    (false, true) => Style::default().fg(Color::Cyan),
-                    (false, false) => Style::default().fg(Color::White),
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
                 };
                 let description_style = if is_selected {
                     Style::default()
@@ -230,7 +226,13 @@ mod tests {
             .iter()
             .position(|row| row.contains("›") && row.contains("Auto"))
             .unwrap() as u16;
-        let desc_col = rows[usize::from(selected_row)].find("Allow edits").unwrap() as u16;
+        let row = &rows[usize::from(selected_row)];
+        let label_col = row[..row.find("Auto").unwrap()].chars().count() as u16;
+        assert_eq!(
+            buffer[(label_col, selected_row)].fg,
+            ratatui::style::Color::White
+        );
+        let desc_col = row[..row.find("Allow edits").unwrap()].chars().count() as u16;
         assert_eq!(
             buffer[(desc_col, selected_row)].fg,
             ratatui::style::Color::DarkGray

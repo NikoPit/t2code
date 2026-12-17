@@ -373,7 +373,7 @@ impl ConversationView {
             draw_context_popup(frame, conversation.context_usage.as_ref());
         }
         if self.permissions.is_open() {
-            self.permissions.draw(frame, conversation.permission_mode);
+            self.permissions.draw(frame);
         }
     }
 
