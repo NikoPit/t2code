@@ -159,12 +159,13 @@ impl App {
             .as_ref()
             .map(|thread| thread.harness_id.clone());
         let harness = harnesses.resolve_harness(harness_id.as_ref())?;
+        let permission_mode = self.permission_mode();
         let session = self
             .conversation
             .focused_session_mut()
             .expect("focused session remains available");
         let submission = session
-            .submit_prompt(working_dir, prompt, images, harness)
+            .submit_prompt(working_dir, prompt, images, permission_mode, harness)
             .await?;
         if submission.entry_id().is_some() {
             self.threads.record_activity(session);

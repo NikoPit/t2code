@@ -103,10 +103,13 @@ macro_rules! define_acp_harness {
                 &self,
                 working_dir: &::std::path::Path,
                 settings: &$crate::__private::t2code_harness::ModelSettings,
+                permission_mode: $crate::__private::t2code_harness::PermissionMode,
             ) -> $crate::__private::anyhow::Result<
                 $crate::__private::t2code_harness::HarnessThread,
             > {
-                self.inner.create_thread(working_dir, settings).await
+                self.inner
+                    .create_thread(working_dir, settings, permission_mode)
+                    .await
             }
 
             async fn archive_thread(

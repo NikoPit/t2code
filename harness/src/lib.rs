@@ -28,11 +28,24 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Controls how a harness backend handles tool approvals and sandbox permissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PermissionMode {
+    /// Use the backend's default approval and sandbox behavior.
+    #[default]
+    Default,
+    /// Restrict the agent to read-only operations or require approval for writes.
+    ReadOnly,
+    /// Allow tool execution without interactive approval prompts.
+    AutoApprove,
+}
+
 #[derive(Debug, Clone)]
 pub struct PromptInput {
     pub prompt: String,
     pub images: Vec<PromptImage>,
     pub model_settings: ModelSettings,
+    pub permission_mode: PermissionMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,6 +551,7 @@ pub trait Harness: Send + Sync {
         &self,
         working_dir: &Path,
         settings: &ModelSettings,
+        permission_mode: PermissionMode,
     ) -> Result<HarnessThread>;
 
     async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
@@ -676,6 +690,7 @@ mod tests {
             &self,
             _working_dir: &Path,
             _settings: &ModelSettings,
+            _permission_mode: PermissionMode,
         ) -> Result<HarnessThread> {
             Err(HarnessError::NotInstalled.into())
         }

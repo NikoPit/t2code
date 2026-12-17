@@ -328,12 +328,15 @@ impl crate::App {
         self.mark_thread_creation_pending();
         let working_dir = self.working_dir.clone();
         let settings = self.new_thread_model.settings().clone();
+        let permission_mode = self.permission_mode();
         let harness = harnesses.resolve_harness(self.new_thread_model.harness_id());
         let use_worktree = self.worktree_mode() == crate::WorktreeMode::On;
         async move {
             let harness = harness?;
             if !use_worktree {
-                let mut thread = harness.create_thread(&working_dir, &settings).await?;
+                let mut thread = harness
+                    .create_thread(&working_dir, &settings, permission_mode)
+                    .await?;
                 if thread.harness_id.is_empty() {
                     thread.harness_id = HarnessId::from(harness.id());
                 }
@@ -341,7 +344,7 @@ impl crate::App {
             }
             let working_dir = crate::worktrees::create(working_dir).await?;
             let mut thread = harness
-                .create_thread(&working_dir, &settings)
+                .create_thread(&working_dir, &settings, permission_mode)
                 .await
                 .with_context(|| {
                     format!(
@@ -581,11 +584,14 @@ mod tests {
             &self,
             working_dir: &Path,
             settings: &t2code_harness::ModelSettings,
+            permission_mode: t2code_harness::PermissionMode,
         ) -> Result<HarnessThread> {
             if matches!(self.failure, Failure::Create) {
                 anyhow::bail!("create failed");
             }
-            self.inner.create_thread(working_dir, settings).await
+            self.inner
+                .create_thread(working_dir, settings, permission_mode)
+                .await
         }
 
         async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()> {
@@ -1414,5 +1420,30 @@ mod tests {
         assert_eq!(app.threads.items[1].id, "old");
         app.apply_thread_refresh_results(listing());
         assert_eq!(app.threads.items[0].id, "old");
+    }
+
+    #[tokio::test]
+    async fn create_thread_propagates_permission_mode_from_config() {
+        let default_harness = TestHarness::default();
+        let mut default_app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        default_app.create_thread(&default_harness).await.unwrap();
+        assert_eq!(
+            *default_harness.created_permission_modes.lock().unwrap(),
+            vec![t2code_harness::PermissionMode::Default]
+        );
+
+        let auto_harness = TestHarness::default();
+        let mut auto_app = App::new(
+            PathBuf::from("workspace"),
+            crate::Config {
+                auto_approve_requests: true,
+                ..crate::Config::default()
+            },
+        );
+        auto_app.create_thread(&auto_harness).await.unwrap();
+        assert_eq!(
+            *auto_harness.created_permission_modes.lock().unwrap(),
+            vec![t2code_harness::PermissionMode::AutoApprove]
+        );
     }
 }

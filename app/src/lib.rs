@@ -13,7 +13,7 @@ pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
-use t2code_harness::{HarnessId, HarnessSet, ModelSettings};
+use t2code_harness::{HarnessId, HarnessSet, ModelSettings, PermissionMode};
 
 pub struct App {
     working_dir: PathBuf,
@@ -42,6 +42,14 @@ impl App {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn permission_mode(&self) -> PermissionMode {
+        if self.config.auto_approve_requests {
+            PermissionMode::AutoApprove
+        } else {
+            PermissionMode::Default
+        }
     }
 
     pub fn threads(&self) -> &threads::Threads {

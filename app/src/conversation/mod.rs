@@ -1577,8 +1577,11 @@ mod tests {
                 &self,
                 working_dir: &std::path::Path,
                 settings: &t2code_harness::ModelSettings,
+                permission_mode: t2code_harness::PermissionMode,
             ) -> anyhow::Result<HarnessThread> {
-                self.0.create_thread(working_dir, settings).await
+                self.0
+                    .create_thread(working_dir, settings, permission_mode)
+                    .await
             }
 
             async fn archive_thread(
@@ -1729,6 +1732,43 @@ mod tests {
                 .status
                 .as_ref(),
             Some(&AgentStatus::Working)
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_prompt_propagates_permission_mode_from_config() {
+        let default_harness = TestHarness::default();
+        let mut default_app = App::new(std::env::temp_dir(), crate::Config::default());
+        default_app
+            .conversation
+            .open(test_thread(), LoadedThread::default());
+        default_app
+            .submit_prompt("hello".to_owned(), Vec::new(), &default_harness)
+            .await
+            .unwrap();
+        assert_eq!(
+            *default_harness.started_permission_modes.lock().unwrap(),
+            vec![t2code_harness::PermissionMode::Default]
+        );
+
+        let auto_harness = TestHarness::default();
+        let mut auto_app = App::new(
+            std::env::temp_dir(),
+            crate::Config {
+                auto_approve_requests: true,
+                ..crate::Config::default()
+            },
+        );
+        auto_app
+            .conversation
+            .open(test_thread(), LoadedThread::default());
+        auto_app
+            .submit_prompt("hello".to_owned(), Vec::new(), &auto_harness)
+            .await
+            .unwrap();
+        assert_eq!(
+            *auto_harness.started_permission_modes.lock().unwrap(),
+            vec![t2code_harness::PermissionMode::AutoApprove]
         );
     }
 }

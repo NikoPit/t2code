@@ -36,7 +36,7 @@ t2code_harness_acp::define_acp_harness! {
 mod tests {
     use std::path::Path;
 
-    use t2code_harness::{Harness, HarnessError, ModelSettings, PromptInput};
+    use t2code_harness::{Harness, HarnessError, ModelSettings, PermissionMode, PromptInput};
     use t2code_harness_acp::AcpHarness;
 
     use super::*;
@@ -165,7 +165,7 @@ mod tests {
                 reasoning_effort: Some("nonexistent_effort_level".to_owned()),
             };
             let turnless = harness
-                .create_thread(dir.path(), &alt_settings)
+                .create_thread(dir.path(), &alt_settings, PermissionMode::Default)
                 .await
                 .unwrap();
             assert_ne!(turnless.model, "unknown");
@@ -195,7 +195,10 @@ mod tests {
             model: Some(chosen_model.clone()),
             reasoning_effort: chosen_effort.clone(),
         };
-        let created = harness.create_thread(dir.path(), &settings).await.unwrap();
+        let created = harness
+            .create_thread(dir.path(), &settings, PermissionMode::Default)
+            .await
+            .unwrap();
         assert!(!created.id.is_empty());
         assert_ne!(created.model, "unknown");
         eprintln!(
@@ -214,6 +217,7 @@ mod tests {
                 prompt: "Reply with the exact word PONG and nothing else.".to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -265,6 +269,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -405,6 +410,7 @@ mod tests {
                     data: RED_1X1_PNG.to_vec().into(),
                 }],
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -454,6 +460,7 @@ mod tests {
                 prompt: "Run `sleep 30` in the shell and then reply DONE.".to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -514,7 +521,10 @@ mod tests {
                 .map(|e| e.effort.clone()),
         };
 
-        let created = harness.create_thread(dir.path(), &settings).await.unwrap();
+        let created = harness
+            .create_thread(dir.path(), &settings, PermissionMode::Default)
+            .await
+            .unwrap();
         let mut active_id = created.id.clone();
 
         // First: Deny an apply_patch edit in read-only mode
@@ -525,6 +535,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -561,6 +572,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();

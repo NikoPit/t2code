@@ -39,7 +39,8 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use t2code_harness::{
     ElicitationAction, ElicitationCustomAnswer, ElicitationRequest, Harness, HarnessError,
-    HarnessId, HarnessThread, LoadedThread, ModelCatalog, ModelSettings, SessionHandle,
+    HarnessId, HarnessThread, LoadedThread, ModelCatalog, ModelSettings, PermissionMode,
+    SessionHandle,
 };
 use tokio::time::timeout;
 
@@ -624,6 +625,7 @@ impl Harness for AcpHarness {
         &self,
         working_dir: &Path,
         settings: &ModelSettings,
+        _permission_mode: PermissionMode,
     ) -> Result<HarnessThread> {
         let original_working_dir = working_dir.to_path_buf();
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
@@ -1670,6 +1672,7 @@ mod tests {
                     model: Some("model-b".to_owned()),
                     reasoning_effort: Some("high".to_owned()),
                 },
+                PermissionMode::Default,
             )
             .await
             .unwrap();
@@ -1833,6 +1836,7 @@ mod tests {
                 model: Some("model-b".to_owned()),
                 reasoning_effort: None,
             },
+            permission_mode: PermissionMode::Default,
         };
         for should_succeed in [false, true] {
             session.send_prompt(input.clone()).await.unwrap();
@@ -1865,6 +1869,7 @@ mod tests {
                 prompt: prompt.to_owned(),
                 images,
                 model_settings,
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -2287,6 +2292,7 @@ mod tests {
                         prompt: "Overlapping prompt".to_owned(),
                         images: Vec::new(),
                         model_settings: ModelSettings::default(),
+                        permission_mode: PermissionMode::Default,
                     })
                     .await
                     .unwrap();
@@ -2522,7 +2528,11 @@ mod tests {
         };
         let harness = state.harness();
         let created = harness
-            .create_thread(dir.path(), &ModelSettings::default())
+            .create_thread(
+                dir.path(),
+                &ModelSettings::default(),
+                PermissionMode::Default,
+            )
             .await
             .unwrap();
         let mut handle = open_and_send(
@@ -2560,6 +2570,7 @@ mod tests {
                     model: Some("model-b".to_owned()),
                     reasoning_effort: Some("ultra-unsupported".to_owned()),
                 },
+                PermissionMode::Default,
             )
             .await
             .unwrap();
@@ -2630,6 +2641,7 @@ mod tests {
                 prompt: "First message".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -2647,6 +2659,7 @@ mod tests {
                 prompt: "Second message".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -2679,7 +2692,11 @@ mod tests {
         assert!(HarnessError::is_not_installed(&models_err));
 
         let create_err = harness
-            .create_thread(dir.path(), &ModelSettings::default())
+            .create_thread(
+                dir.path(),
+                &ModelSettings::default(),
+                PermissionMode::Default,
+            )
             .await
             .unwrap_err();
         assert!(HarnessError::is_not_installed(&create_err));
@@ -2714,6 +2731,7 @@ mod tests {
                 prompt: "Start background build".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -2756,6 +2774,7 @@ mod tests {
                 prompt: "Start background build".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();
@@ -2809,6 +2828,7 @@ mod tests {
                 prompt: "Follow up".to_owned(),
                 images: Vec::new(),
                 model_settings: ModelSettings::default(),
+                permission_mode: PermissionMode::Default,
             })
             .await
             .unwrap();

@@ -6,7 +6,8 @@ use std::{
 use t2code_harness::{
     ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ContextUsage,
     ElicitationAction, ElicitationRequest, Harness, HarnessThread, LoadedThread, ModelSettings,
-    PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessageContent,
+    PermissionMode, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
+    ThreadMessageContent,
 };
 
 use super::{
@@ -476,6 +477,7 @@ impl ThreadSession {
         working_dir: PathBuf,
         prompt: String,
         images: Vec<PromptImage>,
+        permission_mode: PermissionMode,
         harness: &dyn Harness,
     ) -> anyhow::Result<PromptSubmission> {
         if self.current_thread.is_none() {
@@ -544,6 +546,7 @@ impl ThreadSession {
             prompt,
             images,
             model_settings: self.model_settings.clone(),
+            permission_mode,
         };
 
         if let Some(session) = self.session.handle() {
