@@ -134,7 +134,7 @@ impl PermissionPicker {
                 };
                 let description_style = if is_selected {
                     Style::default()
-                        .fg(Color::Gray)
+                        .fg(Color::DarkGray)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::DarkGray)
@@ -218,6 +218,23 @@ mod tests {
         assert!(rendered.contains("Read-only"));
         assert!(rendered.contains("Auto"));
         assert!(rendered.contains("Full access"));
+
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..20)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        let selected_row = rows
+            .iter()
+            .position(|row| row.contains("›") && row.contains("Auto"))
+            .unwrap() as u16;
+        let desc_col = rows[usize::from(selected_row)].find("Allow edits").unwrap() as u16;
+        assert_eq!(
+            buffer[(desc_col, selected_row)].fg,
+            ratatui::style::Color::DarkGray
+        );
 
         // Starts on Auto (index 1). Up moves to Read-only (0), j moves to Auto (1),
         // j moves to Full access (2), k moves back to Auto (1), Up moves to Read-only (0).
