@@ -697,7 +697,7 @@ async fn run_terminal(
     ui.threads.models.request_refresh();
     let mut input_events = EventStream::new();
     let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
-    ui.app.shutdown().await;
+    ui.app.shutdown(&harnesses).await;
     result
 }
 
@@ -1513,7 +1513,7 @@ mod tests {
         );
         assert!(!shutdown.is_cancelled());
         assert!(ui.handle_terminal_event(quit, &harness).await.is_quit());
-        ui.app.shutdown().await;
+        ui.app.shutdown(&harness).await;
         assert!(producer.await.unwrap());
         assert!(shutdown.is_cancelled());
         assert!(

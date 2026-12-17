@@ -546,6 +546,9 @@ pub trait Harness: Send + Sync {
 
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
+
+    /// Gracefully terminates any persistent backend resources (such as a shared app server).
+    async fn shutdown(&self) {}
 }
 
 /// Ordered collection of harnesses available to the application.
