@@ -414,8 +414,7 @@ mod tests {
                         text: "Saved answer".to_owned(),
                     },
                 }],
-                context_usage: None,
-                title: None,
+                ..Default::default()
             },
         );
 
@@ -1346,8 +1345,7 @@ mod tests {
                         },
                     },
                 ],
-                context_usage: None,
-                title: None,
+                ..Default::default()
             },
         );
 
@@ -1616,6 +1614,10 @@ mod tests {
                 _thread_id: &str,
             ) -> anyhow::Result<SessionHandle> {
                 Err(anyhow::anyhow!("start failed"))
+            }
+
+            async fn shutdown(&self) {
+                self.0.shutdown().await
             }
         }
 

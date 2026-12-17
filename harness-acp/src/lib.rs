@@ -818,6 +818,7 @@ impl Harness for AcpHarness {
                         messages,
                         context_usage: reducer.context_usage,
                         title: reducer.title,
+                        active_turn: false,
                     })
                 }
                 .await;
@@ -863,6 +864,8 @@ impl Harness for AcpHarness {
             thread_id.to_owned(),
         ))
     }
+
+    async fn shutdown(&self) {}
 }
 
 #[cfg(test)]
