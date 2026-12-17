@@ -9,7 +9,10 @@ use syntect::{
     highlighting::{FontStyle, ThemeSet},
     parsing::SyntaxSet,
 };
-use t2code_harness::{ActivityStatus, AgentActivity, AgentActivityKind, FileChangeKind};
+use t2code_harness::{
+    ActivityStatus, AgentActivity, AgentActivityKind, FileChange, FileChangeKind, PlanStep,
+    PlanStepStatus,
+};
 
 use super::super::wrapping::{
     ACTIVITY_INDENT, display_path, ellipsis_line, truncate_with_ellipsis, wrap_styled_line,
@@ -40,36 +43,8 @@ pub(super) fn render_activity(
             let input = display_command.as_ref().unwrap_or(command).clone();
             (action.to_owned(), input, output)
         }
-        AgentActivityKind::FileChange { change } => {
-            let path = display_path(Path::new(&change.path));
-            let description = match &change.kind {
-                FileChangeKind::Renamed { to } => {
-                    format!("{path} to {}", display_path(Path::new(to)))
-                }
-                _ => path,
-            };
-            let heading = format!("{action} {description}");
-            let mut lines = if show_full {
-                render_full_input(&heading, action, width)
-            } else {
-                render_compact_input(&heading, action, width)
-            };
-            if !change.diff.is_empty() {
-                let diff_lines = change
-                    .diff
-                    .lines()
-                    .filter(|line| show_full || !line.starts_with("@@"));
-                push_activity_body(
-                    &mut lines,
-                    diff_lines,
-                    width,
-                    show_full,
-                    diff_line_style,
-                    Style::default(),
-                    Style::default().fg(Color::DarkGray),
-                );
-            }
-            return lines;
+        AgentActivityKind::FileChange { changes } => {
+            return render_file_changes(action, changes, width, show_full);
         }
         AgentActivityKind::Search {
             name,
@@ -117,6 +92,17 @@ pub(super) fn render_activity(
                 output.push_str(error);
             }
             (action.to_owned(), String::new(), output)
+        }
+        AgentActivityKind::Plan { steps } => {
+            return render_plan(action, steps, width, show_full);
+        }
+        AgentActivityKind::Subagent { name, task, output } => {
+            let label = if name.is_empty() {
+                action.to_owned()
+            } else {
+                format!("{action} {name}")
+            };
+            (label, task.clone(), output.clone().unwrap_or_default())
         }
     };
     let heading = if input.is_empty() {
@@ -167,6 +153,171 @@ fn render_thinking(text: &str, width: u16, show_full: bool) -> Vec<Line<'static>
         style,
     );
     lines
+}
+
+fn render_file_changes(
+    action: &str,
+    changes: &[FileChange],
+    width: u16,
+    show_full: bool,
+) -> Vec<Line<'static>> {
+    match changes {
+        [] => render_heading(action, action, width, show_full),
+        [change] => {
+            let heading = format!("{action} {}", file_change_description(change));
+            let mut lines = render_heading(&heading, action, width, show_full);
+            if !change.diff.is_empty() {
+                let diff_lines = change
+                    .diff
+                    .lines()
+                    .filter(|line| show_full || !line.starts_with("@@"));
+                push_activity_body(
+                    &mut lines,
+                    diff_lines,
+                    width,
+                    show_full,
+                    diff_line_style,
+                    Style::default(),
+                    Style::default().fg(Color::DarkGray),
+                );
+            }
+            lines
+        }
+        _ => {
+            let heading = format!("{action} {} files", changes.len());
+            let mut lines = render_heading(&heading, action, width, show_full);
+            if show_full {
+                for change in changes {
+                    let summary = format!(
+                        "{} {}",
+                        file_change_verb(&change.kind),
+                        file_change_description(change)
+                    );
+                    for wrapped in
+                        wrap_with_indent(&summary, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+                    {
+                        lines.push(Line::from(vec![
+                            Span::raw(ACTIVITY_INDENT),
+                            Span::styled(wrapped, Style::default().add_modifier(Modifier::BOLD)),
+                        ]));
+                    }
+                    if !change.diff.is_empty() {
+                        push_activity_body(
+                            &mut lines,
+                            change.diff.lines(),
+                            width,
+                            true,
+                            diff_line_style,
+                            Style::default(),
+                            Style::default().fg(Color::DarkGray),
+                        );
+                    }
+                }
+            } else {
+                let summaries = changes
+                    .iter()
+                    .map(|change| {
+                        format!(
+                            "{} {}",
+                            file_change_verb(&change.kind),
+                            file_change_description(change)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let style = Style::default().fg(Color::DarkGray);
+                push_activity_body(
+                    &mut lines,
+                    summaries.iter().map(String::as_str),
+                    width,
+                    false,
+                    |_| style,
+                    style,
+                    style,
+                );
+            }
+            lines
+        }
+    }
+}
+
+fn render_plan(
+    action: &str,
+    steps: &[PlanStep],
+    width: u16,
+    show_full: bool,
+) -> Vec<Line<'static>> {
+    let heading = if steps.is_empty() {
+        action.to_owned()
+    } else {
+        let completed = steps
+            .iter()
+            .filter(|step| step.status == PlanStepStatus::Completed)
+            .count();
+        format!("{action} ({completed}/{})", steps.len())
+    };
+    let mut lines = render_heading(&heading, action, width, show_full);
+    if !steps.is_empty() {
+        let rendered = steps
+            .iter()
+            .map(|step| format!("{} {}", plan_step_marker(step.status), step.label))
+            .collect::<Vec<_>>();
+        let dim = Style::default().fg(Color::DarkGray);
+        push_activity_body(
+            &mut lines,
+            rendered.iter().map(String::as_str),
+            width,
+            show_full,
+            |line| plan_step_style(line, show_full),
+            dim,
+            dim,
+        );
+    }
+    lines
+}
+
+fn render_heading(heading: &str, prefix: &str, width: u16, show_full: bool) -> Vec<Line<'static>> {
+    if show_full {
+        render_full_input(heading, prefix, width)
+    } else {
+        render_compact_input(heading, prefix, width)
+    }
+}
+
+fn file_change_description(change: &FileChange) -> String {
+    let path = display_path(Path::new(&change.path));
+    match &change.kind {
+        FileChangeKind::Renamed { to } => {
+            format!("{path} to {}", display_path(Path::new(to)))
+        }
+        _ => path,
+    }
+}
+
+fn file_change_verb(kind: &FileChangeKind) -> &'static str {
+    match kind {
+        FileChangeKind::Added => "Added",
+        FileChangeKind::Modified => "Edited",
+        FileChangeKind::Deleted => "Deleted",
+        FileChangeKind::Renamed { .. } => "Renamed",
+    }
+}
+
+fn plan_step_marker(status: PlanStepStatus) -> &'static str {
+    match status {
+        PlanStepStatus::Pending => "○",
+        PlanStepStatus::InProgress => "▸",
+        PlanStepStatus::Completed => "✓",
+    }
+}
+
+fn plan_step_style(line: &str, show_full: bool) -> Style {
+    if line.starts_with("✓ ") {
+        Style::default().fg(Color::Rgb(163, 190, 140))
+    } else if line.starts_with("▸ ") || show_full {
+        Style::default()
+    } else {
+        Style::default().fg(Color::DarkGray)
+    }
 }
 
 fn push_activity_body<'a>(
@@ -235,14 +386,12 @@ fn activity_action(activity: &AgentActivity) -> Option<&'static str> {
             Some(ActivityStatus::Denied) => "Denied request to run",
             Some(ActivityStatus::Cancelled) => "Cancelled command",
         },
-        AgentActivityKind::FileChange { change } => match activity.status {
+        AgentActivityKind::FileChange { changes } => match activity.status {
             None => "Edit",
             Some(ActivityStatus::Running) => "Editing",
-            Some(ActivityStatus::Completed) => match &change.kind {
-                FileChangeKind::Added => "Added",
-                FileChangeKind::Modified => "Edited",
-                FileChangeKind::Deleted => "Deleted",
-                FileChangeKind::Renamed { .. } => "Renamed",
+            Some(ActivityStatus::Completed) => match changes.as_slice() {
+                [change] => file_change_verb(&change.kind),
+                _ => "Edited",
             },
             Some(ActivityStatus::Failed) => "Failed to edit",
             Some(ActivityStatus::Denied) => "Denied request to edit",
@@ -288,6 +437,21 @@ fn activity_action(activity: &AgentActivity) -> Option<&'static str> {
             Some(ActivityStatus::Failed) => "Failed to compact",
             Some(ActivityStatus::Denied) => "Denied request to compact",
             Some(ActivityStatus::Cancelled) => "Cancelled compaction",
+        },
+        AgentActivityKind::Plan { .. } => match activity.status {
+            None | Some(ActivityStatus::Completed) => "Plan",
+            Some(ActivityStatus::Running) => "Planning",
+            Some(ActivityStatus::Failed) => "Failed plan",
+            Some(ActivityStatus::Denied) => "Denied plan",
+            Some(ActivityStatus::Cancelled) => "Cancelled plan",
+        },
+        AgentActivityKind::Subagent { .. } => match activity.status {
+            None => "Subagent",
+            Some(ActivityStatus::Running) => "Running subagent",
+            Some(ActivityStatus::Completed) => "Ran subagent",
+            Some(ActivityStatus::Failed) => "Failed subagent",
+            Some(ActivityStatus::Denied) => "Denied subagent",
+            Some(ActivityStatus::Cancelled) => "Cancelled subagent",
         },
     })
 }
@@ -593,11 +757,11 @@ mod tests {
             let activity = AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::FileChange {
-                    change: t2code_harness::FileChange {
+                    changes: vec![t2code_harness::FileChange {
                         path: "src/file.rs".to_owned(),
                         kind,
                         diff: String::new(),
-                    },
+                    }],
                 },
             };
             for show_full in [false, true] {
@@ -615,11 +779,11 @@ mod tests {
             let activity = AgentActivity {
                 status,
                 kind: AgentActivityKind::FileChange {
-                    change: t2code_harness::FileChange {
+                    changes: vec![t2code_harness::FileChange {
                         path: "src/main.rs".to_owned(),
                         kind: FileChangeKind::Modified,
                         diff: String::new(),
-                    },
+                    }],
                 },
             };
             assert_eq!(
@@ -638,19 +802,150 @@ mod tests {
         let activity = AgentActivity {
             status: Some(ActivityStatus::Completed),
             kind: AgentActivityKind::FileChange {
-                change: t2code_harness::FileChange {
+                changes: vec![t2code_harness::FileChange {
                     path: home.join("src/main.rs").display().to_string(),
                     kind: FileChangeKind::Renamed {
                         to: home.join("src/lib.rs").display().to_string(),
                     },
                     diff: String::new(),
-                },
+                }],
             },
         };
 
         assert_eq!(
             render_activity(&activity, 80, false)[0].to_string(),
             "  Renamed ~/src/main.rs to ~/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn multi_file_change_renders_summary_in_compact_and_diffs_in_full() {
+        let activity = AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::FileChange {
+                changes: vec![
+                    FileChange {
+                        path: "src/new.rs".to_owned(),
+                        kind: FileChangeKind::Added,
+                        diff: "+pub fn added() {}".to_owned(),
+                    },
+                    FileChange {
+                        path: "src/lib.rs".to_owned(),
+                        kind: FileChangeKind::Modified,
+                        diff: "-old\n+new".to_owned(),
+                    },
+                ],
+            },
+        };
+
+        let compact = render_activity(&activity, 80, false)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            compact,
+            [
+                "  Edited 2 files",
+                "  Added src/new.rs",
+                "  Edited src/lib.rs"
+            ]
+        );
+
+        let full = render_activity(&activity, 80, true)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            full,
+            [
+                "  Edited 2 files",
+                "    Added src/new.rs",
+                "    +pub fn added() {}",
+                "    Edited src/lib.rs",
+                "    -old",
+                "    +new",
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_activity_renders_progress_and_step_indicators() {
+        let activity = AgentActivity {
+            status: Some(ActivityStatus::Running),
+            kind: AgentActivityKind::Plan {
+                steps: vec![
+                    PlanStep {
+                        label: "Inspect harness types".to_owned(),
+                        status: PlanStepStatus::Completed,
+                    },
+                    PlanStep {
+                        label: "Update TUI rendering".to_owned(),
+                        status: PlanStepStatus::InProgress,
+                    },
+                    PlanStep {
+                        label: "Run tests".to_owned(),
+                        status: PlanStepStatus::Pending,
+                    },
+                    PlanStep {
+                        label: "Open PR".to_owned(),
+                        status: PlanStepStatus::Pending,
+                    },
+                ],
+            },
+        };
+
+        let compact = render_activity(&activity, 80, false)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            compact,
+            [
+                "  Planning (1/4)",
+                "  ✓ Inspect harness types",
+                "  ▸ Update TUI rendering",
+                "  ○ Run tests",
+                "  + 1 line (ctrl+t to expand)",
+            ]
+        );
+
+        let full = render_activity(&activity, 80, true)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            full,
+            [
+                "  Planning (1/4)",
+                "    ✓ Inspect harness types",
+                "    ▸ Update TUI rendering",
+                "    ○ Run tests",
+                "    ○ Open PR",
+            ]
+        );
+    }
+
+    #[test]
+    fn subagent_activity_renders_name_task_and_output() {
+        let activity = AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::Subagent {
+                name: "explorer".to_owned(),
+                task: "Find all activity callers".to_owned(),
+                output: Some("Found 4 files".to_owned()),
+            },
+        };
+
+        let rendered = render_activity(&activity, 80, false)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                "  Ran subagent explorer Find all activity callers",
+                "  Found 4 files",
+            ]
         );
     }
 }

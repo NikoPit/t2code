@@ -794,8 +794,12 @@ impl ElicitationPrompt {
                         field,
                         &form_state.fields[index],
                         FormState::custom_option(form, index).zip(
-                            FormState::custom_field(form, index)
-                                .map(|note| &form_state.fields[note]),
+                            FormState::custom_field(form, index).map(|note| {
+                                (
+                                    is_secret_field(&form.fields[note].kind),
+                                    &form_state.fields[note],
+                                )
+                            }),
                         ),
                         text_width,
                     );
@@ -896,11 +900,19 @@ fn push_wrapped(lines: &mut Vec<Line<'static>>, text: &str, width: u16, style: S
     }
 }
 
+fn is_secret_field(kind: &ElicitationFieldKind) -> bool {
+    matches!(kind, ElicitationFieldKind::Text { secret: true, .. })
+}
+
+fn mask_secret(value: &str) -> String {
+    "•".repeat(value.chars().count())
+}
+
 fn render_answer(
     lines: &mut Vec<Line<'static>>,
     field: &ElicitationField,
     state: &FieldState,
-    custom_option: Option<(&str, &FieldState)>,
+    custom_option: Option<(&str, (bool, &FieldState))>,
     width: u16,
 ) -> usize {
     let mut focused = lines.len();
@@ -914,7 +926,7 @@ fn render_answer(
                 if active {
                     focused = lines.len();
                 }
-                if let Some((_, note @ FieldState::Text { value, .. })) =
+                if let Some((_, (secret, note @ FieldState::Text { value, .. }))) =
                     custom_option.filter(|(key, _)| *key == option.value)
                 {
                     if value.is_empty() {
@@ -929,11 +941,16 @@ fn render_answer(
                             Span::styled("Other…", Style::default().fg(Color::DarkGray)),
                         ]));
                     } else if active {
-                        render_text(lines, note);
+                        render_text(lines, note, secret);
                     } else {
+                        let preview = if secret {
+                            mask_secret(value)
+                        } else {
+                            value.clone()
+                        };
                         lines.push(Line::from(format!(
                             "  {}",
-                            ellipsis_line(value, width.saturating_sub(2))
+                            ellipsis_line(&preview, width.saturating_sub(2))
                         )));
                     }
                 } else {
@@ -964,7 +981,7 @@ fn render_answer(
                 focused = lines.len() - 1;
             }
         }
-        (_, FieldState::Text { .. }) => render_text(lines, state),
+        (kind, FieldState::Text { .. }) => render_text(lines, state, is_secret_field(kind)),
         _ => {}
     }
     focused
@@ -995,11 +1012,18 @@ fn render_option(lines: &mut Vec<Line<'static>>, title: &str, focused: bool, wid
     }
 }
 
-fn render_text(lines: &mut Vec<Line<'static>>, state: &FieldState) {
+fn render_text(lines: &mut Vec<Line<'static>>, state: &FieldState, secret: bool) {
     let FieldState::Text { value, cursor } = state else {
         return;
     };
-    let (before, after) = value.split_at(char_to_byte_index(value, *cursor));
+    let masked;
+    let display = if secret {
+        masked = mask_secret(value);
+        masked.as_str()
+    } else {
+        value.as_str()
+    };
+    let (before, after) = display.split_at(char_to_byte_index(display, *cursor));
     let (character, rest) = after
         .chars()
         .next()
@@ -1430,6 +1454,7 @@ mod tests {
                 max_length: None,
                 pattern: None,
                 format: None,
+                secret: false,
             },
         }
     }
@@ -1455,6 +1480,7 @@ mod tests {
                         max_length: None,
                         pattern: None,
                         format: Some(ElicitationStringFormat::Email),
+                        secret: false,
                     },
                 }],
             }),
@@ -1539,5 +1565,135 @@ mod tests {
             state.handle_key(&request, key(KeyCode::Esc)),
             Some(ElicitationCommand::Respond(ElicitationAction::Cancel))
         ));
+    }
+
+    #[test]
+    fn masks_secret_text_while_editing_and_submits_real_value() {
+        let request = ElicitationRequest {
+            id: "q-secret".to_owned(),
+            blocks_turn: true,
+            message: "Credentials".to_owned(),
+            mode: ElicitationMode::Form(ElicitationForm {
+                custom_answers: Default::default(),
+                title: None,
+                description: None,
+                fields: vec![ElicitationField {
+                    name: "api_key".to_owned(),
+                    title: Some("API key".to_owned()),
+                    description: None,
+                    required: true,
+                    kind: ElicitationFieldKind::Text {
+                        default: None,
+                        min_length: None,
+                        max_length: None,
+                        pattern: None,
+                        format: None,
+                        secret: true,
+                    },
+                }],
+            }),
+        };
+        let mut state = ElicitationState::for_request(&request);
+        let render = |state: &ElicitationState| {
+            ElicitationPrompt::new(&request, state, 60)
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for ch in "sk-12".chars() {
+            assert!(state.handle_key(&request, key(KeyCode::Char(ch))).is_none());
+        }
+        state.handle_paste(&request, "34");
+        let rendered = render(&state);
+        assert!(rendered.contains("› ••••••• "));
+        assert!(!rendered.contains("sk-1234"));
+
+        // Moving the cursor back inside the secret still renders only mask characters.
+        assert!(state.handle_key(&request, key(KeyCode::Left)).is_none());
+        let mid_cursor = render(&state);
+        assert!(mid_cursor.contains("› •••••••"));
+        assert!(!mid_cursor.contains('4'));
+
+        let Some(ElicitationCommand::Respond(ElicitationAction::Accept(values))) =
+            state.handle_key(&request, key(KeyCode::Enter))
+        else {
+            panic!("expected Accept response");
+        };
+        assert_eq!(
+            values.get("api_key"),
+            Some(&ElicitationValue::String("sk-1234".to_owned()))
+        );
+    }
+
+    #[test]
+    fn masks_secret_custom_answer_in_preview() {
+        let request = ElicitationRequest {
+            id: "q-secret-custom".to_owned(),
+            blocks_turn: true,
+            message: "Auth".to_owned(),
+            mode: ElicitationMode::Form(ElicitationForm {
+                title: None,
+                description: None,
+                fields: vec![
+                    ElicitationField {
+                        name: "method".to_owned(),
+                        title: Some("Method".to_owned()),
+                        description: None,
+                        required: true,
+                        kind: ElicitationFieldKind::SingleSelect {
+                            options: vec![
+                                ElicitationOption {
+                                    value: "env".to_owned(),
+                                    title: "Use env".to_owned(),
+                                },
+                                ElicitationOption {
+                                    value: "token".to_owned(),
+                                    title: "Token".to_owned(),
+                                },
+                            ],
+                            default: Some("env".to_owned()),
+                        },
+                    },
+                    ElicitationField {
+                        name: "token_value".to_owned(),
+                        title: None,
+                        description: None,
+                        required: false,
+                        kind: ElicitationFieldKind::Text {
+                            default: None,
+                            min_length: None,
+                            max_length: None,
+                            pattern: None,
+                            format: None,
+                            secret: true,
+                        },
+                    },
+                ],
+                custom_answers: BTreeMap::from([(
+                    "method".to_owned(),
+                    t2code_harness::ElicitationCustomAnswer {
+                        option_value: "token".to_owned(),
+                        field_name: "token_value".to_owned(),
+                    },
+                )]),
+            }),
+        };
+        let mut state = ElicitationState::for_request(&request);
+        assert!(state.handle_key(&request, key(KeyCode::Down)).is_none());
+        state.handle_paste(&request, "topsecret");
+        // Move focus away from the custom option to render its inactive preview.
+        assert!(state.handle_key(&request, key(KeyCode::Up)).is_none());
+
+        let rendered = ElicitationPrompt::new(&request, &state, 60)
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("  •••••••••"));
+        assert!(!rendered.contains("topsecret"));
     }
 }

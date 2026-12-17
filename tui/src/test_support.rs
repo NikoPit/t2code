@@ -32,7 +32,9 @@ pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
         | TranscriptContent::Error { text } => text,
         TranscriptContent::Activity(activity) => match &activity.kind {
             AgentActivityKind::CommandExecution { command, .. } => command,
-            AgentActivityKind::FileChange { change } => &change.path,
+            AgentActivityKind::FileChange { changes } => {
+                changes.first().map_or("", |change| change.path.as_str())
+            }
             AgentActivityKind::Search { name, .. }
             | AgentActivityKind::Read { name, .. }
             | AgentActivityKind::Fetch { name, .. }
@@ -40,6 +42,10 @@ pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
             AgentActivityKind::McpCall { tool, .. } => tool,
             AgentActivityKind::Thinking { text } => text,
             AgentActivityKind::ContextCompaction { .. } => "Compacted",
+            AgentActivityKind::Plan { steps } => {
+                steps.first().map_or("Plan", |step| step.label.as_str())
+            }
+            AgentActivityKind::Subagent { name, .. } => name,
         },
     }
 }
