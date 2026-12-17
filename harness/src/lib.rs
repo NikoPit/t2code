@@ -262,11 +262,14 @@ pub enum FileChangeKind {
 pub struct ApprovalRequest {
     pub id: String,
     pub description: String,
+    /// When `true`, the backend supports [`ApprovalDecision::AllowForSession`] for this request.
+    pub allow_for_session: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Allow,
+    AllowForSession,
     Deny,
 }
 

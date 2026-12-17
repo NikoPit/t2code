@@ -1111,6 +1111,7 @@ mod tests {
             t2code_harness::ApprovalRequest {
                 id: "approval-1".to_owned(),
                 description: "Run the command".to_owned(),
+                allow_for_session: false,
             },
         ));
 

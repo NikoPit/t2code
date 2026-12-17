@@ -5,14 +5,17 @@ use ratatui::{
     widgets::Paragraph,
 };
 
+use t2code_harness::ApprovalRequest;
+
 use crate::wrapping::{ellipsis_line, wrap_with_indent};
 
 pub(super) struct ApprovalPrompt {
     lines: Vec<Line<'static>>,
+    allow_for_session: bool,
 }
 
 impl ApprovalPrompt {
-    pub(super) fn new(description: &str, width: u16) -> Self {
+    pub(super) fn new(request: &ApprovalRequest, width: u16) -> Self {
         let text_width = width.saturating_sub(2);
         let mut lines = vec![Line::default()];
         lines.extend(
@@ -21,7 +24,7 @@ impl ApprovalPrompt {
                 .map(|line| Line::styled(line, Style::default().add_modifier(Modifier::BOLD))),
         );
         lines.push(Line::default());
-        let description = strip_ansi_escapes::strip_str(description);
+        let description = strip_ansi_escapes::strip_str(&request.description);
         for line in description.lines() {
             lines.extend(
                 wrap_with_indent(line, text_width, "", "")
@@ -30,7 +33,10 @@ impl ApprovalPrompt {
             );
         }
         lines.push(Line::default());
-        Self { lines }
+        Self {
+            lines,
+            allow_for_session: request.allow_for_session,
+        }
     }
 
     pub(super) fn height(&self) -> u16 {
@@ -84,13 +90,21 @@ impl ApprovalPrompt {
         frame.render_widget(Paragraph::new(lines), text_area);
 
         let action_style = Style::default().fg(Color::Gray);
-        let actions = Line::from(vec![
+        let key_style = action_style.add_modifier(Modifier::BOLD);
+        let separator = Span::styled(" · ", Style::default().fg(Color::DarkGray));
+        let mut spans = vec![
             Span::styled("allow ", action_style),
-            Span::styled("y", action_style.add_modifier(Modifier::BOLD)),
-            Span::styled(" · ", Style::default().fg(Color::DarkGray)),
-            Span::styled("deny ", action_style),
-            Span::styled("n", action_style.add_modifier(Modifier::BOLD)),
-        ]);
+            Span::styled("y", key_style),
+        ];
+        if self.allow_for_session {
+            spans.push(separator.clone());
+            spans.push(Span::styled("always ", action_style));
+            spans.push(Span::styled("a", key_style));
+        }
+        spans.push(separator);
+        spans.push(Span::styled("deny ", action_style));
+        spans.push(Span::styled("n", key_style));
+        let actions = Line::from(spans);
         frame.render_widget(
             Paragraph::new(actions),
             Rect::new(

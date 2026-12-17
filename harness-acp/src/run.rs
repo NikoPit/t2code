@@ -16,10 +16,10 @@ use agent_client_protocol::{
             CreateElicitationRequest, CreateElicitationResponse,
             ElicitationAction as AcpElicitationAction, ElicitationMode as AcpElicitationMode,
             ElicitationScope, ForkSessionRequest, ImageContent, InitializeResponse,
-            LoadSessionRequest, Meta, NewSessionRequest, PermissionOption, PromptRequest,
-            RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-            ResumeSessionRequest, SessionConfigOption, SessionId, SessionNotification,
-            SessionUpdate, StopReason, TextContent,
+            LoadSessionRequest, Meta, NewSessionRequest, PermissionOption, PermissionOptionKind,
+            PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+            RequestPermissionResponse, ResumeSessionRequest, SessionConfigOption, SessionId,
+            SessionNotification, SessionUpdate, StopReason, TextContent,
         },
     },
 };
@@ -1053,6 +1053,10 @@ async fn forward_permission(
         &permission,
         reducer.tool_call(&permission.tool_call.tool_call_id),
     );
+    let allow_for_session = permission
+        .options
+        .iter()
+        .any(|option| option.kind == PermissionOptionKind::AllowAlways);
     *next_approval_id += 1;
     let id = next_approval_id.to_string();
     pending_approvals.insert(
@@ -1066,6 +1070,7 @@ async fn forward_permission(
         .send(RunEvent::ApprovalRequired(ApprovalRequest {
             id: id.clone(),
             description,
+            allow_for_session,
         }))
         .await
         .is_err()

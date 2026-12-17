@@ -232,7 +232,7 @@ pub(crate) fn approval_description(
     description
 }
 
-/// Maps a binary allow/deny decision to an ACP permission response.
+/// Maps an approval decision to an ACP permission response.
 pub(crate) fn permission_response(
     options: &[PermissionOption],
     decision: ApprovalDecision,
@@ -241,6 +241,10 @@ pub(crate) fn permission_response(
         ApprovalDecision::Allow => [
             PermissionOptionKind::AllowOnce,
             PermissionOptionKind::AllowAlways,
+        ],
+        ApprovalDecision::AllowForSession => [
+            PermissionOptionKind::AllowAlways,
+            PermissionOptionKind::AllowOnce,
         ],
         ApprovalDecision::Deny => [
             PermissionOptionKind::RejectOnce,
@@ -743,9 +747,25 @@ mod tests {
             ))
         );
         assert_eq!(
+            permission_response(&options, ApprovalDecision::AllowForSession).outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                PermissionOptionId::new("allow-always")
+            ))
+        );
+        assert_eq!(
             permission_response(&options, ApprovalDecision::Deny).outcome,
             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
                 PermissionOptionId::new("reject-once")
+            ))
+        );
+        let once_only = vec![
+            PermissionOption::new("allow-once", "Allow once", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("reject-once", "Deny once", PermissionOptionKind::RejectOnce),
+        ];
+        assert_eq!(
+            permission_response(&once_only, ApprovalDecision::AllowForSession).outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                PermissionOptionId::new("allow-once")
             ))
         );
         assert_eq!(

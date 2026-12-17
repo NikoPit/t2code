@@ -174,7 +174,7 @@ impl ConversationView {
         let approval = conversation
             .approvals
             .front()
-            .map(|request| ApprovalPrompt::new(&request.description, frame.area().width));
+            .map(|request| ApprovalPrompt::new(request, frame.area().width));
         let request = conversation.elicitations.front();
         let frame_width = frame.area().width;
         let state = self.sync_elicitation(request);
@@ -1345,6 +1345,7 @@ mod tests {
         ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval".to_owned(),
             description: "cargo test".to_owned(),
+            allow_for_session: false,
         })));
 
         for event in [
@@ -1892,18 +1893,25 @@ mod tests {
             ));
         }
 
-        for (id, answer, decision) in [
-            ("allow", 'y', ApprovalDecision::Allow),
-            ("deny", 'n', ApprovalDecision::Deny),
+        for (id, allow_for_session, answer, decision) in [
+            ("allow", false, 'y', ApprovalDecision::Allow),
+            ("deny", false, 'n', ApprovalDecision::Deny),
+            ("always", true, 'a', ApprovalDecision::AllowForSession),
         ] {
             ui.conversation.history_scroll = 5;
             ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: id.to_owned(),
                 description: "cargo test".to_owned(),
+                allow_for_session,
             })));
             assert_eq!(ui.conversation.history_scroll, 5);
             dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+            if !allow_for_session {
+                dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+                dispatch(&mut ui, key(KeyCode::Char('A')), &harness).await;
+                assert!(commands.try_recv().is_err());
+            }
             dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
             dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
             assert_eq!(ui.conversation.history_scroll, 5);
@@ -1923,11 +1931,7 @@ mod tests {
                 panic!("expected Approval command");
             };
             assert_eq!(response.id, id);
-            assert!(matches!(
-                (response.decision, decision),
-                (ApprovalDecision::Allow, ApprovalDecision::Allow)
-                    | (ApprovalDecision::Deny, ApprovalDecision::Deny)
-            ));
+            assert_eq!(response.decision, decision);
             let session = ui
                 .app
                 .conversation()
@@ -2306,6 +2310,7 @@ mod tests {
             RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-1".to_owned(),
                 description: "$ cargo test".to_owned(),
+                allow_for_session: false,
             }),
         );
         for (width, height) in [(1, 1), (20, 8), (100, 28)] {
@@ -2323,6 +2328,7 @@ mod tests {
                 assert!(!text.contains("Approval requested:"));
                 assert!(text.contains("Allow this action?"));
                 assert!(text.contains("allow y · deny n"));
+                assert!(!text.contains("always a"));
                 assert!(!text.contains("Waiting for approval"));
                 assert!(!text.contains('┌'));
                 assert!(!text.contains("Allow once?"));
@@ -2354,6 +2360,48 @@ mod tests {
                     assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn renders_always_action_when_approval_supports_session_scope() {
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-1".to_owned(),
+                description: "$ cargo test".to_owned(),
+                allow_for_session: true,
+            }),
+        );
+        let (width, height) = (100, 28);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let actions_y = (0..height)
+            .find(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, *y)].symbol())
+                    .collect::<String>()
+                    .contains("allow y · always a · deny n")
+            })
+            .expect("session-scoped approval choices are visible");
+        // "  allow y · always a · deny n"
+        //  01234567890123456789012345678
+        for (x, color, bold) in [
+            (2, Color::Gray, false),
+            (8, Color::Gray, true),
+            (10, Color::DarkGray, false),
+            (12, Color::Gray, false),
+            (19, Color::Gray, true),
+            (21, Color::DarkGray, false),
+            (23, Color::Gray, false),
+            (28, Color::Gray, true),
+        ] {
+            let style = buffer[(x, actions_y)].style();
+            assert_eq!(style.fg, Some(color));
+            assert_eq!(style.add_modifier.contains(Modifier::BOLD), bold);
+            assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
         }
     }
 
@@ -2404,6 +2452,7 @@ mod tests {
                 id: "approval-1".to_owned(),
                 description: "$ cargo test --workspace\n\nDownload dependencies with network access before running the full test suite.\nRequested write access: /tmp/t2code-tests"
                     .to_owned(),
+                allow_for_session: false,
             }),
         );
         for height in [8, 28] {
