@@ -7,6 +7,7 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Mistral Vibe",
         default_command: "vibe-acp",
         default_args: [],
+        permission_modes: None,
     }
 }
 

@@ -52,8 +52,9 @@ use connection::{
 };
 use error::{is_fatal_session_error, is_not_found};
 use models::{
-    active_thread_model_info, apply_model_settings, apply_session_config_overrides,
-    catalog_from_config_options, meta_model_info, model_display_names,
+    active_thread_model_info, apply_model_settings, apply_permission_mode,
+    apply_session_config_overrides, catalog_from_config_options, meta_model_info,
+    model_display_names,
 };
 use transcript::UpdateReducer;
 
@@ -139,12 +140,34 @@ pub struct ElicitationOptions {
     pub custom_answers: BTreeMap<String, ElicitationCustomAnswer>,
 }
 
+/// Maps `t2code` [`PermissionMode`] values to an ACP adapter's session config option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionModeConfig {
+    pub config_id: &'static str,
+    pub read_only: Option<&'static str>,
+    pub auto: Option<&'static str>,
+    pub full_access: Option<&'static str>,
+}
+
+impl PermissionModeConfig {
+    /// Returns the adapter's config option value for `mode`, if supported.
+    #[must_use]
+    pub fn value_for(&self, mode: PermissionMode) -> Option<&'static str> {
+        match mode {
+            PermissionMode::ReadOnly => self.read_only,
+            PermissionMode::Auto => self.auto,
+            PermissionMode::FullAccess => self.full_access,
+        }
+    }
+}
+
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
 #[derive(Clone)]
 pub struct AcpHarness {
     id: &'static str,
     display_name: &'static str,
     config: AcpAgentConfig,
+    permission_modes: Option<PermissionModeConfig>,
     session_configs: Vec<(String, String)>,
     hidden_tool_call_id_prefixes: Vec<String>,
     elicitation_hooks: Option<ElicitationHooks>,
@@ -162,6 +185,7 @@ impl fmt::Debug for AcpHarness {
             .field("id", &self.id)
             .field("display_name", &self.display_name)
             .field("config", &self.config)
+            .field("permission_modes", &self.permission_modes)
             .field("session_configs", &self.session_configs)
             .field(
                 "hidden_tool_call_id_prefixes",
@@ -186,6 +210,7 @@ impl AcpHarness {
             id: "acp",
             display_name: "ACP",
             config,
+            permission_modes: None,
             session_configs: Vec::new(),
             hidden_tool_call_id_prefixes: Vec::new(),
             elicitation_hooks: None,
@@ -196,6 +221,13 @@ impl AcpHarness {
             #[cfg(test)]
             test_transport: None,
         }
+    }
+
+    /// Configures how [`PermissionMode`] values map to an ACP session config option.
+    #[must_use]
+    pub fn with_permission_modes(mut self, permission_modes: Option<PermissionModeConfig>) -> Self {
+        self.permission_modes = permission_modes;
+        self
     }
 
     /// Registers elicitation extensions for this harness's adapter.
@@ -625,11 +657,12 @@ impl Harness for AcpHarness {
         &self,
         working_dir: &Path,
         settings: &ModelSettings,
-        _permission_mode: PermissionMode,
+        permission_mode: PermissionMode,
     ) -> Result<HarnessThread> {
         let original_working_dir = working_dir.to_path_buf();
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
         let settings = settings.clone();
+        let permission_modes = self.permission_modes;
         let session_configs = self.session_configs.clone();
         let harness_id = self.id;
         let display_name = self.display_name;
@@ -651,6 +684,14 @@ impl Harness for AcpHarness {
                 &session_id,
                 response.config_options.unwrap_or_default(),
                 &settings,
+            )
+            .await?;
+            let config_options = apply_permission_mode(
+                &connection,
+                &session_id,
+                config_options,
+                permission_modes,
+                permission_mode,
             )
             .await?;
             let config_options = apply_session_config_overrides(
@@ -852,6 +893,7 @@ impl Harness for AcpHarness {
         let context = run::SessionContext {
             display_name: self.display_name,
             client_meta: self.client_meta.clone(),
+            permission_modes: self.permission_modes,
             session_configs: self.session_configs.clone(),
             elicitation_hooks: self.elicitation_hooks,
             pending_first_turn: Arc::clone(&self.pending_first_turn),
@@ -903,7 +945,7 @@ mod tests {
         HarnessError, PromptInput, RunEvent, RunOutcome, ThreadMessageContent,
     };
 
-    fn sample_config_options(model: &str, effort: &str) -> Vec<SessionConfigOption> {
+    fn sample_config_options(model: &str, effort: &str, mode: &str) -> Vec<SessionConfigOption> {
         vec![
             SessionConfigOption::select(
                 "model",
@@ -928,10 +970,11 @@ mod tests {
             SessionConfigOption::select(
                 "mode",
                 "Mode",
-                "agent".to_owned(),
+                mode.to_owned(),
                 vec![
                     SessionConfigSelectOption::new("agent", "Auto"),
                     SessionConfigSelectOption::new("read-only", "Read-only"),
+                    SessionConfigSelectOption::new("full-access", "Full access"),
                 ],
             )
             .category(SessionConfigOptionCategory::Mode),
@@ -1038,6 +1081,7 @@ mod tests {
         tokio::spawn(async move {
             let current_model = Arc::new(Mutex::new("model-a".to_owned()));
             let current_effort = Arc::new(Mutex::new("low".to_owned()));
+            let current_mode = Arc::new(Mutex::new("agent".to_owned()));
             let cancel_notify = Arc::new(tokio::sync::Notify::new());
 
             let init_state = state.clone();
@@ -1047,17 +1091,21 @@ mod tests {
             let fork_state = state.clone();
             let new_model = Arc::clone(&current_model);
             let new_effort = Arc::clone(&current_effort);
+            let new_mode = Arc::clone(&current_mode);
             let set_state = state.clone();
             let set_model = Arc::clone(&current_model);
             let set_effort = Arc::clone(&current_effort);
+            let set_mode = Arc::clone(&current_mode);
             let archive_state = state.clone();
             let extension_archive_state = state.clone();
             let close_state = state.clone();
             let resume_state = state.clone();
             let resume_model = Arc::clone(&current_model);
             let resume_effort = Arc::clone(&current_effort);
+            let resume_mode = Arc::clone(&current_mode);
             let load_model = Arc::clone(&current_model);
             let load_effort = Arc::clone(&current_effort);
+            let load_mode = Arc::clone(&current_mode);
             let prompt_state = state.clone();
             let steer_state = state.clone();
             let prompt_cancel = Arc::clone(&cancel_notify);
@@ -1160,7 +1208,7 @@ mod tests {
                         let _ = &options_state;
                         responder.respond(
                             SessionOptionsResponse::new()
-                                .config_options(sample_config_options("model-a", "low")),
+                                .config_options(sample_config_options("model-a", "low", "agent")),
                         )
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1174,9 +1222,10 @@ mod tests {
                             .push("sess-new".to_owned());
                         let model = new_model.lock().unwrap().clone();
                         let effort = new_effort.lock().unwrap().clone();
+                        let mode = new_mode.lock().unwrap().clone();
                         responder.respond(
                             NewSessionResponse::new("sess-new")
-                                .config_options(sample_config_options(&model, &effort)),
+                                .config_options(sample_config_options(&model, &effort, &mode)),
                         )
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1206,11 +1255,14 @@ mod tests {
                             *set_model.lock().unwrap() = value;
                         } else if id == "reasoning_effort" {
                             *set_effort.lock().unwrap() = value;
+                        } else if id == "mode" {
+                            *set_mode.lock().unwrap() = value;
                         }
                         let model = set_model.lock().unwrap().clone();
                         let effort = set_effort.lock().unwrap().clone();
+                        let mode = set_mode.lock().unwrap().clone();
                         responder.respond(SetSessionConfigOptionResponse::new(
-                            sample_config_options(&model, &effort),
+                            sample_config_options(&model, &effort, &mode),
                         ))
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1273,9 +1325,10 @@ mod tests {
                             .push(req.session_id.to_string());
                         let model = resume_model.lock().unwrap().clone();
                         let effort = resume_effort.lock().unwrap().clone();
+                        let mode = resume_mode.lock().unwrap().clone();
                         responder.respond(
                             ResumeSessionResponse::new()
-                                .config_options(sample_config_options(&model, &effort)),
+                                .config_options(sample_config_options(&model, &effort, &mode)),
                         )
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1319,9 +1372,10 @@ mod tests {
                         ))?;
                         let model = load_model.lock().unwrap().clone();
                         let effort = load_effort.lock().unwrap().clone();
+                        let mode = load_mode.lock().unwrap().clone();
                         responder.respond(
                             LoadSessionResponse::new()
-                                .config_options(sample_config_options(&model, &effort)),
+                                .config_options(sample_config_options(&model, &effort, &mode)),
                         )
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -2849,44 +2903,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_access_auto_approves_permissions_while_auto_and_read_only_prompt() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = MockAgentState {
-            request_permission: true,
-            ..MockAgentState::full()
+    async fn permission_modes_apply_config_option_and_respect_session_overrides() {
+        let mapping = PermissionModeConfig {
+            config_id: "mode",
+            read_only: Some("read-only"),
+            auto: Some("agent"),
+            full_access: Some("full-access"),
         };
-        let harness = state.harness();
-        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
 
-        session
-            .send_prompt(PromptInput {
-                prompt: "Run with full access".to_owned(),
-                images: Vec::new(),
-                model_settings: ModelSettings::default(),
-                permission_mode: PermissionMode::FullAccess,
-            })
+        // 1. When permission_modes is Some(...), create_thread and send_prompt apply the mapped
+        //    ACP SessionConfigOption for ReadOnly, Auto, and FullAccess.
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState::full();
+        let harness = state.harness().with_permission_modes(Some(mapping));
+
+        harness
+            .create_thread(
+                dir.path(),
+                &ModelSettings::default(),
+                PermissionMode::ReadOnly,
+            )
             .await
             .unwrap();
-        let mut saw_approval = false;
-        let mut outcome = None;
-        while let Some(event) = session.next_event().await {
-            match event {
-                RunEvent::ApprovalRequired(_) => saw_approval = true,
-                RunEvent::Finished(result) => {
-                    outcome = Some(result);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        assert!(!saw_approval);
-        assert_eq!(outcome, Some(RunOutcome::Succeeded));
-        assert!(matches!(
-            state.permission_outcomes.lock().unwrap().as_slice(),
-            [RequestPermissionOutcome::Selected(selected)] if selected.option_id.0.as_ref() == "allow"
-        ));
+        assert_eq!(
+            state.set_config_calls.lock().unwrap().as_slice(),
+            &[("mode".to_owned(), "read-only".to_owned())]
+        );
+        state.set_config_calls.lock().unwrap().clear();
 
-        for mode in [PermissionMode::Auto, PermissionMode::ReadOnly] {
+        let mut session = harness.open_session(dir.path(), "sess-1").await.unwrap();
+        for (mode, expected) in [
+            (PermissionMode::ReadOnly, Some("read-only")),
+            (PermissionMode::Auto, Some("agent")),
+            (PermissionMode::FullAccess, Some("full-access")),
+        ] {
+            state.set_config_calls.lock().unwrap().clear();
             session
                 .send_prompt(PromptInput {
                     prompt: format!("Run with {mode:?}"),
@@ -2896,28 +2947,51 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let mut saw_approval = false;
-            let mut outcome = None;
             while let Some(event) = session.next_event().await {
-                match event {
-                    RunEvent::ApprovalRequired(request) => {
-                        saw_approval = true;
-                        session
-                            .respond(request.id, ApprovalDecision::Allow)
-                            .await
-                            .unwrap();
-                    }
-                    RunEvent::Finished(result) => {
-                        outcome = Some(result);
-                        break;
-                    }
-                    _ => {}
+                if matches!(event, RunEvent::Finished(_)) {
+                    break;
                 }
             }
-            assert!(saw_approval, "expected ApprovalRequired for {mode:?}");
-            assert_eq!(outcome, Some(RunOutcome::Succeeded));
+            let updates = state.set_config_calls.lock().unwrap().clone();
+            if let Some(expected) = expected {
+                assert_eq!(updates, vec![("mode".to_owned(), expected.to_owned())]);
+            }
         }
-
         session.close().await;
+
+        // 2. When permission_modes is None, no mode config option is set.
+        let state_none = MockAgentState::full();
+        let harness_none = state_none.harness().with_permission_modes(None);
+        harness_none
+            .create_thread(
+                dir.path(),
+                &ModelSettings::default(),
+                PermissionMode::FullAccess,
+            )
+            .await
+            .unwrap();
+        assert!(state_none.set_config_calls.lock().unwrap().is_empty());
+
+        // 3. Explicit .session_config(...) overrides still win over permission_modes.
+        let state_override = MockAgentState::full();
+        let harness_override = state_override
+            .harness()
+            .with_permission_modes(Some(mapping))
+            .session_config("mode", "read-only");
+        harness_override
+            .create_thread(
+                dir.path(),
+                &ModelSettings::default(),
+                PermissionMode::FullAccess,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            state_override.set_config_calls.lock().unwrap().as_slice(),
+            &[
+                ("mode".to_owned(), "full-access".to_owned()),
+                ("mode".to_owned(), "read-only".to_owned()),
+            ]
+        );
     }
 }

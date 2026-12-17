@@ -26,15 +26,15 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalDecision, ApprovalRequest, ElicitationAction, ElicitationMode,
-    ElicitationRequest, ElicitationResponse, HarnessError, ModelSettings, PermissionMode,
-    PromptImage, PromptInput, RunEvent, RunOutcome, SessionCommand, SessionHandle, SteerRequest,
+    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationMode, ElicitationRequest,
+    ElicitationResponse, HarnessError, ModelSettings, PromptImage, PromptInput, RunEvent,
+    RunOutcome, SessionCommand, SessionHandle, SteerRequest,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ElicitationHooks, ModelMetadataCache,
+    ElicitationHooks, ModelMetadataCache, PermissionModeConfig,
     activity::{approval_description, permission_response},
     connection::{
         REQUEST_TIMEOUT, SHUTDOWN_TIMEOUT, close_session_if_supported, initialize_connection,
@@ -42,7 +42,7 @@ use crate::{
     },
     elicitation::{from_acp_request, to_acp_response},
     error::{self, is_fatal_session_error, is_not_found},
-    models::{apply_model_settings, apply_session_config_overrides},
+    models::{apply_model_settings, apply_permission_mode, apply_session_config_overrides},
     transcript::UpdateReducer,
 };
 
@@ -50,6 +50,7 @@ pub(crate) struct SessionContext {
     pub(crate) elicitation_hooks: Option<ElicitationHooks>,
     pub(crate) display_name: &'static str,
     pub(crate) client_meta: Option<Meta>,
+    pub(crate) permission_modes: Option<PermissionModeConfig>,
     pub(crate) session_configs: Vec<(String, String)>,
     pub(crate) pending_first_turn: Arc<Mutex<HashSet<String>>>,
     pub(crate) model_cache: Arc<Mutex<ModelMetadataCache>>,
@@ -554,7 +555,6 @@ async fn drive_session(
     }
     let mut next_approval_id = 0_u64;
     let mut pending_approvals = HashMap::<String, PendingApproval>::new();
-    let mut current_permission_mode = PermissionMode::default();
 
     let mut close_done = None;
 
@@ -609,7 +609,6 @@ async fn drive_session(
                         if !forward_permission(
                             permission,
                             responder,
-                            current_permission_mode,
                             &reducer,
                             &mut next_approval_id,
                             &mut pending_approvals,
@@ -628,7 +627,6 @@ async fn drive_session(
         match command {
             Some(SessionCommand::Prompt { input, ack }) => {
                 let _ = ack.send(Ok(()));
-                current_permission_mode = input.permission_mode;
                 let state = run_turn(
                     &connection,
                     &initialize,
@@ -772,6 +770,7 @@ async fn run_turn(
     let applied_options = tokio::select! {
         result = async {
             let options = apply_model_settings(connection, session_id, current_options, &input.model_settings).await?;
+            let options = apply_permission_mode(connection, session_id, options, context.permission_modes, permission_mode).await?;
             apply_session_config_overrides(connection, session_id, options, &context.session_configs).await
         } => match result {
             Ok(options) => options,
@@ -926,7 +925,6 @@ async fn run_turn(
                 if !forward_permission(
                     permission,
                     responder,
-                    permission_mode,
                     reducer,
                     next_approval_id,
                     pending_approvals,
@@ -1049,17 +1047,11 @@ async fn send_steering(
 async fn forward_permission(
     permission: RequestPermissionRequest,
     responder: Responder<RequestPermissionResponse>,
-    permission_mode: PermissionMode,
     reducer: &UpdateReducer,
     next_approval_id: &mut u64,
     pending_approvals: &mut HashMap<String, PendingApproval>,
     events: &mpsc::Sender<RunEvent>,
 ) -> bool {
-    if permission_mode == PermissionMode::FullAccess {
-        let reply = permission_response(&permission.options, ApprovalDecision::Allow);
-        let _ = responder.respond(reply);
-        return true;
-    }
     let description = approval_description(
         &permission,
         reducer.tool_call(&permission.tool_call.tool_call_id),

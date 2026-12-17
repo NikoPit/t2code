@@ -23,6 +23,12 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Codex",
         default_command: "codex-acp",
         default_args: [],
+        permission_modes: Some(t2code_harness_acp::PermissionModeConfig {
+            config_id: "mode",
+            read_only: Some("read-only"),
+            auto: Some("auto"),
+            full_access: Some("full-access"),
+        }),
         hidden_tool_call_id_prefixes: ["guardian_assessment:"],
         elicitation_hooks: t2code_harness_acp::ElicitationHooks {
             request_options: elicitation::request_options,

@@ -13,9 +13,12 @@ use agent_client_protocol::{
 };
 use anyhow::Result;
 use serde_json::Value;
-use t2code_harness::{HarnessModel, ModelCatalog, ModelSettings, ReasoningEffort};
+use t2code_harness::{HarnessModel, ModelCatalog, ModelSettings, PermissionMode, ReasoningEffort};
 
-use crate::connection::{REQUEST_TIMEOUT, send_request_raw};
+use crate::{
+    PermissionModeConfig,
+    connection::{REQUEST_TIMEOUT, send_request_raw},
+};
 
 /// Builds a `ModelCatalog` from ACP session configuration options.
 pub(crate) fn catalog_from_config_options(options: &[SessionConfigOption]) -> ModelCatalog {
@@ -179,6 +182,33 @@ pub(crate) async fn apply_model_settings(
     }
 
     Ok(options)
+}
+
+/// Applies the requested permission mode to an active ACP session when a mapping is configured.
+pub(crate) async fn apply_permission_mode(
+    connection: &ConnectionTo<Agent>,
+    session_id: &SessionId,
+    options: Vec<SessionConfigOption>,
+    permission_modes: Option<PermissionModeConfig>,
+    mode: PermissionMode,
+) -> Result<Vec<SessionConfigOption>> {
+    let Some(mapping) = permission_modes else {
+        return Ok(options);
+    };
+    let Some(desired_value) = mapping.value_for(mode) else {
+        return Ok(options);
+    };
+    let config_id = mapping.config_id;
+    set_select_option(
+        connection,
+        session_id,
+        options,
+        |option| option.id.0.as_ref() == config_id,
+        desired_value,
+        true,
+        || format!("ACP session option '{config_id}' update timed out"),
+    )
+    .await
 }
 
 /// Applies static session config overrides configured on `AcpHarness`.

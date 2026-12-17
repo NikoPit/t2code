@@ -7,6 +7,7 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "dsh",
         default_command: "dsh",
         default_args: ["acp"],
+        permission_modes: None,
     }
 }
 
