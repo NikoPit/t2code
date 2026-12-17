@@ -818,6 +818,7 @@ impl Harness for AcpHarness {
                         messages,
                         context_usage: reducer.context_usage,
                         title: reducer.title,
+                        active_turn: false,
                     })
                 }
                 .await;

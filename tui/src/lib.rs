@@ -27,17 +27,23 @@ use crossterm::{
     },
     execute,
 };
-use futures_util::{Stream, StreamExt, future::join_all};
+use futures_util::{
+    Stream, StreamExt,
+    future::{join_all, poll_fn},
+};
 use ratatui::{DefaultTerminal, Terminal, backend::Backend};
 use ratatui_image::picker::{Picker, ProtocolType};
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, MissedTickBehavior},
+};
 
 use conversation::{
     ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
 };
 use mode::Mode;
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
-use t2code_harness::{HarnessId, HarnessSet, RunEvent};
+use t2code_harness::{Harness, HarnessEvent, HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
 
 const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -643,6 +649,7 @@ enum RuntimeInput {
     ModelsLoaded(Vec<HarnessCatalogResult>),
     ThreadActionFinished(threads::actions::ThreadActionOutcome),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
+    HarnessEvent(Option<HarnessEvent>),
     AnimationTick,
     QuitConfirmationExpired,
     ToastExpired,
@@ -721,6 +728,11 @@ where
         .then(|| Box::pin(load_threads(ui.app.working_dir().to_path_buf(), harnesses)));
     let mut initial_thread_load_pending = load_initial_threads;
     let mut model_load = None;
+    let mut harness_events = harnesses
+        .harnesses()
+        .into_iter()
+        .filter_map(Harness::subscribe)
+        .collect::<Vec<_>>();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -766,6 +778,9 @@ where
             outcome = async { pending_action.as_mut().expect("thread action is pending").await },
                 if pending_action.is_some() => RuntimeInput::ThreadActionFinished(outcome),
             event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
+            event = next_harness_event(&mut harness_events), if !harness_events.is_empty() => {
+                RuntimeInput::HarnessEvent(event)
+            }
             _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
         };
 
@@ -787,6 +802,12 @@ where
             }
             RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
             RuntimeInput::RunUpdate(None) => {}
+            RuntimeInput::HarnessEvent(Some(event)) => {
+                let selected = ui.selected_thread().cloned();
+                ui.app.apply_harness_event(event);
+                ui.restore_thread_selection(selected.as_ref());
+            }
+            RuntimeInput::HarnessEvent(None) => {}
             RuntimeInput::QuitConfirmationExpired => ui.quit_deadline = None,
             RuntimeInput::ToastExpired => ui.toasts.prune_expired(Instant::now()),
             RuntimeInput::AnimationTick => {
@@ -821,6 +842,39 @@ where
         }
     }
     Ok(())
+}
+
+async fn next_harness_event(
+    receivers: &mut Vec<mpsc::Receiver<HarnessEvent>>,
+) -> Option<HarnessEvent> {
+    loop {
+        if receivers.is_empty() {
+            return None;
+        }
+        let mut closed = None;
+        let event = poll_fn(|context| {
+            for (index, receiver) in receivers.iter_mut().enumerate() {
+                match receiver.poll_recv(context) {
+                    std::task::Poll::Ready(Some(event)) => {
+                        return std::task::Poll::Ready(Some(event));
+                    }
+                    std::task::Poll::Ready(None) => {
+                        closed = Some(index);
+                        return std::task::Poll::Ready(None);
+                    }
+                    std::task::Poll::Pending => {}
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        if let Some(event) = event {
+            return Some(event);
+        }
+        if let Some(index) = closed {
+            receivers.swap_remove(index);
+        }
+    }
 }
 
 async fn load_threads(
@@ -1714,6 +1768,85 @@ mod tests {
             render_rows(&mut ui)
                 .iter()
                 .any(|row| row.contains("Next reply"))
+        );
+    }
+
+    #[tokio::test]
+    async fn tui_open_thread_action_attaches_active_turn() {
+        let harness = TestHarness {
+            loaded_thread_active_turn: true,
+            ..Default::default()
+        };
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.run_thread_action(threads::ThreadAction::Open(test_thread()), &harness)
+            .await;
+
+        assert_eq!(ui.screen, Screen::Conversation);
+        let session = ui
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open");
+        assert!(session.has_active_turn());
+        assert_eq!(session.status, Some(t2code_harness::AgentStatus::Working));
+    }
+
+    #[tokio::test]
+    async fn event_loop_forwards_harness_subscription_events() {
+        use futures_util::stream;
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::sync::Mutex;
+
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let mut pushed = test_thread();
+        pushed.id = "pushed-1".to_owned();
+        pushed.name = Some("Server pushed".to_owned());
+        event_tx
+            .send(HarnessEvent::ThreadUpdated(pushed.clone()))
+            .await
+            .unwrap();
+        drop(event_tx);
+
+        let harness = TestHarness {
+            event_rx: Mutex::new(Some(event_rx)),
+            ..Default::default()
+        };
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let quit_key = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        // Yield once so the harness event is processed before quitting.
+        let inputs = stream::unfold(0u8, move |step| {
+            let quit_key = quit_key.clone();
+            async move {
+                match step {
+                    0 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Some((Ok(quit_key), 1))
+                    }
+                    _ => None,
+                }
+            }
+        });
+        let mut inputs = Box::pin(inputs);
+
+        run_event_loop(&mut ui, &mut terminal, &harness, &mut inputs, false, None)
+            .await
+            .unwrap();
+
+        assert!(
+            ui.app
+                .threads()
+                .items()
+                .iter()
+                .any(|item| item.id == "pushed-1" && item.title() == "Server pushed")
         );
     }
 }

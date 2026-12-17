@@ -1,9 +1,42 @@
-use std::{cmp::Reverse, collections::HashSet, future::Future, path::PathBuf, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::HashSet,
+    future::Future,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::conversation::ThreadSession;
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
-use t2code_harness::{HarnessError, HarnessId, HarnessSet, HarnessThread};
+use t2code_harness::{
+    HarnessError, HarnessEvent, HarnessId, HarnessSet, HarnessThread, LoadedThread, SessionHandle,
+};
+
+/// Result of loading a thread and, when a turn is already running, attaching its session.
+pub struct OpenedThread {
+    pub loaded: LoadedThread,
+    pub active_session: Option<SessionHandle>,
+}
+
+/// Loads a thread's history and immediately opens a session when the backend reports an active turn.
+pub async fn load_thread_for_open(
+    working_dir: &Path,
+    thread: &HarnessThread,
+    harnesses: &(impl HarnessSet + ?Sized),
+) -> Result<OpenedThread> {
+    let harness = harnesses.resolve_harness(Some(&thread.harness_id))?;
+    let loaded = harness.load_thread(working_dir, &thread.id).await?;
+    let active_session = if loaded.active_turn {
+        Some(harness.open_session(working_dir, &thread.id).await?)
+    } else {
+        None
+    };
+    Ok(OpenedThread {
+        loaded,
+        active_session,
+    })
+}
 
 /// Result of listing threads for a single harness.
 pub struct HarnessThreadListResult {
@@ -375,15 +408,73 @@ impl crate::App {
     pub fn apply_thread_open_result(
         &mut self,
         thread: HarnessThread,
-        result: Result<t2code_harness::LoadedThread>,
+        result: Result<OpenedThread>,
     ) -> Result<()> {
         self.threads.active_operation = None;
         match result {
-            Ok(loaded_thread) => {
-                self.open_loaded_thread(thread, loaded_thread);
+            Ok(opened) => {
+                self.open_loaded_thread(thread, opened.loaded);
+                if let Some(handle) = opened.active_session
+                    && let Some(session) = self.conversation.focused_session_mut()
+                    && !session.has_active_turn()
+                {
+                    session.attach_active_turn(handle);
+                }
                 Ok(())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Applies a server-pushed harness event to the thread list and any matching open session.
+    pub fn apply_harness_event(&mut self, event: HarnessEvent) {
+        match event {
+            HarnessEvent::ThreadUpdated(mut thread) => {
+                for (_, session) in self.conversation.sessions_mut() {
+                    let Some(current) = &session.current_thread else {
+                        continue;
+                    };
+                    if !session.matches_thread(&thread) || current.id != thread.id {
+                        continue;
+                    }
+                    thread.updated_at = thread.updated_at.max(current.updated_at);
+                    if thread.preview.trim().is_empty() {
+                        thread.preview.clone_from(&current.preview);
+                    }
+                    if thread.model == "unknown" && current.model != "unknown" {
+                        thread.model.clone_from(&current.model);
+                    }
+                    if thread.reasoning_effort == "default" && current.reasoning_effort != "default"
+                    {
+                        thread
+                            .reasoning_effort
+                            .clone_from(&current.reasoning_effort);
+                    }
+                    session.current_thread = Some(thread.clone());
+                    session.pending_listing = false;
+                }
+                if let Some(existing) = self
+                    .threads
+                    .items
+                    .iter_mut()
+                    .find(|item| item.same_thread(&thread))
+                {
+                    *existing = thread;
+                } else {
+                    self.threads.items.insert(0, thread);
+                }
+                self.threads
+                    .items
+                    .sort_by_key(|item| Reverse(item.updated_at));
+            }
+            HarnessEvent::ThreadRemoved {
+                harness_id,
+                thread_id,
+            } => {
+                self.threads
+                    .items
+                    .retain(|item| !(item.harness_id == harness_id && item.id == thread_id));
+            }
         }
     }
 
@@ -467,10 +558,7 @@ impl crate::App {
             return Ok(());
         }
         let working_dir = thread.working_dir.as_deref().unwrap_or(&self.working_dir);
-        let result = match harnesses.resolve_harness(Some(&thread.harness_id)) {
-            Ok(harness) => harness.load_thread(working_dir, &thread.id).await,
-            Err(error) => Err(error),
-        };
+        let result = load_thread_for_open(working_dir, &thread, harnesses).await;
         self.apply_thread_open_result(thread, result)
     }
 
@@ -1030,8 +1118,7 @@ mod tests {
                         images: Vec::new(),
                     },
                 }],
-                context_usage: None,
-                title: None,
+                ..Default::default()
             },
         );
 
@@ -1414,5 +1501,119 @@ mod tests {
         assert_eq!(app.threads.items[1].id, "old");
         app.apply_thread_refresh_results(listing());
         assert_eq!(app.threads.items[0].id, "old");
+    }
+
+    #[tokio::test]
+    async fn opening_a_thread_with_active_turn_attaches_session_and_receives_live_events() {
+        use crate::conversation::SessionState;
+        use t2code_harness::{AgentStatus, RunEvent, RunOutcome};
+
+        let harness = TestHarness {
+            loaded_thread_active_turn: true,
+            ..Default::default()
+        };
+        let working_dir = PathBuf::from("workspace/active");
+        let mut target = test_thread();
+        target.working_dir = Some(working_dir.clone());
+
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        app.open_thread(target.clone(), &harness).await.unwrap();
+
+        assert_eq!(
+            &*harness.opened_sessions.lock().unwrap(),
+            &[(working_dir, target.id.clone())]
+        );
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(matches!(session.session, SessionState::InTurn(_)));
+        assert_eq!(session.status, Some(AgentStatus::Working));
+
+        let tx = harness
+            .session_event_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("session event sender");
+        tx.send(RunEvent::AssistantTextDelta {
+            item_id: "live-1".into(),
+            delta: "Streaming response".to_owned(),
+        })
+        .await
+        .unwrap();
+        tx.send(RunEvent::Finished(RunOutcome::Succeeded))
+            .await
+            .unwrap();
+
+        let first = app.next_run_event().await.expect("live delta event");
+        app.apply_session_run_update(first.session_id, first.event);
+        let second = app.next_run_event().await.expect("finished event");
+        app.apply_session_run_update(second.session_id, second.event);
+
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(!session.has_active_turn());
+        assert!(session.session.is_connected());
+        assert_eq!(
+            session.transcript.last().unwrap().primary_text(),
+            "Streaming response"
+        );
+    }
+
+    #[test]
+    fn apply_harness_event_upserts_and_removes_threads() {
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        let dated = |id, name: &str, seconds| HarnessThread {
+            updated_at: Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds)),
+            name: Some(name.to_owned()),
+            ..thread(id, "workspace")
+        };
+
+        let existing = dated("thread-1", "Original", 10);
+        app.apply_thread_refresh_results(test_refresh_result(Ok(vec![existing.clone()])));
+        app.open_loaded_thread(existing, LoadedThread::default());
+
+        // Insert a newer thread.
+        app.apply_harness_event(HarnessEvent::ThreadUpdated(dated("thread-2", "Newer", 20)));
+        assert_eq!(
+            app.threads
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["thread-2", "thread-1"]
+        );
+
+        // Update the existing thread with a newer timestamp and title; sort order and open session
+        // metadata should both update.
+        app.apply_harness_event(HarnessEvent::ThreadUpdated(dated(
+            "thread-1", "Renamed", 30,
+        )));
+        assert_eq!(
+            app.threads
+                .items
+                .iter()
+                .map(|item| (item.id.as_str(), item.title()))
+                .collect::<Vec<_>>(),
+            [("thread-1", "Renamed"), ("thread-2", "Newer")]
+        );
+        assert_eq!(
+            app.conversation
+                .focused_session()
+                .and_then(|session| session.current_thread.as_ref())
+                .map(HarnessThread::title),
+            Some("Renamed")
+        );
+
+        // Remove thread-2.
+        app.apply_harness_event(HarnessEvent::ThreadRemoved {
+            harness_id: HarnessId::from("test"),
+            thread_id: "thread-2".to_owned(),
+        });
+        assert_eq!(
+            app.threads
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["thread-1"]
+        );
     }
 }

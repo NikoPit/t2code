@@ -81,6 +81,9 @@ pub struct LoadedThread {
     pub context_usage: Option<ContextUsage>,
     /// Title the harness reported while loading history, when it reported one.
     pub title: Option<String>,
+    /// When `true`, the backend reports a turn is already running on this thread and the app
+    /// should immediately attach a session.
+    pub active_turn: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -517,6 +520,18 @@ impl Drop for SessionHandle {
     }
 }
 
+/// Global server-pushed notification emitted by a harness backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessEvent {
+    /// A thread was created or updated on the backend.
+    ThreadUpdated(HarnessThread),
+    /// A thread was removed or archived on the backend.
+    ThreadRemoved {
+        harness_id: HarnessId,
+        thread_id: String,
+    },
+}
+
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn id(&self) -> &'static str;
@@ -546,6 +561,11 @@ pub trait Harness: Send + Sync {
 
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
+
+    /// Subscribes to global server-pushed thread events, when supported by the backend.
+    fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {
+        None
+    }
 }
 
 /// Ordered collection of harnesses available to the application.
