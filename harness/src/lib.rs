@@ -554,6 +554,11 @@ pub enum HarnessEvent {
     },
 }
 
+/// A harness backend: lists and mutates threads, and opens the session
+/// handles that drive turns.
+///
+/// Methods return `anyhow::Result`; see [`HarnessError`] for the contract on
+/// when a failure travels as a structured variant and when as anyhow context.
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn id(&self) -> &'static str;
