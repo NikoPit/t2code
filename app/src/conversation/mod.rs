@@ -556,11 +556,9 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = SessionState::InTurn(SessionHandle::new(
-                receiver,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
+            session.session = SessionState::InTurn(
+                SessionHandle::new(receiver, cmd_tx, CancellationToken::new()).with_steering(true),
+            );
         }
         app.apply_run_event(RunEvent::Status(AgentStatus::Working));
         let image = PromptImage {
@@ -666,11 +664,9 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = SessionState::InTurn(SessionHandle::new(
-                receiver,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
+            session.session = SessionState::InTurn(
+                SessionHandle::new(receiver, cmd_tx, CancellationToken::new()).with_steering(true),
+            );
         }
         let backend = tokio::spawn(async move {
             let Some(SessionCommand::Steer(request)) = commands.recv().await else {
