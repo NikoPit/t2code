@@ -175,7 +175,7 @@ impl ThreadSession {
         self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
-        self.sync_background_status();
+        self.status = None;
     }
 
     pub(crate) async fn close_session(&mut self) {
@@ -185,7 +185,7 @@ impl ThreadSession {
         self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
-        self.sync_background_status();
+        self.status = None;
     }
 
     pub(crate) fn matches_thread(&self, thread: &HarnessThread) -> bool {
@@ -562,6 +562,7 @@ impl ThreadSession {
                 return Ok(PromptSubmission::Sent { entry_id });
             }
             self.session_closed();
+            self.status = Some(AgentStatus::Starting);
         }
 
         let start_result = match harness.open_session(&working_dir, &thread_id).await {
