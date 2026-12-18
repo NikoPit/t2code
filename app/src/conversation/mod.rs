@@ -143,7 +143,7 @@ impl Conversation {
         if self.focus_thread(&thread) {
             if self
                 .focused_session()
-                .is_some_and(ThreadSession::has_active_turn)
+                .is_some_and(|session| session.session.is_connected() || session.is_running())
             {
                 return;
             }
@@ -2066,5 +2066,123 @@ mod tests {
             assert!(session.elicitations.is_empty());
             assert_eq!(session.status, None);
         }
+    }
+
+    #[test]
+    fn opening_connected_idle_session_preserves_handle_and_background_activity() {
+        let thread_a = test_thread();
+        let thread_b = HarnessThread {
+            id: "thread-2".to_owned(),
+            ..test_thread()
+        };
+        let mut conversation = Conversation::new(PermissionMode::Auto);
+        conversation.open(thread_a.clone(), LoadedThread::default());
+        let session_a_id = conversation.focused_id().unwrap();
+
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        {
+            let session = conversation.focused_session_mut().unwrap();
+            session.session = SessionState::InTurn(SessionHandle::new(
+                event_rx,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+            session.apply_run_event(RunEvent::Activity {
+                item_id: "tool-1".into(),
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Running),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: None,
+                        exit_code: None,
+                    },
+                },
+            });
+            session.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        }
+
+        conversation.open(thread_b, LoadedThread::default());
+        assert_ne!(conversation.focused_id(), Some(session_a_id));
+
+        let stale_reload = LoadedThread {
+            messages: vec![ThreadMessage {
+                id: "saved-1".into(),
+                content: ThreadMessageContent::Assistant {
+                    text: "Stale saved reply".to_owned(),
+                },
+            }],
+            ..Default::default()
+        };
+        conversation.open(thread_a.clone(), stale_reload.clone());
+
+        assert_eq!(conversation.focused_id(), Some(session_a_id));
+        let session = conversation.focused_session().unwrap();
+        assert!(matches!(session.session, SessionState::Idle(_)));
+        assert!(!event_tx.is_closed());
+        assert!(session.is_running());
+        assert!(conversation.thread_is_running(&thread_a));
+        assert_eq!(session.status, Some(AgentStatus::RunningInBackground));
+        assert_eq!(session.transcript.len(), 1);
+        assert_eq!(session.transcript[0].id.as_str(), "tool-1");
+
+        // Complete the background activity so the session is Idle and not running, then reopen.
+        conversation
+            .focused_session_mut()
+            .unwrap()
+            .apply_run_event(RunEvent::Activity {
+                item_id: "tool-1".into(),
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Completed),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: Some("ok".to_owned()),
+                        exit_code: Some(0),
+                    },
+                },
+            });
+        assert!(!conversation.thread_is_running(&thread_a));
+
+        conversation.open(thread_a, stale_reload);
+        let session = conversation.focused_session().unwrap();
+        assert!(matches!(session.session, SessionState::Idle(_)));
+        assert!(!event_tx.is_closed());
+        assert_eq!(session.transcript.len(), 1);
+        assert_eq!(session.transcript[0].id.as_str(), "tool-1");
+    }
+
+    #[test]
+    fn opening_disconnected_session_reloads_transcript() {
+        let thread_a = test_thread();
+        let thread_b = HarnessThread {
+            id: "thread-2".to_owned(),
+            ..test_thread()
+        };
+        let mut conversation = Conversation::new(PermissionMode::Auto);
+        conversation.open(thread_a.clone(), LoadedThread::default());
+        let session_a_id = conversation.focused_id().unwrap();
+        conversation.open(thread_b, LoadedThread::default());
+
+        conversation.open(
+            thread_a,
+            LoadedThread {
+                messages: vec![ThreadMessage {
+                    id: "reloaded-1".into(),
+                    content: ThreadMessageContent::Assistant {
+                        text: "Reloaded reply".to_owned(),
+                    },
+                }],
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(conversation.focused_id(), Some(session_a_id));
+        let session = conversation.focused_session().unwrap();
+        assert!(!session.session.is_connected());
+        assert_eq!(session.transcript.len(), 1);
+        assert_eq!(session.transcript[0].id.as_str(), "reloaded-1");
+        assert_eq!(session.transcript[0].primary_text(), "Reloaded reply");
     }
 }
