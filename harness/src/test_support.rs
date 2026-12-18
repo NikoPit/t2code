@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -14,7 +14,7 @@ use super::{
 
 #[derive(Default)]
 pub struct TestHarness {
-    pub harness_id: Option<&'static str>,
+    pub harness_id: Option<HarnessId>,
     pub harness_display_name: Option<&'static str>,
     pub started_threads: Arc<Mutex<Vec<String>>>,
     pub started_prompts: Arc<Mutex<Vec<String>>>,
@@ -41,9 +41,9 @@ pub struct TestHarness {
 
 impl TestHarness {
     #[must_use]
-    pub fn with_identity(id: &'static str, display_name: &'static str) -> Self {
+    pub fn with_identity(id: impl Into<HarnessId>, display_name: &'static str) -> Self {
         Self {
-            harness_id: Some(id),
+            harness_id: Some(id.into()),
             harness_display_name: Some(display_name),
             ..Self::default()
         }
@@ -65,11 +65,14 @@ pub fn test_thread() -> HarnessThread {
 
 #[async_trait]
 impl Harness for TestHarness {
-    fn id(&self) -> &'static str {
-        self.harness_id.unwrap_or("test")
+    fn id(&self) -> &HarnessId {
+        self.harness_id.as_ref().unwrap_or_else(|| {
+            static DEFAULT_ID: OnceLock<HarnessId> = OnceLock::new();
+            DEFAULT_ID.get_or_init(|| HarnessId::from("test"))
+        })
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         self.harness_display_name.unwrap_or("Test")
     }
 
@@ -79,7 +82,7 @@ impl Harness for TestHarness {
         }
         let archived = self.archived_threads.lock().unwrap();
         let default_thread = || HarnessThread {
-            harness_id: HarnessId::from(self.id()),
+            harness_id: self.id().clone(),
             ..test_thread()
         };
         Ok(self
@@ -89,7 +92,7 @@ impl Harness for TestHarness {
             .into_iter()
             .map(|mut thread| {
                 if thread.harness_id.is_empty() {
-                    thread.harness_id = HarnessId::from(self.id());
+                    thread.harness_id = self.id().clone();
                 }
                 thread
             })
@@ -141,11 +144,11 @@ impl Harness for TestHarness {
             .created_thread
             .clone()
             .unwrap_or_else(|| HarnessThread {
-                harness_id: HarnessId::from(self.id()),
+                harness_id: self.id().clone(),
                 ..test_thread()
             });
         if thread.harness_id.is_empty() {
-            thread.harness_id = HarnessId::from(self.id());
+            thread.harness_id = self.id().clone();
         }
         Ok(thread)
     }

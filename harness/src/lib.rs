@@ -556,10 +556,10 @@ pub enum HarnessEvent {
 
 #[async_trait]
 pub trait Harness: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &HarnessId;
 
-    fn display_name(&self) -> &'static str {
-        self.id()
+    fn display_name(&self) -> &str {
+        self.id().as_str()
     }
 
     /// Returns whether the harness backend is installed and available on this machine.
@@ -653,7 +653,7 @@ pub trait HarnessSet: Send + Sync {
     fn harness(&self, id: &HarnessId) -> Option<&dyn Harness> {
         self.harnesses()
             .into_iter()
-            .find(|harness| harness.id() == id.as_str())
+            .find(|harness| harness.id() == id)
     }
 
     /// Returns the first registered harness, or `None` if no harnesses are configured.
@@ -695,14 +695,14 @@ mod tests {
     use super::*;
 
     struct StubHarness {
-        id: &'static str,
+        id: HarnessId,
         installed: bool,
     }
 
     #[async_trait]
     impl Harness for StubHarness {
-        fn id(&self) -> &'static str {
-            self.id
+        fn id(&self) -> &HarnessId {
+            &self.id
         }
 
         fn is_installed(&self) -> bool {
@@ -752,15 +752,15 @@ mod tests {
     fn with_if_installed_keeps_only_installed_harnesses_in_order() {
         let registry = HarnessRegistry::default()
             .with_if_installed(StubHarness {
-                id: "missing",
+                id: HarnessId::from("missing"),
                 installed: false,
             })
             .with_if_installed(StubHarness {
-                id: "first",
+                id: HarnessId::from("first"),
                 installed: true,
             })
             .with_if_installed(StubHarness {
-                id: "second",
+                id: HarnessId::from("second"),
                 installed: true,
             });
 
@@ -770,7 +770,12 @@ mod tests {
             .map(Harness::id)
             .collect::<Vec<_>>();
         assert_eq!(ids, ["first", "second"]);
-        assert_eq!(registry.default_harness().map(Harness::id), Some("first"));
+        assert_eq!(
+            registry
+                .default_harness()
+                .map(|harness| harness.id().as_str()),
+            Some("first")
+        );
     }
 
     #[test]
