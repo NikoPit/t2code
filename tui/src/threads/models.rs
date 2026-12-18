@@ -536,15 +536,15 @@ impl ModelPickerView {
             }
             return;
         }
-        if code == KeyCode::Char('/') {
-            self.search_mut().active = true;
-            return;
-        }
         if (self.error.is_some() || !self.harness_errors.is_empty()) && code == KeyCode::Char('r') {
             self.request_refresh();
             return;
         }
-        if self.loading || self.models.is_empty() {
+        if self.loading || self.error.is_some() || self.models.is_empty() {
+            return;
+        }
+        if code == KeyCode::Char('/') {
+            self.search_mut().active = true;
             return;
         }
         if code == KeyCode::Enter {
@@ -1493,6 +1493,66 @@ mod tests {
             &mut ui.app,
         );
         assert!(render(&mut ui, 100, 14).contains("Test model low [m]"));
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_ignores_navigation_and_selection_keys_while_preserving_retry_and_escape()
+     {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        let previous = ui.app.new_thread_settings().clone();
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Models { selected: Some(0) })
+        ));
+
+        ui.threads.models.request_refresh();
+        ui.threads.models.refresh_requested = false;
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: Err(anyhow::anyhow!("catalog unavailable")),
+            }],
+            &mut ui.app,
+        );
+        assert!(ui.threads.models.error.is_some());
+        assert!(!ui.threads.models.models.is_empty());
+        assert!(render(&mut ui, 100, 14).contains("catalog unavailable"));
+
+        for code in [
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Char('1'),
+            KeyCode::Char('2'),
+            KeyCode::Char('/'),
+            KeyCode::Enter,
+        ] {
+            dispatch(&mut ui, key(code), &harness).await;
+            assert!(ui.threads.models.is_open());
+            assert!(!ui.threads.models.search().active);
+            assert!(matches!(
+                ui.threads.models.stage,
+                Some(Stage::Models { selected: Some(0) })
+            ));
+            assert_eq!(*ui.app.new_thread_settings(), previous);
+        }
+
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(!ui.threads.models.is_open());
+
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        assert!(ui.threads.models.error.is_some());
+        dispatch(&mut ui, key(KeyCode::Char('r')), &harness).await;
+        assert!(ui.threads.models.loading);
+        assert!(ui.threads.models.refresh_requested);
+        assert!(ui.threads.models.error.is_none());
+
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        assert!(!ui.threads.models.is_open());
     }
 
     #[tokio::test]
