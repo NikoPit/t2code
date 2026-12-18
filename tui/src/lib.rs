@@ -234,10 +234,12 @@ impl Tui {
         event: Event,
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> Step {
-        self.reset_quit_on_input(&event);
         let Event::Key(key) = event else {
-            return self.handle_background_event(event, harnesses).await;
+            let mode = self.mode();
+            self.reset_quit_on_input(&event);
+            return self.handle_background_event(mode, event, harnesses).await;
         };
+        self.reset_quit_on_input(&event);
         // A release never acts, and a held key only repeats where the mode allows it.
         if key.kind == KeyEventKind::Release
             || key.kind == KeyEventKind::Repeat && !self.allows_repeat(key)
@@ -294,12 +296,30 @@ impl Tui {
 
     /// Routes the events that carry no key: a paste, a mouse report or a resize.
     ///
-    /// A popup owns the keyboard, not the mouse, so these keep going to the screen underneath.
+    /// A popup owns text input, not the mouse, so pastes follow `mode` while mouse and resize
+    /// events keep going to the screen underneath.
     async fn handle_background_event(
         &mut self,
+        mode: Mode,
         event: Event,
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> Step {
+        if let Event::Paste(text) = event {
+            match mode {
+                Mode::Picker => return self.handle_picker_event(Event::Paste(text)),
+                Mode::MenuSearch => self.handle_thread_search_paste(&text),
+                Mode::Elicitation => self.handle_elicitation_paste(&text),
+                Mode::Conversation => self.handle_conversation_paste(text),
+                Mode::Loading
+                | Mode::Menu
+                | Mode::PermissionPicker
+                | Mode::ArchiveConfirm
+                | Mode::Approval
+                | Mode::ContextUsage
+                | Mode::QuitConfirm => {}
+            }
+            return Step::Continue;
+        }
         if self.threads.models.is_open() {
             return self.handle_picker_event(event);
         }
@@ -1852,6 +1872,166 @@ mod tests {
                 .items()
                 .iter()
                 .any(|item| item.id == "pushed-1" && item.title() == "Server pushed")
+        );
+    }
+
+    #[tokio::test]
+    async fn paste_is_ignored_while_conversation_popups_or_quit_confirm_are_open() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.clipboard_image_loader = |_| panic!("popup must block clipboard access");
+
+        ui.conversation.context_open = true;
+        assert_eq!(ui.mode(), Mode::ContextUsage);
+        dispatch(&mut ui, Event::Paste("leaked".to_owned()), &harness).await;
+        dispatch(&mut ui, Event::Paste(String::new()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
+        ui.conversation.context_open = false;
+
+        ui.conversation
+            .permissions
+            .open(ui.app.focused_permission_mode());
+        assert_eq!(ui.mode(), Mode::PermissionPicker);
+        dispatch(&mut ui, Event::Paste("leaked".to_owned()), &harness).await;
+        dispatch(&mut ui, Event::Paste(String::new()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        dispatch(&mut ui, quit.clone(), &harness).await;
+        assert_eq!(ui.mode(), Mode::QuitConfirm);
+        dispatch(&mut ui, Event::Paste("leaked".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert!(ui.quit_deadline.is_none());
+
+        dispatch(&mut ui, quit, &harness).await;
+        assert_eq!(ui.mode(), Mode::QuitConfirm);
+        dispatch(&mut ui, Event::Paste(String::new()), &harness).await;
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
+        assert!(ui.quit_deadline.is_none());
+
+        assert_eq!(ui.mode(), Mode::Conversation);
+        dispatch(&mut ui, Event::Paste("accepted".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["accepted"]);
+    }
+
+    #[tokio::test]
+    async fn paste_routes_to_elicitation_and_picker_without_leaking_to_composer() {
+        use t2code_harness::{
+            ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm,
+            ElicitationMode, ElicitationRequest, ElicitationValue, HarnessModel, ModelCatalog,
+            ModelSettings,
+        };
+
+        let catalog = ModelCatalog {
+            models: vec![
+                HarnessModel {
+                    id: "alpha".to_owned(),
+                    display_name: "Alpha".to_owned(),
+                    reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
+                },
+                HarnessModel {
+                    id: "beta".to_owned(),
+                    display_name: "Beta".to_owned(),
+                    reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
+                },
+            ],
+            default_settings: ModelSettings {
+                model: Some("alpha".to_owned()),
+                reasoning_effort: None,
+            },
+        };
+        let harness = TestHarness {
+            model_catalog: Some(catalog.clone()),
+            ..TestHarness::default()
+        };
+        let mut ui = conversation_ui();
+        let (_events, receiver) = mpsc::channel(4);
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+            receiver,
+            cmd_tx,
+            CancellationToken::new(),
+        ));
+
+        ui.apply_run_update(Some(RunEvent::ElicitationRequired(ElicitationRequest {
+            id: "elicitation-1".to_owned(),
+            blocks_turn: true,
+            message: "Enter value".to_owned(),
+            mode: ElicitationMode::Form(ElicitationForm {
+                custom_answers: Default::default(),
+                title: None,
+                description: None,
+                fields: vec![ElicitationField {
+                    name: "answer".to_owned(),
+                    title: None,
+                    description: None,
+                    required: false,
+                    kind: ElicitationFieldKind::Text {
+                        default: None,
+                        min_length: None,
+                        max_length: None,
+                        pattern: None,
+                        format: None,
+                        secret: false,
+                    },
+                }],
+            }),
+        })));
+        assert_eq!(ui.mode(), Mode::Elicitation);
+        dispatch(&mut ui, Event::Paste("pasted-answer".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        let Ok(SessionCommand::Elicitation(response)) = commands.try_recv() else {
+            panic!("expected Elicitation command");
+        };
+        assert_eq!(
+            response.action,
+            ElicitationAction::Accept(
+                [(
+                    "answer".to_owned(),
+                    ElicitationValue::String("pasted-answer".into())
+                )]
+                .into_iter()
+                .collect()
+            )
+        );
+
+        ui.threads.models.open(
+            Some(&HarnessId::from("test")),
+            ui.app.focused_model_settings(),
+            threads::models::ModelPickerTarget::CurrentThread {
+                harness_id: HarnessId::from("test"),
+                current_model: Some("alpha".to_owned()),
+            },
+        );
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: Ok(catalog),
+            }],
+            &mut ui.app,
+        );
+        assert_eq!(ui.mode(), Mode::Picker);
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
+        dispatch(&mut ui, Event::Paste("beta".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(!ui.threads.models.is_open());
+        assert_eq!(
+            ui.app.focused_model_settings().model.as_deref(),
+            Some("beta")
         );
     }
 }

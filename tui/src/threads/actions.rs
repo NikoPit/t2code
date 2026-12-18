@@ -314,15 +314,13 @@ impl Tui {
         }
     }
 
+    pub(crate) fn handle_thread_search_paste(&mut self, text: &str) {
+        self.edit_thread_search(|query| query.extend(text.chars().filter(|ch| !ch.is_control())));
+    }
+
     pub(crate) async fn handle_threads_event(&mut self, event: Event) {
         let key = match event {
             Event::Key(key) => key,
-            Event::Paste(text) if self.threads.is_searching() => {
-                self.edit_thread_search(|query| {
-                    query.extend(text.chars().filter(|ch| !ch.is_control()))
-                });
-                return;
-            }
             Event::Mouse(mouse) => {
                 if self.threads.pending_archive.is_some() {
                     return;
