@@ -452,6 +452,8 @@ async fn drive_session(
         result = initialize_connection(&connection, context.display_name, context.client_meta.clone()) => match result {
             Ok(initialize) => initialize,
             Err(error) => {
+                startup.fail(&error);
+                fail_queued_commands(&mut commands, &error).await;
                 finish_turn(events, turn_active, RunOutcome::Failed(error::normalize(error))).await;
                 return;
             }

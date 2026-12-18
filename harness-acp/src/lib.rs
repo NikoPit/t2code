@@ -1050,6 +1050,7 @@ mod tests {
         connection_count: Arc<AtomicUsize>,
         post_turn_update_trigger: Option<Arc<tokio::sync::Notify>>,
         initialize_gate: Option<Arc<StartupGate>>,
+        fail_initialize: bool,
         resume_gate: Option<Arc<StartupGate>>,
     }
 
@@ -1121,6 +1122,12 @@ mod tests {
                             req.client_capabilities.elicitation.clone();
                         if let Some(gate) = &init_state.initialize_gate {
                             gate.wait().await;
+                        }
+                        if init_state.fail_initialize {
+                            return responder.respond_with_error(Error::new(
+                                ErrorCode::INTERNAL_ERROR,
+                                "initialize failed",
+                            ));
                         }
                         let air_capabilities = req
                             .client_capabilities
@@ -2450,6 +2457,59 @@ mod tests {
         );
         assert!(state.forked_sessions.lock().unwrap().is_empty());
         drop(handle);
+    }
+
+    #[tokio::test]
+    async fn fails_queued_fork_with_initialize_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(StartupGate::default());
+        let state = MockAgentState {
+            initialize_gate: Some(Arc::clone(&gate)),
+            fail_initialize: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let handle = harness.open_session(dir.path(), "sess-1").await.unwrap();
+
+        timeout(std::time::Duration::from_secs(5), async {
+            gate.started.notified().await;
+
+            // Queue a fork while initialize is pending, then use a prompt ack as a
+            // barrier to confirm wait_startup_abort moved the fork into StartupQueue.
+            let mut fork = std::pin::pin!(handle.fork());
+            tokio::select! {
+                biased;
+                result = &mut fork => {
+                    panic!("fork resolved before initialize completed: {result:?}");
+                }
+                () = std::future::ready(()) => {}
+            }
+            handle
+                .send_prompt(PromptInput {
+                    prompt: "Queued behind fork".to_owned(),
+                    images: Vec::new(),
+                    model_settings: ModelSettings::default(),
+                    permission_mode: PermissionMode::Auto,
+                })
+                .await
+                .unwrap();
+
+            gate.release.notify_one();
+
+            let error = fork.await.unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("could not initialize MockACP ACP session")
+                    && message.contains("initialize failed"),
+                "expected initialize error, got: {message}"
+            );
+            assert!(
+                !message.contains("the session has already ended"),
+                "expected initialize error instead of closed-channel fallback, got: {message}"
+            );
+        })
+        .await
+        .expect("queued fork must resolve after initialize fails");
     }
 
     #[tokio::test]
