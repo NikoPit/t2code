@@ -567,7 +567,10 @@ impl ThreadSession {
         let start_result = match harness.open_session(&working_dir, &thread_id).await {
             Ok(session) => match session.send_prompt(input).await {
                 Ok(()) => Ok(session),
-                Err(error) => Err(error),
+                Err(error) => {
+                    session.close().await;
+                    Err(error)
+                }
             },
             Err(error) => Err(error),
         };

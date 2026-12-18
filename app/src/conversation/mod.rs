@@ -1618,6 +1618,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_prompt_failure_closes_newly_opened_session() {
+        use std::sync::{Arc, Mutex};
+
+        struct PromptFailingHarness {
+            inner: TestHarness,
+            commands_seen: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl t2code_harness::Harness for PromptFailingHarness {
+            fn id(&self) -> &'static str {
+                self.inner.id()
+            }
+
+            fn display_name(&self) -> &'static str {
+                self.inner.display_name()
+            }
+
+            async fn list_threads(
+                &self,
+                working_dir: &std::path::Path,
+            ) -> anyhow::Result<Vec<HarnessThread>> {
+                self.inner.list_threads(working_dir).await
+            }
+
+            async fn create_thread(
+                &self,
+                working_dir: &std::path::Path,
+                settings: &t2code_harness::ModelSettings,
+                permission_mode: t2code_harness::PermissionMode,
+            ) -> anyhow::Result<HarnessThread> {
+                self.inner
+                    .create_thread(working_dir, settings, permission_mode)
+                    .await
+            }
+
+            async fn archive_thread(
+                &self,
+                working_dir: &std::path::Path,
+                thread_id: &str,
+            ) -> anyhow::Result<()> {
+                self.inner.archive_thread(working_dir, thread_id).await
+            }
+
+            async fn load_thread(
+                &self,
+                working_dir: &std::path::Path,
+                thread_id: &str,
+            ) -> anyhow::Result<LoadedThread> {
+                self.inner.load_thread(working_dir, thread_id).await
+            }
+
+            async fn list_models(
+                &self,
+                working_dir: &std::path::Path,
+            ) -> anyhow::Result<t2code_harness::ModelCatalog> {
+                self.inner.list_models(working_dir).await
+            }
+
+            async fn open_session(
+                &self,
+                _working_dir: &std::path::Path,
+                _thread_id: &str,
+            ) -> anyhow::Result<SessionHandle> {
+                let (event_tx, events) = mpsc::channel(1);
+                let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+                let shutdown = CancellationToken::new();
+                let task_shutdown = shutdown.clone();
+                let commands_seen = Arc::clone(&self.commands_seen);
+                tokio::spawn(async move {
+                    let _keep_events_open = event_tx;
+                    loop {
+                        tokio::select! {
+                            _ = task_shutdown.cancelled() => break,
+                            command = cmd_rx.recv() => match command {
+                                Some(SessionCommand::Prompt { ack, .. }) => {
+                                    commands_seen.lock().unwrap().push("prompt");
+                                    let _ = ack.send(Err(anyhow::anyhow!("prompt failed")));
+                                }
+                                Some(SessionCommand::Close { done }) => {
+                                    commands_seen.lock().unwrap().push("close");
+                                    let _ = done.send(());
+                                    break;
+                                }
+                                Some(_) => {}
+                                None => break,
+                            }
+                        }
+                    }
+                });
+                Ok(SessionHandle::new(events, cmd_tx, shutdown))
+            }
+
+            async fn shutdown(&self) {
+                self.inner.shutdown().await
+            }
+        }
+
+        let commands_seen = Arc::new(Mutex::new(Vec::new()));
+        let harness = PromptFailingHarness {
+            inner: TestHarness::default(),
+            commands_seen: Arc::clone(&commands_seen),
+        };
+        let mut app = conversation_app();
+        let submission = app
+            .submit_prompt("hello".to_owned(), Vec::new(), &harness)
+            .await
+            .unwrap();
+        let PromptSubmission::SendFailed { entry_id } = submission else {
+            panic!("expected SendFailed, got {submission:?}");
+        };
+
+        assert_eq!(*commands_seen.lock().unwrap(), vec!["prompt", "close"]);
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(!session.has_active_turn());
+        assert!(session.status.is_none());
+        assert_eq!(session.transcript.len(), 2);
+        assert_eq!(session.transcript[0].id, entry_id);
+        assert_eq!(
+            session.transcript[1].content,
+            TranscriptContent::Error {
+                text: "prompt failed".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn elicitation_lifecycle_tracks_waiting_status_and_responses() {
         use t2code_harness::{
             ElicitationAction, ElicitationForm, ElicitationMode, ElicitationRequest,
