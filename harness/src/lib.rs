@@ -288,7 +288,7 @@ pub enum ApprovalDecision {
     Deny,
 }
 
-/// An approval decision sent from a run handle to its backend.
+/// An approval decision sent from a [`SessionHandle`] to its backend.
 pub struct ApprovalResponse {
     pub id: String,
     pub decision: ApprovalDecision,

@@ -132,7 +132,7 @@ pub enum ElicitationAction {
     Cancel,
 }
 
-/// An elicitation response sent from a run handle to its backend.
+/// An elicitation response sent from a [`crate::SessionHandle`] to its backend.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElicitationResponse {
     pub id: String,
