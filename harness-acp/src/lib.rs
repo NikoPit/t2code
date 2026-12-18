@@ -2175,18 +2175,39 @@ mod tests {
         )
         .await;
 
-        let mut finished = None;
+        let mut approval_id = None;
+        let mut events = Vec::new();
         while let Some(event) = handle.next_event().await {
-            if matches!(event, RunEvent::ApprovalRequired(_)) {
+            if let RunEvent::ApprovalRequired(request) = &event {
+                approval_id = Some(request.id.clone());
                 handle.cancel_turn();
             }
-            if let RunEvent::Finished(outcome) = event {
-                finished = Some(outcome);
+            let done = matches!(event, RunEvent::Finished(_));
+            events.push(event);
+            if done {
                 break;
             }
         }
 
-        assert_eq!(finished, Some(RunOutcome::Cancelled));
+        let approval_id = approval_id.expect("expected an approval request");
+        let resolved_positions: Vec<_> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| {
+                matches!(event, RunEvent::ApprovalResolved { id } if id == &approval_id)
+                    .then_some(index)
+            })
+            .collect();
+        let finished_pos = events
+            .iter()
+            .position(|event| matches!(event, RunEvent::Finished(RunOutcome::Cancelled)))
+            .expect("cancelling an active turn should emit Finished(Cancelled)");
+        assert_eq!(resolved_positions.len(), 1);
+        assert!(resolved_positions[0] < finished_pos);
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Finished(RunOutcome::Cancelled))
+        ));
         assert!(state.cancelled.load(Ordering::SeqCst));
         assert_eq!(
             state.permission_outcomes.lock().unwrap().as_slice(),

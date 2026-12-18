@@ -842,25 +842,25 @@ async fn run_turn(
             biased;
             _ = shutdown.cancelled() => {
                 elicitations.cancel(events).await;
-                cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                cancel_active_turn(connection, session_id, pending_approvals, events, &mut prompt_future).await;
                 exit = TurnExit::Shutdown(None);
                 break Ok(RunOutcome::Cancelled);
             }
             _ = events.closed() => {
                 elicitations.cancel(events).await;
-                cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                cancel_active_turn(connection, session_id, pending_approvals, events, &mut prompt_future).await;
                 exit = TurnExit::Shutdown(None);
                 break Err(anyhow!("Run closed"));
             }
             command = commands.recv() => match command {
                 Some(SessionCommand::CancelTurn) => {
                     elicitations.cancel(events).await;
-                    cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                    cancel_active_turn(connection, session_id, pending_approvals, events, &mut prompt_future).await;
                     break Ok(RunOutcome::Cancelled);
                 }
                 Some(SessionCommand::Close { done }) => {
                     elicitations.cancel(events).await;
-                    cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                    cancel_active_turn(connection, session_id, pending_approvals, events, &mut prompt_future).await;
                     exit = TurnExit::Shutdown(Some(done));
                     break Ok(RunOutcome::Cancelled);
                 }
@@ -885,7 +885,7 @@ async fn run_turn(
                 }
                 None => {
                     elicitations.cancel(events).await;
-                    cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                    cancel_active_turn(connection, session_id, pending_approvals, events, &mut prompt_future).await;
                     exit = TurnExit::Shutdown(None);
                     break Ok(RunOutcome::Cancelled);
                 }
@@ -911,7 +911,7 @@ async fn run_turn(
                 for event in reducer.apply_live(update) {
                     if events.send(event).await.is_err() {
                         elicitations.cancel(events).await;
-                        cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                        cancel_active_turn(connection, session_id, pending_approvals, events, &mut prompt_future).await;
                         exit = TurnExit::Shutdown(None);
                         break;
                     }
@@ -933,7 +933,7 @@ async fn run_turn(
                 .await
                 {
                     elicitations.cancel(events).await;
-                    cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
+                    cancel_active_turn(connection, session_id, pending_approvals, events, &mut prompt_future).await;
                     exit = TurnExit::Shutdown(None);
                     break Err(anyhow!("Run closed"));
                 }
@@ -1275,15 +1275,12 @@ async fn cancel_active_turn<F>(
     connection: &ConnectionTo<Agent>,
     session_id: &SessionId,
     pending_approvals: &mut HashMap<String, PendingApproval>,
+    events: &mpsc::Sender<RunEvent>,
     prompt_future: &mut F,
 ) where
     F: std::future::Future + Unpin,
 {
     let _ = connection.send_notification(CancelNotification::new(session_id.clone()));
-    for (_, pending) in pending_approvals.drain() {
-        let _ = pending.responder.respond(RequestPermissionResponse::new(
-            RequestPermissionOutcome::Cancelled,
-        ));
-    }
+    cancel_pending_approvals(pending_approvals, events).await;
     let _ = timeout(SHUTDOWN_TIMEOUT, prompt_future).await;
 }
