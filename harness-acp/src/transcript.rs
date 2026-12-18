@@ -464,14 +464,14 @@ impl UpdateReducer {
                     }),
                 });
             }
-            SessionUpdate::SessionInfoUpdate(info) => {
-                if let MaybeUndefined::Value(title) = info.title {
+            SessionUpdate::SessionInfoUpdate(info) => match info.title {
+                MaybeUndefined::Value(title) => {
                     let title = title.trim();
-                    if !title.is_empty() {
-                        self.title = Some(title.to_owned());
-                    }
+                    self.title = (!title.is_empty()).then(|| title.to_owned());
                 }
-            }
+                MaybeUndefined::Null => self.title = None,
+                MaybeUndefined::Undefined => {}
+            },
             _ => {}
         }
     }
@@ -889,6 +889,52 @@ mod tests {
             &mut messages,
         );
         assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn replayed_session_info_update_clears_title_on_null_and_preserves_on_undefined() {
+        let mut reducer = UpdateReducer::default();
+        let mut messages = Vec::new();
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("Renamed session")),
+            &mut messages,
+        );
+        assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(
+                SessionInfoUpdate::new().updated_at("2026-01-01T00:00:00Z"),
+            ),
+            &mut messages,
+        );
+        assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(None)),
+            &mut messages,
+        );
+        assert_eq!(reducer.title, None);
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn replayed_session_info_update_clears_title_on_whitespace() {
+        let mut reducer = UpdateReducer::default();
+        let mut messages = Vec::new();
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("Renamed session")),
+            &mut messages,
+        );
+        assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("   ")),
+            &mut messages,
+        );
+        assert_eq!(reducer.title, None);
         assert!(messages.is_empty());
     }
 
