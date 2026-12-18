@@ -421,7 +421,7 @@ pub enum SessionCommand {
     },
 }
 
-const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Persistent handle to an open thread session.
 ///
@@ -434,6 +434,7 @@ pub struct SessionHandle {
     commands: mpsc::UnboundedSender<SessionCommand>,
     shutdown: CancellationToken,
     supports_steering: bool,
+    close_timeout: Duration,
 }
 
 impl SessionHandle {
@@ -448,6 +449,7 @@ impl SessionHandle {
             commands,
             shutdown,
             supports_steering: false,
+            close_timeout: DEFAULT_SESSION_CLOSE_TIMEOUT,
         }
     }
 
@@ -457,6 +459,14 @@ impl SessionHandle {
     #[must_use]
     pub fn with_steering(mut self, enabled: bool) -> Self {
         self.supports_steering = enabled;
+        self
+    }
+
+    /// Configures how long [`Self::close`] waits for backend cleanup before
+    /// cancelling the shutdown token anyway.
+    #[must_use]
+    pub fn with_close_timeout(mut self, timeout: Duration) -> Self {
+        self.close_timeout = timeout;
         self
     }
 
@@ -525,7 +535,8 @@ impl SessionHandle {
             .map_err(|_| anyhow::anyhow!("the session has already ended"))?
     }
 
-    /// Gracefully closes the session and waits briefly for backend cleanup.
+    /// Gracefully closes the session and waits for backend cleanup, up to the
+    /// timeout set by [`Self::with_close_timeout`].
     pub async fn close(self) {
         let (done_tx, done_rx) = oneshot::channel();
         if self
@@ -533,7 +544,7 @@ impl SessionHandle {
             .send(SessionCommand::Close { done: done_tx })
             .is_ok()
         {
-            let _ = timeout(SESSION_CLOSE_TIMEOUT, done_rx).await;
+            let _ = timeout(self.close_timeout, done_rx).await;
         }
         self.shutdown.cancel();
     }
