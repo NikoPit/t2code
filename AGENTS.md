@@ -8,6 +8,14 @@ A PR should contain:
 - Short description
 - Tests you have ran
 
+# Checks
+
+Run the checks below before opening a PR:
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets`
+- `cargo test --workspace`
+
 # Documentation
 
 | File | Purpose |
