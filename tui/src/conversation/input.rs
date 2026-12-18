@@ -405,20 +405,25 @@ impl Tui {
         if self.handle_history_scroll_key(key.code) {
             return;
         }
+        let Some(approval) = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open")
+            .approvals
+            .front()
+        else {
+            return;
+        };
         let decision = match key.code {
             KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Allow),
+            KeyCode::Char('a' | 'A') if approval.can_allow_for_session => {
+                Some(ApprovalDecision::AllowForSession)
+            }
             KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),
             _ => None,
         };
-        if let (Some(decision), Some(approval)) = (
-            decision,
-            self.app
-                .conversation()
-                .focused_session()
-                .expect("thread is open")
-                .approvals
-                .front(),
-        ) {
+        if let Some(decision) = decision {
             let id = approval.id.clone();
             if let Err(error) = self.app.respond_to_approval(id, decision).await {
                 self.toasts.error(error.to_string());

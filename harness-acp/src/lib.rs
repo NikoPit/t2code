@@ -926,16 +926,16 @@ mod tests {
             ElicitationPropertySchema, ElicitationSchema, ElicitationSessionScope,
             ElicitationUrlMode, EnumOption, ForkSessionRequest, ForkSessionResponse,
             InitializeRequest, ListSessionsResponse, LoadSessionResponse, NewSessionResponse,
-            PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
-            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-            ResumeSessionRequest, ResumeSessionResponse, SessionArchiveCapabilities,
-            SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
-            SessionConfigOptionCategory, SessionConfigSelectOption, SessionForkCapabilities,
-            SessionInfo, SessionListCapabilities, SessionOptionsCapabilities,
-            SessionOptionsResponse, SessionResumeCapabilities, SetSessionConfigOptionRequest,
-            SetSessionConfigOptionResponse, StopReason, StringPropertySchema, TextContent,
-            ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
-            ToolKind,
+            PermissionOption, PermissionOptionId, PermissionOptionKind, PromptCapabilities,
+            PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+            ResumeSessionRequest, ResumeSessionResponse, SelectedPermissionOutcome,
+            SessionArchiveCapabilities, SessionCapabilities, SessionCloseCapabilities,
+            SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+            SessionForkCapabilities, SessionInfo, SessionListCapabilities,
+            SessionOptionsCapabilities, SessionOptionsResponse, SessionResumeCapabilities,
+            SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+            StringPropertySchema, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+            ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         },
     };
     use serde_json::json;
@@ -1027,6 +1027,7 @@ mod tests {
         resume_internal_no_rollout: bool,
         archive_not_found: bool,
         request_permission: bool,
+        allow_always_permission: bool,
         request_form_elicitation: bool,
         request_url_elicitation: bool,
         client_elicitation_caps: Arc<Mutex<Option<ElicitationCapabilities>>>,
@@ -1424,22 +1425,28 @@ mod tests {
                             ))?;
 
                             if state.request_permission {
+                                let mut options = vec![PermissionOption::new(
+                                    "allow",
+                                    "Allow once",
+                                    PermissionOptionKind::AllowOnce,
+                                )];
+                                if state.allow_always_permission {
+                                    options.push(PermissionOption::new(
+                                        "allow-always",
+                                        "Always allow",
+                                        PermissionOptionKind::AllowAlways,
+                                    ));
+                                }
+                                options.push(PermissionOption::new(
+                                    "deny",
+                                    "Reject once",
+                                    PermissionOptionKind::RejectOnce,
+                                ));
                                 let perm_response = connection
                                     .send_request(RequestPermissionRequest::new(
                                         req.session_id.clone(),
                                         ToolCallUpdate::new("tool-1", ToolCallUpdateFields::new()),
-                                        vec![
-                                            PermissionOption::new(
-                                                "allow",
-                                                "Allow once",
-                                                PermissionOptionKind::AllowOnce,
-                                            ),
-                                            PermissionOption::new(
-                                                "deny",
-                                                "Reject once",
-                                                PermissionOptionKind::RejectOnce,
-                                            ),
-                                        ],
+                                        options,
                                     ))
                                     .block_task()
                                     .await?;
@@ -2046,6 +2053,7 @@ mod tests {
         while let Some(event) = handle.next_event().await {
             if let RunEvent::ApprovalRequired(request) = &event {
                 assert_eq!(request.description, "$ cargo test");
+                assert!(!request.can_allow_for_session);
                 handle
                     .respond(request.id.clone(), ApprovalDecision::Allow)
                     .await
@@ -2680,6 +2688,50 @@ mod tests {
         }
 
         assert_eq!(finished, Some(RunOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn forwards_allow_for_session_when_acp_offers_allow_always() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = MockAgentState {
+            request_permission: true,
+            allow_always_permission: true,
+            ..MockAgentState::full()
+        };
+        let harness = state.harness();
+        let mut handle = open_and_send(
+            &harness,
+            dir.path(),
+            "sess-1",
+            "Run tests",
+            Vec::new(),
+            ModelSettings::default(),
+        )
+        .await;
+
+        let mut saw_approval = false;
+        while let Some(event) = handle.next_event().await {
+            match event {
+                RunEvent::ApprovalRequired(request) => {
+                    assert!(request.can_allow_for_session);
+                    saw_approval = true;
+                    handle
+                        .respond(request.id, ApprovalDecision::AllowForSession)
+                        .await
+                        .unwrap();
+                }
+                RunEvent::Finished(_) => break,
+                _ => {}
+            }
+        }
+
+        assert!(saw_approval);
+        assert_eq!(
+            state.permission_outcomes.lock().unwrap().as_slice(),
+            &[RequestPermissionOutcome::Selected(
+                SelectedPermissionOutcome::new(PermissionOptionId::new("allow-always"))
+            )]
+        );
     }
 
     #[tokio::test]

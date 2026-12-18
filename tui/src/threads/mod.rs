@@ -897,6 +897,7 @@ mod tests {
         ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "Run command".to_owned(),
+            can_allow_for_session: false,
         })));
 
         let mut listed = vec![
@@ -937,6 +938,7 @@ mod tests {
             event: Some(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-2".to_owned(),
                 description: "Approve running thread".to_owned(),
+                can_allow_for_session: false,
             })),
         });
         check_order(&ui);
@@ -1372,6 +1374,7 @@ mod tests {
                 Some(RunEvent::ApprovalRequired(ApprovalRequest {
                     id: "approval-1".to_owned(),
                     description: "Run the command".to_owned(),
+                    can_allow_for_session: false,
                 })),
                 "(Waiting for approval)",
                 Color::Yellow,
@@ -1385,6 +1388,7 @@ mod tests {
                 Some(RunEvent::ApprovalRequired(ApprovalRequest {
                     id: "approval-2".to_owned(),
                     description: "Edit the file".to_owned(),
+                    can_allow_for_session: false,
                 })),
                 "(Waiting for approval)",
                 Color::Yellow,

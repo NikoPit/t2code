@@ -332,6 +332,7 @@ mod tests {
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "background".to_owned(),
             description: "Approve background work".to_owned(),
+            can_allow_for_session: false,
         }));
         app.apply_run_event(RunEvent::ApprovalResolved {
             id: "background".to_owned(),
@@ -750,6 +751,7 @@ mod tests {
         app.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
+            can_allow_for_session: false,
         })));
         app.apply_run_update(Some(RunEvent::Status(AgentStatus::Working)));
         drop(events);
@@ -1206,6 +1208,7 @@ mod tests {
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
+            can_allow_for_session: false,
         }));
         assert_eq!(
             app.conversation
@@ -1237,7 +1240,28 @@ mod tests {
             panic!("expected Approval command");
         };
         assert_eq!(response.id, "approval-1");
-        assert!(matches!(response.decision, ApprovalDecision::Deny));
+        assert_eq!(response.decision, ApprovalDecision::Deny);
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .approvals
+                .is_empty()
+        );
+
+        app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval-2".to_owned(),
+            description: "cargo clippy".to_owned(),
+            can_allow_for_session: true,
+        }));
+        app.respond_to_approval("approval-2".to_owned(), ApprovalDecision::AllowForSession)
+            .await
+            .unwrap();
+        let Ok(SessionCommand::Approval(response)) = commands.try_recv() else {
+            panic!("expected Approval command");
+        };
+        assert_eq!(response.id, "approval-2");
+        assert_eq!(response.decision, ApprovalDecision::AllowForSession);
         assert!(
             app.conversation
                 .focused_session()
