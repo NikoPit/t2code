@@ -190,16 +190,26 @@ pub(crate) fn link_at(
     }
 
     let column = usize::from(column);
-    let prefix = rendered_line.chars().take(column).collect::<String>();
+    let mut display_col = 0;
+    let mut cursor = rendered_line.len();
+    for (index, ch) in rendered_line.char_indices() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if display_col + width > column {
+            cursor = index;
+            break;
+        }
+        display_col += width;
+    }
+    let prefix = &rendered_line[..cursor];
     let start = prefix
         .char_indices()
         .rev()
         .find_map(|(index, ch)| ch.is_whitespace().then_some(index + ch.len_utf8()))
         .unwrap_or(0);
-    let suffix = rendered_line.chars().skip(column).collect::<String>();
+    let suffix = &rendered_line[cursor..];
     let end = suffix
         .char_indices()
-        .find_map(|(index, ch)| ch.is_whitespace().then_some(column + index))
+        .find_map(|(index, ch)| ch.is_whitespace().then_some(cursor + index))
         .unwrap_or(rendered_line.len());
     let candidate = rendered_line.get(start..end)?.trim_matches(|ch: char| {
         matches!(
@@ -450,6 +460,56 @@ mod tests {
                     .into_owned()
             )
         );
+    }
+
+    #[test]
+    fn link_at_detects_bare_url_on_assistant_line_zero_with_trailing_text() {
+        let source = "https://example.com/path more text";
+        let (lines, _, _) = super::render(source, 80, Style::default());
+        let line = &lines[0];
+        assert_eq!(line.to_string(), "• https://example.com/path more text");
+        // cursor on 'h' of https (column 2 after "• ")
+        assert_eq!(
+            super::link_at(source, line, 2, Path::new(".")),
+            Some("https://example.com/path".to_owned())
+        );
+    }
+
+    #[test]
+    fn link_at_resolves_bare_file_path_on_assistant_line_zero_with_trailing_text() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let source = "src/main.rs more text";
+        let (lines, _, _) = super::render(source, 80, Style::default());
+        let line = &lines[0];
+        assert_eq!(line.to_string(), "• src/main.rs more text");
+        // cursor on 's' of src/main.rs (column 2 after "• ")
+        assert_eq!(
+            super::link_at(source, line, 2, directory.path()),
+            Some(
+                directory
+                    .path()
+                    .join("src/main.rs")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn link_at_detects_bare_url_preceded_by_wide_cjk_characters() {
+        let source = "中文 https://example.com 后续";
+        let (lines, _, _) = super::render(source, 80, Style::default());
+        let line = &lines[0];
+        assert_eq!(line.to_string(), "• 中文 https://example.com 后续");
+        // "• " (2 cols) + "中文 " (5 cols) = column 7 for 'h', column 25 for 'm'
+        for col in [7u16, 25u16] {
+            assert_eq!(
+                super::link_at(source, line, col, Path::new(".")),
+                Some("https://example.com".to_owned())
+            );
+        }
     }
 
     #[test]
