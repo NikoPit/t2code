@@ -1,4 +1,4 @@
-use super::wrapping::{ASSISTANT_MARKER, wrap_styled_line};
+use super::wrapping::{ACTIVITY_INDENT, ASSISTANT_MARKER, wrap_styled_line};
 use pulldown_cmark::{Event, Options as ParseOptions, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -105,7 +105,10 @@ pub(crate) fn render(
         );
         for line in &wrapped {
             let rendered = line.to_string();
-            let content = rendered.get(2..).unwrap_or_default();
+            let content = rendered
+                .strip_prefix(ASSISTANT_MARKER)
+                .or_else(|| rendered.strip_prefix(ACTIVITY_INDENT))
+                .unwrap_or(&rendered);
             let found = source_text[source_cursor..]
                 .find(content)
                 .map_or(source_cursor, |offset| source_cursor + offset);
@@ -504,5 +507,18 @@ mod tests {
                 .iter()
                 .any(|line| line.to_string().contains("wrapping"))
         );
+    }
+
+    #[test]
+    fn source_ranges_strip_assistant_marker_and_advance_across_wrapped_lines() {
+        let (lines, source_ranges, logical_text) = super::render("foo foo", 7, Style::default());
+        assert_eq!(
+            lines.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["• foo", "  foo"]
+        );
+        assert_eq!(logical_text, "foo foo");
+        assert_eq!(source_ranges, [0..3, 4..7]);
+        assert_eq!(&logical_text[source_ranges[0].clone()], "foo");
+        assert_eq!(&logical_text[source_ranges[1].clone()], "foo");
     }
 }
