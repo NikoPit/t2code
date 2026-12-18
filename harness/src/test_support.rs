@@ -7,9 +7,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Harness, HarnessEvent, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog,
-    ModelSettings, PermissionMode, ReasoningEffort, RunEvent, SessionCommand, SessionHandle,
-    ThreadMessage, ThreadMessageContent,
+    Capabilities, Harness, HarnessEvent, HarnessId, HarnessModel, HarnessThread, LoadedThread,
+    ModelCatalog, ModelSettings, PermissionMode, ReasoningEffort, RunEvent, SessionCommand,
+    SessionHandle, ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Default)]
@@ -32,6 +32,9 @@ pub struct TestHarness {
     pub event_rx: Mutex<Option<mpsc::Receiver<HarnessEvent>>>,
     pub archived_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub session_forks: Arc<Mutex<Vec<String>>>,
+    /// Capabilities session handles opt into. Defaults to forking without steering,
+    /// matching what this harness's session task handles.
+    pub session_capabilities: Option<Capabilities>,
     pub closed_sessions: Arc<Mutex<Vec<String>>>,
     pub shutdown_calls: Arc<AtomicUsize>,
     pub listed_threads: Option<Vec<HarnessThread>>,
@@ -236,7 +239,11 @@ impl Harness for TestHarness {
                 }
             }
         });
-        Ok(SessionHandle::new(events, cmd_tx, shutdown))
+        let capabilities = self.session_capabilities.unwrap_or(Capabilities {
+            steering: false,
+            forking: true,
+        });
+        Ok(SessionHandle::new(events, cmd_tx, shutdown).with_capabilities(capabilities))
     }
 
     fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {

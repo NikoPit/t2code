@@ -308,8 +308,8 @@ mod tests {
     use crate::App;
     use t2code_harness::test_support::{TestHarness, test_thread};
     use t2code_harness::{
-        ActivityStatus, AgentStatus, ApprovalRequest, HarnessError, PromptImage, RunOutcome,
-        SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
+        ActivityStatus, AgentStatus, ApprovalRequest, Capabilities, HarnessError, PromptImage,
+        RunOutcome, SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -557,7 +557,12 @@ mod tests {
                 .focused_session_mut()
                 .expect("thread is open");
             session.session = SessionState::InTurn(
-                SessionHandle::new(receiver, cmd_tx, CancellationToken::new()).with_steering(true),
+                SessionHandle::new(receiver, cmd_tx, CancellationToken::new()).with_capabilities(
+                    Capabilities {
+                        steering: true,
+                        forking: false,
+                    },
+                ),
             );
         }
         app.apply_run_event(RunEvent::Status(AgentStatus::Working));
@@ -665,7 +670,12 @@ mod tests {
                 .focused_session_mut()
                 .expect("thread is open");
             session.session = SessionState::InTurn(
-                SessionHandle::new(receiver, cmd_tx, CancellationToken::new()).with_steering(true),
+                SessionHandle::new(receiver, cmd_tx, CancellationToken::new()).with_capabilities(
+                    Capabilities {
+                        steering: true,
+                        forking: false,
+                    },
+                ),
             );
         }
         let backend = tokio::spawn(async move {

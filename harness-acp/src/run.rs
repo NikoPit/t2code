@@ -26,9 +26,9 @@ use agent_client_protocol::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use t2code_harness::{
-    AgentStatus, ApprovalRequest, ElicitationAction, ElicitationMode, ElicitationRequest,
-    ElicitationResponse, HarnessError, ModelSettings, PromptImage, PromptInput, RunEvent,
-    RunOutcome, SessionCommand, SessionHandle, SteerRequest,
+    AgentStatus, ApprovalRequest, Capabilities, ElicitationAction, ElicitationMode,
+    ElicitationRequest, ElicitationResponse, HarnessError, ModelSettings, PromptImage, PromptInput,
+    RunEvent, RunOutcome, SessionCommand, SessionHandle, SteerRequest,
 };
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -236,7 +236,10 @@ pub(crate) fn spawn_session(
         .await;
     });
 
-    SessionHandle::new(event_rx, cmd_tx, shutdown).with_steering(true)
+    SessionHandle::new(event_rx, cmd_tx, shutdown).with_capabilities(Capabilities {
+        steering: true,
+        forking: true,
+    })
 }
 
 async fn run_session(

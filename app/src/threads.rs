@@ -10,7 +10,8 @@ use crate::conversation::ThreadSession;
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
 use t2code_harness::{
-    HarnessError, HarnessEvent, HarnessId, HarnessSet, HarnessThread, LoadedThread, SessionHandle,
+    Capabilities, Harness, HarnessError, HarnessEvent, HarnessId, HarnessSet, HarnessThread,
+    LoadedThread, SessionHandle,
 };
 
 /// Result of loading a thread and, when a turn is already running, attaching its session.
@@ -22,6 +23,15 @@ pub enum OpenedThread {
         loaded: LoadedThread,
         session: SessionHandle,
     },
+}
+
+/// Checks the session opted into forking before the app offers or attempts a fork,
+/// the same query-before-acting idiom as [`Harness::subscribe`].
+fn require_forking(capabilities: Capabilities, harness: &dyn Harness) -> Result<()> {
+    if !capabilities.forking {
+        anyhow::bail!("{} does not support forking", harness.display_name());
+    }
+    Ok(())
 }
 
 /// Loads a thread's history and immediately opens a session when the backend reports an active turn.
@@ -605,12 +615,18 @@ impl crate::App {
             .session(source_session_id)
             .and_then(|session| session.session.handle())
         {
-            Some(handle) => handle.fork().await?,
+            Some(handle) => {
+                require_forking(handle.capabilities(), harness)?;
+                handle.fork().await?
+            }
             None => {
                 let handle = harness
                     .open_session(&working_dir, &source_thread.id)
                     .await?;
-                let forked = handle.fork().await;
+                let forked = match require_forking(handle.capabilities(), harness) {
+                    Ok(()) => handle.fork().await,
+                    Err(error) => Err(error),
+                };
                 handle.close().await;
                 forked?
             }
@@ -642,7 +658,7 @@ mod tests {
     use async_trait::async_trait;
     use std::path::Path;
     use t2code_harness::test_support::{TestHarness, test_thread};
-    use t2code_harness::{Harness, SessionHandle, ThreadMessage};
+    use t2code_harness::{SessionHandle, ThreadMessage};
 
     #[derive(Clone, Copy)]
     enum Failure {
@@ -920,6 +936,54 @@ mod tests {
             .and_then(|session| session.current_thread.clone())
             .expect("the fork is focused");
         assert_eq!(forked.id, format!("{}-fork", source.id));
+    }
+
+    #[tokio::test]
+    async fn forking_without_backend_support_reports_a_clear_error() {
+        let harness = TestHarness {
+            session_capabilities: Some(Capabilities {
+                steering: false,
+                forking: false,
+            }),
+            ..TestHarness::default()
+        };
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        app.create_thread(&harness).await.unwrap();
+
+        let error = app.fork_focused_thread(&harness).await.unwrap_err();
+
+        assert!(error.to_string().contains("does not support forking"));
+        assert!(harness.session_forks.lock().unwrap().is_empty());
+        // The session attached just for the fork is closed again without forking.
+        assert_eq!(
+            harness.closed_sessions.lock().unwrap().as_slice(),
+            std::slice::from_ref(&app.threads.items[0].id)
+        );
+    }
+
+    #[tokio::test]
+    async fn forking_an_open_session_without_support_reports_a_clear_error() {
+        let harness = TestHarness::default();
+        let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
+        app.create_thread(&harness).await.unwrap();
+        {
+            let session = app
+                .conversation
+                .focused_session_mut()
+                .expect("thread is open");
+            let (_event_tx, event_rx) = tokio::sync::mpsc::channel(1);
+            let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            session.session = crate::conversation::SessionState::Idle(SessionHandle::new(
+                event_rx,
+                cmd_tx,
+                tokio_util::sync::CancellationToken::new(),
+            ));
+        }
+
+        let error = app.fork_focused_thread(&harness).await.unwrap_err();
+
+        assert!(error.to_string().contains("does not support forking"));
+        assert!(harness.session_forks.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

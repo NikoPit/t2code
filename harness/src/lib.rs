@@ -419,6 +419,21 @@ pub enum SessionCommand {
 
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Session-scoped capabilities a caller can query via [`SessionHandle::capabilities`]
+/// before acting, so it can avoid attempting an operation the backend cannot perform.
+///
+/// All flags default to `false`: a backend opts in per feature, so one that forgets
+/// fails loudly at call time instead of silently dropping the request. Request-driven
+/// features (approvals, elicitations, images in prompts) need no flags because the
+/// backend simply never sends those events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// Whether [`SessionHandle::steer`] accepts steers for the active run.
+    pub steering: bool,
+    /// Whether [`SessionHandle::fork`] forks the session on its own connection.
+    pub forking: bool,
+}
+
 /// Persistent handle to an open thread session.
 ///
 /// A single `SessionHandle` spans multiple prompt turns and receives post-turn
@@ -429,7 +444,7 @@ pub struct SessionHandle {
     events: mpsc::Receiver<RunEvent>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     shutdown: CancellationToken,
-    supports_steering: bool,
+    capabilities: Capabilities,
 }
 
 impl SessionHandle {
@@ -443,17 +458,22 @@ impl SessionHandle {
             events,
             commands,
             shutdown,
-            supports_steering: false,
+            capabilities: Capabilities::default(),
         }
     }
 
-    /// Configures whether [`Self::steer`] accepts steers. Disabled by default:
-    /// a backend that supports steering opts in here, so one that forgets
-    /// fails loudly at `steer` time instead of silently dropping the message.
+    /// Configures the session's [`Capabilities`]. All flags default to `false`:
+    /// a backend that supports a feature opts in here, so one that forgets
+    /// fails loudly at call time instead of silently dropping the request.
     #[must_use]
-    pub fn with_steering(mut self, enabled: bool) -> Self {
-        self.supports_steering = enabled;
+    pub fn with_capabilities(mut self, capabilities: Capabilities) -> Self {
+        self.capabilities = capabilities;
         self
+    }
+
+    /// Returns the capabilities this session opted into, for callers to query before acting.
+    pub fn capabilities(&self) -> Capabilities {
+        self.capabilities
     }
 
     pub async fn next_event(&mut self) -> Option<RunEvent> {
@@ -485,7 +505,7 @@ impl SessionHandle {
 
     /// Injects a tracked steer without waiting for the backend to confirm it.
     pub fn steer(&self, id: String, text: String, images: Vec<PromptImage>) -> Result<()> {
-        if !self.supports_steering {
+        if !self.capabilities.steering {
             anyhow::bail!("this harness does not support steering");
         }
         self.commands
@@ -512,6 +532,9 @@ impl SessionHandle {
 
     /// Forks this session on its own connection and returns the new thread ID.
     pub async fn fork(&self) -> Result<String> {
+        if !self.capabilities.forking {
+            anyhow::bail!("this harness does not support forking");
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
         self.commands
             .send(SessionCommand::Fork { ack: ack_tx })
@@ -695,6 +718,61 @@ impl HarnessSet for HarnessRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_handle(
+        capabilities: Capabilities,
+    ) -> (SessionHandle, mpsc::UnboundedReceiver<SessionCommand>) {
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        (
+            SessionHandle::new(event_rx, cmd_tx, CancellationToken::new())
+                .with_capabilities(capabilities),
+            cmd_rx,
+        )
+    }
+
+    #[test]
+    fn capabilities_default_to_all_false() {
+        assert_eq!(
+            Capabilities::default(),
+            Capabilities {
+                steering: false,
+                forking: false,
+            }
+        );
+    }
+
+    #[test]
+    fn capabilities_reports_what_the_backend_opted_into() {
+        let capabilities = Capabilities {
+            steering: true,
+            forking: true,
+        };
+        let (handle, _cmd_rx) = session_handle(capabilities);
+        assert_eq!(handle.capabilities(), capabilities);
+    }
+
+    #[test]
+    fn steer_bails_before_contacting_the_backend_when_not_opted_in() {
+        let (handle, mut cmd_rx) = session_handle(Capabilities::default());
+
+        let error = handle
+            .steer("steer-1".to_owned(), "continue".to_owned(), Vec::new())
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "this harness does not support steering");
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn fork_bails_before_contacting_the_backend_when_not_opted_in() {
+        let (handle, mut cmd_rx) = session_handle(Capabilities::default());
+
+        let error = handle.fork().await.unwrap_err();
+
+        assert_eq!(error.to_string(), "this harness does not support forking");
+        assert!(cmd_rx.try_recv().is_err());
+    }
 
     struct StubHarness {
         id: &'static str,

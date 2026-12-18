@@ -1197,8 +1197,8 @@ mod tests {
     };
     use t2code_harness::{
         ActivityStatus, AgentActivity, AgentActivityKind, ApprovalDecision, ApprovalRequest,
-        FileChangeKind, HarnessError, PromptImage, RunEvent, RunOutcome, SessionCommand,
-        SessionHandle, test_support::TestHarness,
+        Capabilities, FileChangeKind, HarnessError, PromptImage, RunEvent, RunOutcome,
+        SessionCommand, SessionHandle, test_support::TestHarness,
     };
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
@@ -2725,7 +2725,12 @@ mod tests {
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
             session.session = t2code_app::conversation::SessionState::InTurn(
-                SessionHandle::new(event_rx, cmd_tx, CancellationToken::new()).with_steering(true),
+                SessionHandle::new(event_rx, cmd_tx, CancellationToken::new()).with_capabilities(
+                    Capabilities {
+                        steering: true,
+                        forking: false,
+                    },
+                ),
             );
         }
         let backend = tokio::spawn(async move {
