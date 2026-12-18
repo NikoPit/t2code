@@ -1525,6 +1525,75 @@ mod tests {
         assert_eq!(session.transcript[0].id.as_str(), "edit-1:file:src/lib.rs");
     }
 
+    #[test]
+    fn activity_removed_removes_most_recent_matching_activity() {
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        app.conversation.open(
+            test_thread(),
+            LoadedThread {
+                messages: vec![
+                    ThreadMessage {
+                        id: "user-1".into(),
+                        content: ThreadMessageContent::User {
+                            text: "first turn".to_owned(),
+                            images: Vec::new(),
+                        },
+                    },
+                    ThreadMessage {
+                        id: "tool-1".into(),
+                        content: ThreadMessageContent::Activity(AgentActivity {
+                            status: Some(ActivityStatus::Completed),
+                            kind: AgentActivityKind::ToolCall {
+                                name: "Read".to_owned(),
+                                input: serde_json::Value::Null,
+                                output: Some("turn 1".to_owned()),
+                            },
+                        }),
+                    },
+                    ThreadMessage {
+                        id: "user-2".into(),
+                        content: ThreadMessageContent::User {
+                            text: "second turn".to_owned(),
+                            images: Vec::new(),
+                        },
+                    },
+                    ThreadMessage {
+                        id: "tool-1".into(),
+                        content: ThreadMessageContent::Activity(AgentActivity {
+                            status: Some(ActivityStatus::Running),
+                            kind: AgentActivityKind::ToolCall {
+                                name: "Edit".to_owned(),
+                                input: serde_json::Value::Null,
+                                output: Some("turn 2".to_owned()),
+                            },
+                        }),
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        app.apply_run_event(RunEvent::ActivityRemoved {
+            item_id: "tool-1".into(),
+        });
+
+        let session = app.conversation.focused_session().unwrap();
+        assert_eq!(session.transcript.len(), 3);
+        assert_eq!(session.transcript[0].primary_text(), "first turn");
+        assert!(matches!(
+            &session.transcript[1].content,
+            TranscriptContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::ToolCall {
+                    name,
+                    output: Some(output),
+                    ..
+                },
+            }) if name == "Read" && output == "turn 1"
+        ));
+        assert_eq!(session.transcript[2].primary_text(), "second turn");
+    }
+
     #[tokio::test]
     async fn send_failure_returns_send_failed_and_appends_error_to_transcript() {
         struct StartFailingHarness(TestHarness);
