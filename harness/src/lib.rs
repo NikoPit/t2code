@@ -42,6 +42,14 @@ pub enum PermissionMode {
     FullAccess,
 }
 
+/// One prompt turn submitted through [`SessionHandle::send_prompt`].
+///
+/// Settings travel with every prompt rather than at session open:
+/// [`Harness::create_thread`] receives the initial ones, but
+/// [`Harness::open_session`] receives none, so a backend applies
+/// `model_settings` and `permission_mode` on each turn and tolerates them
+/// changing mid-session when the user switches model, effort, or permission
+/// mode between turns on an open session.
 #[derive(Debug, Clone)]
 pub struct PromptInput {
     pub prompt: String,
