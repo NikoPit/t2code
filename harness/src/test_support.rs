@@ -236,7 +236,7 @@ impl Harness for TestHarness {
                 }
             }
         });
-        Ok(SessionHandle::new(events, cmd_tx, shutdown).with_steering(false))
+        Ok(SessionHandle::new(events, cmd_tx, shutdown))
     }
 
     fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {

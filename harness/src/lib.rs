@@ -447,11 +447,13 @@ impl SessionHandle {
             events,
             commands,
             shutdown,
-            supports_steering: true,
+            supports_steering: false,
         }
     }
 
-    /// Configures whether [`Self::steer`] accepts steers.
+    /// Configures whether [`Self::steer`] accepts steers. Disabled by default:
+    /// a backend that supports steering opts in here, so one that forgets
+    /// fails loudly at `steer` time instead of silently dropping the message.
     #[must_use]
     pub fn with_steering(mut self, enabled: bool) -> Self {
         self.supports_steering = enabled;

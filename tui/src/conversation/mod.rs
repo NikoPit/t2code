@@ -2773,11 +2773,9 @@ mod tests {
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
-                event_rx,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
+            session.session = t2code_app::conversation::SessionState::InTurn(
+                SessionHandle::new(event_rx, cmd_tx, CancellationToken::new()).with_steering(true),
+            );
         }
         let backend = tokio::spawn(async move {
             let Some(SessionCommand::Steer(request)) = commands.recv().await else {

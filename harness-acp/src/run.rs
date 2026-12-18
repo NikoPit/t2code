@@ -236,7 +236,7 @@ pub(crate) fn spawn_session(
         .await;
     });
 
-    SessionHandle::new(event_rx, cmd_tx, shutdown)
+    SessionHandle::new(event_rx, cmd_tx, shutdown).with_steering(true)
 }
 
 async fn run_session(
