@@ -56,7 +56,7 @@ impl Tui {
             };
         }
         if let Some(thread) = &self.threads.pending_archive {
-            return match (key.code, key.modifiers.is_empty()) {
+            return match (key.code, (key.modifiers - KeyModifiers::SHIFT).is_empty()) {
                 (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Archive(thread.clone())),
                 (KeyCode::Esc, _) => Some(ThreadAction::CancelArchive),
                 _ => None,
