@@ -63,7 +63,7 @@ pub(crate) struct ModelMetadataCache {
     default_model: Option<String>,
     default_reasoning_effort: Option<String>,
     display_names: HashMap<String, String>,
-    by_session: HashMap<String, (String, String)>,
+    by_session: HashMap<String, (Option<String>, Option<String>)>,
 }
 
 impl ModelMetadataCache {
@@ -73,11 +73,11 @@ impl ModelMetadataCache {
     ) {
         self.display_names.extend(model_display_names(options));
         let (model, effort) = active_thread_model_info(options, &ModelSettings::default());
-        if model != "unknown" {
-            self.default_model = Some(model);
+        if model.is_some() {
+            self.default_model = model;
         }
-        if effort != "default" {
-            self.default_reasoning_effort = Some(effort);
+        if effort.is_some() {
+            self.default_reasoning_effort = effort;
         }
     }
 
@@ -86,10 +86,10 @@ impl ModelMetadataCache {
         session_id: &str,
         options: &[agent_client_protocol::v1::schema::SessionConfigOption],
         fallback: &ModelSettings,
-    ) -> (String, String) {
+    ) -> (Option<String>, Option<String>) {
         self.display_names.extend(model_display_names(options));
         let (model, effort) = active_thread_model_info(options, fallback);
-        if model != "unknown" || effort != "default" {
+        if model.is_some() || effort.is_some() {
             self.by_session
                 .insert(session_id.to_owned(), (model.clone(), effort.clone()));
         }
@@ -100,25 +100,15 @@ impl ModelMetadataCache {
         &self,
         session_id: &str,
         meta: Option<&agent_client_protocol::v1::schema::Meta>,
-    ) -> (String, String) {
+    ) -> (Option<String>, Option<String>) {
         let (meta_model, meta_effort) = meta_model_info(meta, &self.display_names);
         let cached = self.by_session.get(session_id);
         let model = meta_model
-            .or_else(|| {
-                cached
-                    .map(|(model, _)| model.clone())
-                    .filter(|model| model != "unknown")
-            })
-            .or_else(|| self.default_model.clone())
-            .unwrap_or_else(|| "unknown".to_owned());
+            .or_else(|| cached.and_then(|(model, _)| model.clone()))
+            .or_else(|| self.default_model.clone());
         let reasoning_effort = meta_effort
-            .or_else(|| {
-                cached
-                    .map(|(_, effort)| effort.clone())
-                    .filter(|effort| effort != "default")
-            })
-            .or_else(|| self.default_reasoning_effort.clone())
-            .unwrap_or_else(|| "default".to_owned());
+            .or_else(|| cached.and_then(|(_, effort)| effort.clone()))
+            .or_else(|| self.default_reasoning_effort.clone());
         (model, reasoning_effort)
     }
 }
@@ -1669,12 +1659,12 @@ mod tests {
         );
         assert_eq!(threads[1].updated_at, None);
         assert_eq!(threads[0].working_dir, Some(PathBuf::from("/work/alpha")));
-        assert_eq!(threads[0].model, "Model A");
-        assert_eq!(threads[0].reasoning_effort, "low");
+        assert_eq!(threads[0].model.as_deref(), Some("Model A"));
+        assert_eq!(threads[0].reasoning_effort.as_deref(), Some("low"));
         assert_eq!(threads[1].id, "sess-2");
         assert_eq!(threads[1].name, None);
-        assert_eq!(threads[1].model, "Model A");
-        assert_eq!(threads[1].reasoning_effort, "low");
+        assert_eq!(threads[1].model.as_deref(), Some("Model A"));
+        assert_eq!(threads[1].reasoning_effort.as_deref(), Some("low"));
 
         let no_options = MockAgentState {
             supports_options: false,
@@ -1682,8 +1672,8 @@ mod tests {
         }
         .harness();
         let fallback_threads = no_options.list_threads(dir.path()).await.unwrap();
-        assert_eq!(fallback_threads[0].model, "Model A");
-        assert_eq!(fallback_threads[0].reasoning_effort, "low");
+        assert_eq!(fallback_threads[0].model.as_deref(), Some("Model A"));
+        assert_eq!(fallback_threads[0].reasoning_effort.as_deref(), Some("low"));
 
         let repeated = MockAgentState {
             repeat_list_cursor: true,
@@ -1742,8 +1732,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(thread.id, "sess-new");
-        assert_eq!(thread.model, "Model B");
-        assert_eq!(thread.reasoning_effort, "high");
+        assert_eq!(thread.model.as_deref(), Some("Model B"));
+        assert_eq!(thread.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(thread.working_dir.as_deref(), Some(dir.path()));
         assert_eq!(
             *state.set_config_calls.lock().unwrap(),
@@ -2639,8 +2629,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(thread.model, "Model B");
-        assert_eq!(thread.reasoning_effort, "low");
+        assert_eq!(thread.model.as_deref(), Some("Model B"));
+        assert_eq!(thread.reasoning_effort.as_deref(), Some("low"));
         let calls = state.set_config_calls.lock().unwrap().clone();
         assert_eq!(
             calls,

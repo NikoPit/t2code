@@ -648,8 +648,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             })
             .collect();
 
@@ -1635,8 +1635,8 @@ mod tests {
                 name: Some("First one".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             HarnessThread {
                 id: "second".to_owned(),
@@ -1645,8 +1645,8 @@ mod tests {
                 name: Some("Second directory".to_owned()),
                 preview: String::new(),
                 working_dir: Some(second_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             HarnessThread {
                 id: "first-2".to_owned(),
@@ -1655,8 +1655,8 @@ mod tests {
                 name: Some("First two".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
         ];
         threads_mut(&mut ui.app).items.swap(0, 1);
@@ -1699,8 +1699,8 @@ mod tests {
             name: Some("Test thread".to_owned()),
             preview: String::new(),
             working_dir: Some(directory),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         });
 
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
@@ -1728,8 +1728,8 @@ mod tests {
             name: Some("I traced Ghostty. named".to_owned()),
             preview: String::new(),
             working_dir: Some(std::path::PathBuf::from("x")),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(13, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();

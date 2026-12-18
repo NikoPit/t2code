@@ -487,8 +487,8 @@ impl Tui {
                         .filter(|id| !id.is_empty())
                         .unwrap_or_else(|| self.default_harness_id());
                     let current_model = current_thread
-                        .map(|thread| thread.model.clone())
-                        .filter(|model| !model.is_empty() && model != "unknown");
+                        .and_then(|thread| thread.model.clone())
+                        .filter(|model| !model.is_empty());
                     self.threads.models.open(
                         Some(&harness_id),
                         self.app.focused_model_settings(),
