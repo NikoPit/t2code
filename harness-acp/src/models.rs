@@ -50,9 +50,6 @@ pub(crate) fn catalog_from_config_options(options: &[SessionConfigOption]) -> Mo
 
     let current_model = model_select.current_value.to_string();
     let default_model = (!current_model.trim().is_empty()).then_some(current_model);
-    let default_reasoning_effort = default_effort
-        .clone()
-        .unwrap_or_else(|| "default".to_owned());
 
     let mut models = flatten_select_options(model_select)
         .into_iter()
@@ -67,7 +64,7 @@ pub(crate) fn catalog_from_config_options(options: &[SessionConfigOption]) -> Mo
                 id,
                 display_name,
                 reasoning_efforts: reasoning_efforts.clone(),
-                default_reasoning_effort: default_reasoning_effort.clone(),
+                default_reasoning_effort: default_effort.clone(),
             }
         })
         .collect::<Vec<_>>();
@@ -81,7 +78,7 @@ pub(crate) fn catalog_from_config_options(options: &[SessionConfigOption]) -> Mo
                 id: id.clone(),
                 display_name: id.clone(),
                 reasoning_efforts,
-                default_reasoning_effort,
+                default_reasoning_effort: default_effort.clone(),
             },
         );
     }
@@ -96,10 +93,12 @@ pub(crate) fn catalog_from_config_options(options: &[SessionConfigOption]) -> Mo
 }
 
 /// Extracts the active display model name and reasoning effort from config options.
+///
+/// Returns `None` for either value the backend does not report.
 pub(crate) fn active_thread_model_info(
     options: &[SessionConfigOption],
     fallback: &ModelSettings,
-) -> (String, String) {
+) -> (Option<String>, Option<String>) {
     let model = find_select_option(options, is_model_option)
         .and_then(|select| {
             let current = select.current_value.to_string();
@@ -123,8 +122,7 @@ pub(crate) fn active_thread_model_info(
                 .model
                 .clone()
                 .filter(|model| !model.trim().is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_owned());
+        });
 
     let reasoning_effort = find_select_option(options, is_thought_level_option)
         .map(|select| select.current_value.to_string())
@@ -134,8 +132,7 @@ pub(crate) fn active_thread_model_info(
                 .reasoning_effort
                 .clone()
                 .filter(|effort| !effort.trim().is_empty())
-        })
-        .unwrap_or_else(|| "default".to_owned());
+        });
 
     (model, reasoning_effort)
 }
@@ -411,7 +408,10 @@ mod tests {
         assert_eq!(catalog.models[0].display_name, "Model A");
         assert_eq!(catalog.models[1].id, "model-b");
         assert_eq!(catalog.models[1].display_name, "Model B");
-        assert_eq!(catalog.models[1].default_reasoning_effort, "high");
+        assert_eq!(
+            catalog.models[1].default_reasoning_effort.as_deref(),
+            Some("high")
+        );
         assert_eq!(
             catalog.models[1].reasoning_efforts,
             vec![
@@ -427,8 +427,8 @@ mod tests {
         );
 
         let (model, effort) = active_thread_model_info(&options, &ModelSettings::default());
-        assert_eq!(model, "Model B");
-        assert_eq!(effort, "high");
+        assert_eq!(model.as_deref(), Some("Model B"));
+        assert_eq!(effort.as_deref(), Some("high"));
     }
 
     #[test]
@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(catalog.models.len(), 2);
         assert_eq!(catalog.models[0].id, "custom-model");
         assert_eq!(catalog.models[0].display_name, "custom-model");
-        assert_eq!(catalog.models[0].default_reasoning_effort, "default");
+        assert_eq!(catalog.models[0].default_reasoning_effort, None);
         assert_eq!(
             catalog.default_settings.model.as_deref(),
             Some("custom-model")
@@ -462,6 +462,10 @@ mod tests {
         let catalog = catalog_from_config_options(&[]);
         assert!(catalog.models.is_empty());
         assert_eq!(catalog.default_settings, ModelSettings::default());
+
+        let (model, effort) = active_thread_model_info(&[], &ModelSettings::default());
+        assert_eq!(model, None);
+        assert_eq!(effort, None);
     }
 
     #[test]
@@ -487,7 +491,7 @@ mod tests {
         .unwrap();
 
         let (model, effort) = active_thread_model_info(&options, &ModelSettings::default());
-        assert_eq!(model, "GPT-5");
-        assert_eq!(effort, "medium");
+        assert_eq!(model.as_deref(), Some("GPT-5"));
+        assert_eq!(effort.as_deref(), Some("medium"));
     }
 }

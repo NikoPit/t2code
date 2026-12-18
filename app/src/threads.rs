@@ -296,10 +296,10 @@ impl crate::App {
                 if thread.preview.trim().is_empty() {
                     thread.preview.clone_from(&current.preview);
                 }
-                if thread.model == "unknown" && current.model != "unknown" {
+                if thread.model.is_none() {
                     thread.model.clone_from(&current.model);
                 }
-                if thread.reasoning_effort == "default" && current.reasoning_effort != "default" {
+                if thread.reasoning_effort.is_none() {
                     thread
                         .reasoning_effort
                         .clone_from(&current.reasoning_effort);
@@ -452,11 +452,10 @@ impl crate::App {
                     if thread.preview.trim().is_empty() {
                         thread.preview.clone_from(&current.preview);
                     }
-                    if thread.model == "unknown" && current.model != "unknown" {
+                    if thread.model.is_none() {
                         thread.model.clone_from(&current.model);
                     }
-                    if thread.reasoning_effort == "default" && current.reasoning_effort != "default"
-                    {
+                    if thread.reasoning_effort.is_none() {
                         thread
                             .reasoning_effort
                             .clone_from(&current.reasoning_effort);
@@ -727,8 +726,8 @@ mod tests {
             name: None,
             preview: String::new(),
             working_dir: Some(PathBuf::from(working_dir)),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         }
     }
 
@@ -1008,8 +1007,8 @@ mod tests {
     fn thread_refresh_preserves_known_model_and_reasoning_effort() {
         let mut app = App::new(PathBuf::from("workspace"), crate::Config::default());
         let mut known = thread("thread-1", "workspace");
-        known.model = "GPT-5".to_owned();
-        known.reasoning_effort = "high".to_owned();
+        known.model = Some("GPT-5".to_owned());
+        known.reasoning_effort = Some("high".to_owned());
         app.open_created_thread(known.clone());
 
         let mut refreshed = thread("thread-1", "workspace");
@@ -1027,10 +1026,13 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(current.name.as_deref(), Some("Saved title"));
-        assert_eq!(current.model, "GPT-5");
-        assert_eq!(current.reasoning_effort, "high");
-        assert_eq!(app.threads.items[0].model, "GPT-5");
-        assert_eq!(app.threads.items[0].reasoning_effort, "high");
+        assert_eq!(current.model.as_deref(), Some("GPT-5"));
+        assert_eq!(current.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(app.threads.items[0].model.as_deref(), Some("GPT-5"));
+        assert_eq!(
+            app.threads.items[0].reasoning_effort.as_deref(),
+            Some("high")
+        );
     }
 
     #[test]
@@ -1297,8 +1299,8 @@ mod tests {
                 name: Some("Codex thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
-                model: "gpt-5".to_owned(),
-                reasoning_effort: "high".to_owned(),
+                model: Some("gpt-5".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
             }]),
             created_thread: Some(HarnessThread {
                 id: "codex-new".to_owned(),
@@ -1307,8 +1309,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
-                model: "gpt-5".to_owned(),
-                reasoning_effort: "high".to_owned(),
+                model: Some("gpt-5".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
             }),
             ..TestHarness::default()
         });
@@ -1322,8 +1324,8 @@ mod tests {
                 name: Some("Antigravity thread".to_owned()),
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
-                model: "gemini-3".to_owned(),
-                reasoning_effort: "medium".to_owned(),
+                model: Some("gemini-3".to_owned()),
+                reasoning_effort: Some("medium".to_owned()),
             }]),
             created_thread: Some(HarnessThread {
                 id: "agy-new".to_owned(),
@@ -1332,8 +1334,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: Some(PathBuf::from("workspace")),
-                model: "gemini-3".to_owned(),
-                reasoning_effort: "medium".to_owned(),
+                model: Some("gemini-3".to_owned()),
+                reasoning_effort: Some("medium".to_owned()),
             }),
             ..TestHarness::default()
         });

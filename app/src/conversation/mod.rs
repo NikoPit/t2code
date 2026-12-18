@@ -404,8 +404,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: None,
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             LoadedThread {
                 messages: vec![ThreadMessage {
@@ -801,8 +801,8 @@ mod tests {
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation
@@ -904,8 +904,8 @@ mod tests {
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation

@@ -74,7 +74,8 @@ pub struct HarnessModel {
     pub id: String,
     pub display_name: String,
     pub reasoning_efforts: Vec<ReasoningEffort>,
-    pub default_reasoning_effort: String,
+    /// Reasoning effort the backend reports as the default, when it reports one.
+    pub default_reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,8 +148,10 @@ pub struct HarnessThread {
     /// First user message, matched by thread search.
     pub preview: String,
     pub working_dir: Option<PathBuf>,
-    pub model: String,
-    pub reasoning_effort: String,
+    /// Model the backend reports for the thread, when it reports one.
+    pub model: Option<String>,
+    /// Reasoning effort the backend reports for the thread, when it reports one.
+    pub reasoning_effort: Option<String>,
 }
 
 impl HarnessThread {

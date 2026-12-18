@@ -1217,8 +1217,8 @@ mod tests {
             name: Some("First one".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir.clone()),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let second = HarnessThread {
             id: "second".to_owned(),
@@ -1227,8 +1227,8 @@ mod tests {
             name: Some("Second directory".to_owned()),
             preview: String::new(),
             working_dir: Some(second_dir.clone()),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let first_again = HarnessThread {
             id: "first-2".to_owned(),
@@ -1237,8 +1237,8 @@ mod tests {
             name: Some("First two".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let harness = TestHarness {
             listed_threads: Some(vec![first, second, first_again]),

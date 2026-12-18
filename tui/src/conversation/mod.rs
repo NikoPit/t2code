@@ -1171,14 +1171,16 @@ fn harness_footer(
 ) -> String {
     let model = model_display_name
         .or(model_settings.model.as_deref())
-        .or_else(|| thread.map(|thread| thread.model.as_str()))
-        .unwrap_or("unknown");
+        .or_else(|| thread.and_then(|thread| thread.model.as_deref()));
     let reasoning_effort = model_settings
         .reasoning_effort
         .as_deref()
-        .or_else(|| thread.map(|thread| thread.reasoning_effort.as_str()))
-        .unwrap_or("default");
-    format!("{model} {reasoning_effort}")
+        .or_else(|| thread.and_then(|thread| thread.reasoning_effort.as_deref()));
+    [model, reasoning_effort]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -1666,8 +1668,8 @@ mod tests {
             name: Some("New thread".to_owned()),
             preview: String::new(),
             working_dir: None,
-            model: "gpt-6.1-sol".to_owned(),
-            reasoning_effort: "xhigh".to_owned(),
+            model: Some("gpt-6.1-sol".to_owned()),
+            reasoning_effort: Some("xhigh".to_owned()),
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
@@ -2270,8 +2272,8 @@ mod tests {
             .as_mut()
             .unwrap();
         thread.working_dir = Some(thread_working_dir.clone());
-        thread.model = "gpt-6.1-sol".to_owned();
-        thread.reasoning_effort = "xhigh".to_owned();
+        thread.model = Some("gpt-6.1-sol".to_owned());
+        thread.reasoning_effort = Some("xhigh".to_owned());
         let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 

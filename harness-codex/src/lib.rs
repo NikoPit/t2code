@@ -138,14 +138,14 @@ mod tests {
         let listed_cold = harness.list_threads(dir.path()).await.unwrap();
         eprintln!("cold list_threads OK: {} threads", listed_cold.len());
         for thread in &listed_cold {
-            assert_ne!(
-                thread.model, "unknown",
-                "listed thread {} had unknown model",
+            assert!(
+                thread.model.is_some(),
+                "listed thread {} had no reported model",
                 thread.id
             );
-            assert_ne!(
-                thread.reasoning_effort, "default",
-                "listed thread {} had default reasoning_effort",
+            assert!(
+                thread.reasoning_effort.is_some(),
+                "listed thread {} had no reported reasoning_effort",
                 thread.id
             );
         }
@@ -174,8 +174,8 @@ mod tests {
                 .create_thread(dir.path(), &alt_settings, PermissionMode::Auto)
                 .await
                 .unwrap();
-            assert_ne!(turnless.model, "unknown");
-            assert_ne!(turnless.reasoning_effort, "default");
+            assert!(turnless.model.is_some());
+            assert!(turnless.reasoning_effort.is_some());
             let empty_history = harness.load_thread(dir.path(), &turnless.id).await.unwrap();
             assert!(
                 empty_history.messages.is_empty(),
@@ -186,7 +186,7 @@ mod tests {
                 .await
                 .unwrap();
             eprintln!(
-                "turnless lifecycle OK: id={} model={} effort={}",
+                "turnless lifecycle OK: id={} model={:?} effort={:?}",
                 turnless.id, turnless.model, turnless.reasoning_effort
             );
         }
@@ -206,9 +206,9 @@ mod tests {
             .await
             .unwrap();
         assert!(!created.id.is_empty());
-        assert_ne!(created.model, "unknown");
+        assert!(created.model.is_some());
         eprintln!(
-            "create_thread OK: id={} model={} effort={}",
+            "create_thread OK: id={} model={:?} effort={:?}",
             created.id, created.model, created.reasoning_effort
         );
 

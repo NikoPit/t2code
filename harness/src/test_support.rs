@@ -58,8 +58,8 @@ pub fn test_thread() -> HarnessThread {
         name: Some("Test thread".to_owned()),
         preview: "First prompt".to_owned(),
         working_dir: Some(std::env::temp_dir()),
-        model: "unknown".to_owned(),
-        reasoning_effort: "default".to_owned(),
+        model: None,
+        reasoning_effort: None,
     }
 }
 
@@ -113,7 +113,7 @@ impl Harness for TestHarness {
                         description: format!("{effort} reasoning"),
                     })
                     .collect(),
-                default_reasoning_effort: "low".to_owned(),
+                default_reasoning_effort: Some("low".to_owned()),
             }],
             default_settings: ModelSettings {
                 model: Some("test-model".to_owned()),
