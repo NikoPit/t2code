@@ -36,8 +36,8 @@ pub(crate) fn wrap_with_indent(
     subsequent_indent: &str,
 ) -> Vec<String> {
     let width = usize::from(width)
-        .max(initial_indent.chars().count().saturating_add(1))
-        .max(subsequent_indent.chars().count().saturating_add(1));
+        .max(UnicodeWidthStr::width(initial_indent).saturating_add(1))
+        .max(UnicodeWidthStr::width(subsequent_indent).saturating_add(1));
 
     if text.is_empty() {
         return vec![initial_indent.to_owned()];
@@ -76,7 +76,8 @@ pub(crate) fn wrap_styled_line(
     first_message_line: bool,
     prefix: (&str, Style),
 ) -> Vec<Line<'static>> {
-    let max_width = usize::from(width).max(3);
+    let prefix_width = UnicodeWidthStr::width(prefix.0);
+    let max_width = usize::from(width).max(prefix_width.saturating_add(1));
     let mut source_chars = Vec::new();
     for span in &source.spans {
         source_chars.extend(
@@ -100,7 +101,7 @@ pub(crate) fn wrap_styled_line(
 
     let mut output = Vec::new();
     let mut current = Vec::<(String, Style)>::new();
-    let mut current_width = UnicodeWidthStr::width(prefix.0);
+    let mut current_width = prefix_width;
     let mut has_word = false;
     let mut first_wrapped_line = first_message_line;
     let mut pending_whitespace = Vec::<(char, Style)>::new();
@@ -136,7 +137,7 @@ pub(crate) fn wrap_styled_line(
                 std::mem::take(&mut current),
             ));
             first_wrapped_line = false;
-            current_width = 2;
+            current_width = prefix_width;
             has_word = false;
         } else {
             append_characters(&mut current, &pending_whitespace);
@@ -154,7 +155,7 @@ pub(crate) fn wrap_styled_line(
                     std::mem::take(&mut current),
                 ));
                 first_wrapped_line = false;
-                current_width = 2;
+                current_width = prefix_width;
             }
             append_char(&mut current, character, style);
             current_width += character_width;
@@ -207,7 +208,10 @@ fn make_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{display_path, ellipsis_line, truncate_with_ellipsis, wrap_with_indent};
+    use super::{
+        display_path, ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent,
+    };
+    use ratatui::{style::Style, text::Line};
     use std::path::Path;
     use unicode_width::UnicodeWidthStr;
 
@@ -277,5 +281,52 @@ mod tests {
             wrap_with_indent("I traced Ghostty. named", 13, "- ", "  "),
             ["- I traced", "  Ghostty.", "  named"]
         );
+    }
+
+    #[test]
+    fn wrap_with_indent_clamps_width_by_display_width_for_wide_indents() {
+        assert_eq!(wrap_with_indent("a b", 2, "你好", "  "), ["你好a", "  b"]);
+        assert_eq!(
+            wrap_with_indent("x y a b", 2, "  ", "你好"),
+            ["  x y", "你好a", "你好b"]
+        );
+    }
+
+    #[test]
+    fn wrap_styled_line_tracks_prefix_width_on_continuation_lines() {
+        let line_text = |line: &Line<'_>| -> String {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect()
+        };
+
+        let wrapped = wrap_styled_line(
+            &Line::raw("abcd efgh ijkl"),
+            8,
+            true,
+            ("    ", Style::default()),
+        );
+        let rendered: Vec<String> = wrapped.iter().map(line_text).collect();
+        assert_eq!(rendered, ["    abcd", "    efgh", "    ijkl"]);
+        assert!(
+            rendered
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 8)
+        );
+
+        let wrapped =
+            wrap_styled_line(&Line::raw("abcdefgh"), 8, true, ("你好 ", Style::default()));
+        let rendered: Vec<String> = wrapped.iter().map(line_text).collect();
+        assert_eq!(rendered, ["你好 abc", "     def", "     gh"]);
+        assert!(
+            rendered
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 8)
+        );
+
+        let wrapped = wrap_styled_line(&Line::raw("ab"), 1, true, ("    ", Style::default()));
+        let rendered: Vec<String> = wrapped.iter().map(line_text).collect();
+        assert_eq!(rendered, ["    a", "    b"]);
     }
 }
