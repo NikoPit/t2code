@@ -417,7 +417,7 @@ impl Tui {
         };
         let decision = match key.code {
             KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Allow),
-            KeyCode::Char('a' | 'A') if approval.allow_for_session => {
+            KeyCode::Char('a' | 'A') if approval.can_allow_for_session => {
                 Some(ApprovalDecision::AllowForSession)
             }
             KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),

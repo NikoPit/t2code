@@ -1053,7 +1053,7 @@ async fn forward_permission(
         &permission,
         reducer.tool_call(&permission.tool_call.tool_call_id),
     );
-    let allow_for_session = permission
+    let can_allow_for_session = permission
         .options
         .iter()
         .any(|option| option.kind == PermissionOptionKind::AllowAlways);
@@ -1070,7 +1070,7 @@ async fn forward_permission(
         .send(RunEvent::ApprovalRequired(ApprovalRequest {
             id: id.clone(),
             description,
-            allow_for_session,
+            can_allow_for_session,
         }))
         .await
         .is_err()

@@ -1345,7 +1345,7 @@ mod tests {
         ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval".to_owned(),
             description: "cargo test".to_owned(),
-            allow_for_session: false,
+            can_allow_for_session: false,
         })));
 
         for event in [
@@ -1893,7 +1893,7 @@ mod tests {
             ));
         }
 
-        for (id, allow_for_session, answer, decision) in [
+        for (id, can_allow_for_session, answer, decision) in [
             ("allow", false, 'y', ApprovalDecision::Allow),
             ("deny", false, 'n', ApprovalDecision::Deny),
             ("always", true, 'a', ApprovalDecision::AllowForSession),
@@ -1902,12 +1902,12 @@ mod tests {
             ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: id.to_owned(),
                 description: "cargo test".to_owned(),
-                allow_for_session,
+                can_allow_for_session,
             })));
             assert_eq!(ui.conversation.history_scroll, 5);
             dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
-            if !allow_for_session {
+            if !can_allow_for_session {
                 dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
                 dispatch(&mut ui, key(KeyCode::Char('A')), &harness).await;
                 assert!(commands.try_recv().is_err());
@@ -2310,7 +2310,7 @@ mod tests {
             RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-1".to_owned(),
                 description: "$ cargo test".to_owned(),
-                allow_for_session: false,
+                can_allow_for_session: false,
             }),
         );
         for (width, height) in [(1, 1), (20, 8), (100, 28)] {
@@ -2371,7 +2371,7 @@ mod tests {
             RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-1".to_owned(),
                 description: "$ cargo test".to_owned(),
-                allow_for_session: true,
+                can_allow_for_session: true,
             }),
         );
         let (width, height) = (100, 28);
@@ -2452,7 +2452,7 @@ mod tests {
                 id: "approval-1".to_owned(),
                 description: "$ cargo test --workspace\n\nDownload dependencies with network access before running the full test suite.\nRequested write access: /tmp/t2code-tests"
                     .to_owned(),
-                allow_for_session: false,
+                can_allow_for_session: false,
             }),
         );
         for height in [8, 28] {

@@ -1991,7 +1991,7 @@ mod tests {
         while let Some(event) = handle.next_event().await {
             if let RunEvent::ApprovalRequired(request) = &event {
                 assert_eq!(request.description, "$ cargo test");
-                assert!(!request.allow_for_session);
+                assert!(!request.can_allow_for_session);
                 handle
                     .respond(request.id.clone(), ApprovalDecision::Allow)
                     .await
@@ -2646,7 +2646,7 @@ mod tests {
         while let Some(event) = handle.next_event().await {
             match event {
                 RunEvent::ApprovalRequired(request) => {
-                    assert!(request.allow_for_session);
+                    assert!(request.can_allow_for_session);
                     saw_approval = true;
                     handle
                         .respond(request.id, ApprovalDecision::AllowForSession)

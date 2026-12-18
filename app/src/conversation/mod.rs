@@ -326,7 +326,7 @@ mod tests {
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "background".to_owned(),
             description: "Approve background work".to_owned(),
-            allow_for_session: false,
+            can_allow_for_session: false,
         }));
         app.apply_run_event(RunEvent::ApprovalResolved {
             id: "background".to_owned(),
@@ -746,7 +746,7 @@ mod tests {
         app.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
-            allow_for_session: false,
+            can_allow_for_session: false,
         })));
         app.apply_run_update(Some(RunEvent::Status(AgentStatus::Working)));
         drop(events);
@@ -816,7 +816,7 @@ mod tests {
             .send(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-1".to_owned(),
                 description: "cargo test".to_owned(),
-                allow_for_session: false,
+                can_allow_for_session: false,
             }))
             .await
             .unwrap();
@@ -1255,7 +1255,7 @@ mod tests {
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
-            allow_for_session: false,
+            can_allow_for_session: false,
         }));
         assert_eq!(
             app.conversation
@@ -1299,7 +1299,7 @@ mod tests {
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-2".to_owned(),
             description: "cargo clippy".to_owned(),
-            allow_for_session: true,
+            can_allow_for_session: true,
         }));
         app.respond_to_approval("approval-2".to_owned(), ApprovalDecision::AllowForSession)
             .await

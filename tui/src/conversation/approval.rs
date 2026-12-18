@@ -11,7 +11,8 @@ use crate::wrapping::{ellipsis_line, wrap_with_indent};
 
 pub(super) struct ApprovalPrompt {
     lines: Vec<Line<'static>>,
-    allow_for_session: bool,
+    /// Whether the action bar should offer the `always a` (allow for session) option.
+    show_allow_for_session: bool,
 }
 
 impl ApprovalPrompt {
@@ -35,7 +36,7 @@ impl ApprovalPrompt {
         lines.push(Line::default());
         Self {
             lines,
-            allow_for_session: request.allow_for_session,
+            show_allow_for_session: request.can_allow_for_session,
         }
     }
 
@@ -96,7 +97,7 @@ impl ApprovalPrompt {
             Span::styled("allow ", action_style),
             Span::styled("y", key_style),
         ];
-        if self.allow_for_session {
+        if self.show_allow_for_session {
             spans.push(separator.clone());
             spans.push(Span::styled("always ", action_style));
             spans.push(Span::styled("a", key_style));
