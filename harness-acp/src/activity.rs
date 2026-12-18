@@ -94,7 +94,9 @@ pub(crate) fn tool_call_activities(
                     id,
                     AgentActivity {
                         status,
-                        kind: AgentActivityKind::FileChange { change },
+                        kind: AgentActivityKind::FileChange {
+                            changes: vec![change],
+                        },
                     },
                 )
             })
@@ -577,11 +579,11 @@ mod tests {
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::FileChange {
-                    change: FileChange {
+                    changes: vec![FileChange {
                         path: "src/new.rs".to_owned(),
                         kind: FileChangeKind::Added,
                         diff: "+fn main() {}".to_owned(),
-                    },
+                    }],
                 },
             }
         );
@@ -591,11 +593,11 @@ mod tests {
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::FileChange {
-                    change: FileChange {
+                    changes: vec![FileChange {
                         path: "src/lib.rs".to_owned(),
                         kind: FileChangeKind::Modified,
                         diff: "-old line\n+new line".to_owned(),
-                    },
+                    }],
                 },
             }
         );
@@ -605,11 +607,11 @@ mod tests {
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::FileChange {
-                    change: FileChange {
+                    changes: vec![FileChange {
                         path: "src/old.rs".to_owned(),
                         kind: FileChangeKind::Deleted,
                         diff: "-gone".to_owned(),
-                    },
+                    }],
                 },
             }
         );

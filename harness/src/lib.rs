@@ -28,11 +28,26 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Controls how a harness backend handles tool approvals and sandbox permissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Restrict to read-only operations; writes and modifications require approval.
+    ReadOnly,
+    /// Automatically allow edits and commands within the workspace; ask for approval for
+    /// out-of-workspace or risky actions.
+    #[default]
+    Auto,
+    /// Unrestricted access without sandbox or approval prompts.
+    FullAccess,
+}
+
 #[derive(Debug, Clone)]
 pub struct PromptInput {
     pub prompt: String,
     pub images: Vec<PromptImage>,
     pub model_settings: ModelSettings,
+    pub permission_mode: PermissionMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +96,9 @@ pub struct LoadedThread {
     pub context_usage: Option<ContextUsage>,
     /// Title the harness reported while loading history, when it reported one.
     pub title: Option<String>,
+    /// When `true`, the backend reports a turn is already running on this thread and the app
+    /// should immediately attach a session.
+    pub active_turn: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,7 +222,7 @@ pub enum AgentActivityKind {
         exit_code: Option<i32>,
     },
     FileChange {
-        change: FileChange,
+        changes: Vec<FileChange>,
     },
     Search {
         name: String,
@@ -321,6 +339,10 @@ impl AgentStatus {
     }
 }
 
+/// Per-session event delivered through an open [`SessionHandle`].
+///
+/// Covers turn output, activities, approvals, elicitations, and in-session thread updates.
+/// For harness-wide, out-of-session notifications, see [`HarnessEvent`].
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(AgentStatus),
@@ -521,6 +543,21 @@ impl Drop for SessionHandle {
     }
 }
 
+/// Harness-wide, out-of-session notification pushed by a backend.
+///
+/// Delivered through [`Harness::subscribe`] for thread index and lifecycle changes regardless of
+/// whether any [`SessionHandle`] is open. For per-session turn events, see [`RunEvent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessEvent {
+    /// A thread was created or updated on the backend.
+    ThreadUpdated(HarnessThread),
+    /// A thread was removed or archived on the backend.
+    ThreadRemoved {
+        harness_id: HarnessId,
+        thread_id: String,
+    },
+}
+
 #[async_trait]
 pub trait Harness: Send + Sync {
     fn id(&self) -> &'static str;
@@ -542,6 +579,7 @@ pub trait Harness: Send + Sync {
         &self,
         working_dir: &Path,
         settings: &ModelSettings,
+        permission_mode: PermissionMode,
     ) -> Result<HarnessThread>;
 
     async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
@@ -550,6 +588,16 @@ pub trait Harness: Send + Sync {
 
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
+
+    /// Subscribes to harness-wide [`HarnessEvent`]s, when supported by the backend.
+    ///
+    /// Per-session [`RunEvent`]s are delivered through [`SessionHandle`] instead.
+    fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {
+        None
+    }
+
+    /// Gracefully terminates any persistent backend resources (such as a shared app server).
+    async fn shutdown(&self);
 }
 
 /// Ordered collection of harnesses available to the application.
@@ -680,6 +728,7 @@ mod tests {
             &self,
             _working_dir: &Path,
             _settings: &ModelSettings,
+            _permission_mode: PermissionMode,
         ) -> Result<HarnessThread> {
             Err(HarnessError::NotInstalled.into())
         }
@@ -699,6 +748,8 @@ mod tests {
         ) -> Result<SessionHandle> {
             Err(HarnessError::NotInstalled.into())
         }
+
+        async fn shutdown(&self) {}
     }
 
     #[test]

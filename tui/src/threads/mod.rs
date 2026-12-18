@@ -1480,7 +1480,7 @@ mod tests {
             .await
             .is_quit()
         );
-        ui.app.shutdown().await;
+        ui.app.shutdown(&harness).await;
         drop(ui);
 
         let mut reopened = Tui::new(

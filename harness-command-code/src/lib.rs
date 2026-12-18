@@ -7,6 +7,7 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Command Code",
         default_command: "cmd",
         default_args: ["acp"],
+        permission_modes: None,
     }
 }
 

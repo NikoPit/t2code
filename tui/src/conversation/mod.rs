@@ -21,6 +21,7 @@ mod approval;
 mod commands;
 mod elicitation;
 mod input;
+mod permissions;
 pub(crate) use input::image_preview;
 
 use self::activity::render_activity;
@@ -61,6 +62,7 @@ pub(super) struct ConversationView {
     working_dir: std::path::PathBuf,
     pub(super) command_suggestion_selected: usize,
     pub(super) context_open: bool,
+    pub(crate) permissions: permissions::PermissionPicker,
     elicitation: Option<ElicitationState>,
 }
 
@@ -114,6 +116,7 @@ impl Default for ConversationView {
             working_dir: std::path::PathBuf::from("."),
             command_suggestion_selected: 0,
             context_open: false,
+            permissions: permissions::PermissionPicker::default(),
             elicitation: None,
         }
     }
@@ -368,6 +371,9 @@ impl ConversationView {
         frame.render_widget(Paragraph::new(Text::from(marker_lines)), area);
         if self.context_open {
             draw_context_popup(frame, conversation.context_usage.as_ref());
+        }
+        if self.permissions.is_open() {
+            self.permissions.draw(frame);
         }
     }
 
@@ -2179,11 +2185,11 @@ mod tests {
                         activity: AgentActivity {
                             status: Some(status),
                             kind: AgentActivityKind::FileChange {
-                                change: t2code_harness::FileChange {
+                                changes: vec![t2code_harness::FileChange {
                                     path: path.to_owned(),
                                     kind: FileChangeKind::Modified,
                                     diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
-                                },
+                                }],
                             },
                         },
                     },

@@ -13,7 +13,7 @@ pub mod test_support;
 
 use std::path::{Path, PathBuf};
 
-use t2code_harness::{HarnessId, HarnessSet, ModelSettings};
+use t2code_harness::{HarnessId, HarnessSet, ModelSettings, PermissionMode};
 
 pub struct App {
     working_dir: PathBuf,
@@ -30,7 +30,7 @@ impl App {
             worktree_settings: worktrees::WorktreeSettings::new(&working_dir),
             working_dir,
             threads: threads::Threads::new(),
-            conversation: conversation::Conversation::new(),
+            conversation: conversation::Conversation::new(config.permission_mode),
             new_thread_model: new_thread_model::NewThreadModelStore::default(),
             config,
         }
@@ -42,6 +42,20 @@ impl App {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn focused_permission_mode(&self) -> PermissionMode {
+        self.conversation
+            .focused_session()
+            .map_or(self.config.permission_mode, |session| {
+                session.permission_mode
+            })
+    }
+
+    pub fn set_focused_permission_mode(&mut self, mode: PermissionMode) {
+        if let Some(session) = self.conversation.focused_session_mut() {
+            session.permission_mode = mode;
+        }
     }
 
     pub fn threads(&self) -> &threads::Threads {

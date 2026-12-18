@@ -2690,6 +2690,7 @@ dependencies = [
  "anyhow",
  "directories",
  "serde",
+ "t2code-harness",
  "toml",
 ]
 

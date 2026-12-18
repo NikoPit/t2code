@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -6,8 +7,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Harness, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog, ModelSettings,
-    ReasoningEffort, SessionCommand, SessionHandle, ThreadMessage, ThreadMessageContent,
+    Harness, HarnessEvent, HarnessId, HarnessModel, HarnessThread, LoadedThread, ModelCatalog,
+    ModelSettings, PermissionMode, ReasoningEffort, RunEvent, SessionCommand, SessionHandle,
+    ThreadMessage, ThreadMessageContent,
 };
 
 #[derive(Default)]
@@ -19,12 +21,19 @@ pub struct TestHarness {
     pub started_working_dirs: Arc<Mutex<Vec<std::path::PathBuf>>>,
     pub created_working_dirs: Mutex<Vec<std::path::PathBuf>>,
     pub created_settings: Mutex<Vec<ModelSettings>>,
+    pub created_permission_modes: Mutex<Vec<PermissionMode>>,
     pub started_settings: Arc<Mutex<Vec<ModelSettings>>>,
+    pub started_permission_modes: Arc<Mutex<Vec<PermissionMode>>>,
     pub model_catalog: Option<ModelCatalog>,
     pub loaded_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
+    pub loaded_thread_active_turn: bool,
+    pub opened_sessions: Arc<Mutex<Vec<(std::path::PathBuf, String)>>>,
+    pub session_event_tx: Arc<Mutex<Option<mpsc::Sender<RunEvent>>>>,
+    pub event_rx: Mutex<Option<mpsc::Receiver<HarnessEvent>>>,
     pub archived_threads: Mutex<Vec<(std::path::PathBuf, String)>>,
     pub session_forks: Arc<Mutex<Vec<String>>>,
     pub closed_sessions: Arc<Mutex<Vec<String>>>,
+    pub shutdown_calls: Arc<AtomicUsize>,
     pub listed_threads: Option<Vec<HarnessThread>>,
     pub created_thread: Option<HarnessThread>,
     pub list_gate: Option<Arc<Semaphore>>,
@@ -117,8 +126,13 @@ impl Harness for TestHarness {
         &self,
         working_dir: &std::path::Path,
         settings: &ModelSettings,
+        permission_mode: PermissionMode,
     ) -> Result<HarnessThread> {
         self.created_settings.lock().unwrap().push(settings.clone());
+        self.created_permission_modes
+            .lock()
+            .unwrap()
+            .push(permission_mode);
         self.created_working_dirs
             .lock()
             .unwrap()
@@ -163,6 +177,7 @@ impl Harness for TestHarness {
             }],
             context_usage: None,
             title: None,
+            active_turn: self.loaded_thread_active_turn,
         })
     }
 
@@ -171,7 +186,12 @@ impl Harness for TestHarness {
         working_dir: &std::path::Path,
         thread_id: &str,
     ) -> Result<SessionHandle> {
+        self.opened_sessions
+            .lock()
+            .unwrap()
+            .push((working_dir.to_owned(), thread_id.to_owned()));
         let started_settings = Arc::clone(&self.started_settings);
+        let started_permission_modes = Arc::clone(&self.started_permission_modes);
         let started_threads = Arc::clone(&self.started_threads);
         let started_prompts = Arc::clone(&self.started_prompts);
         let started_working_dirs = Arc::clone(&self.started_working_dirs);
@@ -179,7 +199,8 @@ impl Harness for TestHarness {
         let closed_sessions = Arc::clone(&self.closed_sessions);
         let working_dir = working_dir.to_owned();
         let thread_id = thread_id.to_owned();
-        let (event_tx, events) = mpsc::channel(1);
+        let (event_tx, events) = mpsc::channel(16);
+        *self.session_event_tx.lock().unwrap() = Some(event_tx.clone());
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
@@ -191,6 +212,10 @@ impl Harness for TestHarness {
                     command = cmd_rx.recv() => match command {
                         Some(SessionCommand::Prompt { input, ack }) => {
                             started_settings.lock().unwrap().push(input.model_settings);
+                            started_permission_modes
+                                .lock()
+                                .unwrap()
+                                .push(input.permission_mode);
                             started_threads.lock().unwrap().push(thread_id.clone());
                             started_prompts.lock().unwrap().push(input.prompt);
                             started_working_dirs.lock().unwrap().push(working_dir.clone());
@@ -212,5 +237,13 @@ impl Harness for TestHarness {
             }
         });
         Ok(SessionHandle::new(events, cmd_tx, shutdown).with_steering(false))
+    }
+
+    fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {
+        self.event_rx.lock().unwrap().take()
+    }
+
+    async fn shutdown(&self) {
+        self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
     }
 }

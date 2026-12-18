@@ -88,6 +88,8 @@ pub enum ElicitationFieldKind {
         max_length: Option<u32>,
         pattern: Option<String>,
         format: Option<ElicitationStringFormat>,
+        /// Whether sensitive values should be masked in the UI while editing and in previews.
+        secret: bool,
     },
     SingleSelect {
         options: Vec<ElicitationOption>,

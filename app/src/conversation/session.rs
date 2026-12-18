@@ -6,7 +6,8 @@ use std::{
 use t2code_harness::{
     ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ContextUsage,
     ElicitationAction, ElicitationRequest, Harness, HarnessThread, LoadedThread, ModelSettings,
-    PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessageContent,
+    PermissionMode, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
+    ThreadMessageContent,
 };
 
 use super::{
@@ -73,6 +74,7 @@ pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
     pub(crate) pending_listing: bool,
     pub(crate) model_settings: ModelSettings,
+    pub permission_mode: PermissionMode,
     pub current_thread: Option<HarnessThread>,
     pub transcript: Vec<TranscriptEntry>,
     pub pending_steers: Vec<PendingSteer>,
@@ -88,11 +90,12 @@ pub struct ThreadSession {
 }
 
 impl ThreadSession {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(permission_mode: PermissionMode) -> Self {
         Self {
             thread_id_aliases: HashSet::new(),
             pending_listing: false,
             model_settings: ModelSettings::default(),
+            permission_mode,
             current_thread: None,
             transcript: Vec::new(),
             pending_steers: Vec::new(),
@@ -147,6 +150,12 @@ impl ThreadSession {
 
     pub fn has_active_turn(&self) -> bool {
         matches!(self.session, SessionState::InTurn(_))
+    }
+
+    /// Attaches an already-open session handle for a turn that is currently running.
+    pub(crate) fn attach_active_turn(&mut self, handle: SessionHandle) {
+        self.session = SessionState::InTurn(handle);
+        self.status = Some(AgentStatus::Working);
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -544,6 +553,7 @@ impl ThreadSession {
             prompt,
             images,
             model_settings: self.model_settings.clone(),
+            permission_mode: self.permission_mode,
         };
 
         if let Some(session) = self.session.handle() {
