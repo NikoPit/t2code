@@ -1641,7 +1641,10 @@ mod tests {
             id: "async-question".to_owned(),
         });
         let text = "VS Code".to_owned();
-        app.apply_run_event(RunEvent::UserMessage { text: text.clone() });
+        app.apply_run_event(RunEvent::UserMessage {
+            text: text.clone(),
+            images: Vec::new(),
+        });
         let entry = app
             .conversation
             .focused_session()

@@ -356,9 +356,11 @@ pub enum RunEvent {
         item_id: TranscriptMessageId,
         text: String,
     },
-    /// A user message to append without sending another prompt.
+    /// A user message to append without sending another prompt, for example an
+    /// elicitation answer the backend echoes back.
     UserMessage {
         text: String,
+        images: Vec<PromptImage>,
     },
     Activity {
         item_id: TranscriptMessageId,

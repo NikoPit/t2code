@@ -280,14 +280,8 @@ impl ThreadSession {
                     content: TranscriptContent::Assistant { text },
                 });
             }
-            RunEvent::UserMessage { text } => {
-                self.push_local_entry(
-                    "user-message",
-                    TranscriptContent::User {
-                        text,
-                        images: Vec::new(),
-                    },
-                );
+            RunEvent::UserMessage { text, images } => {
+                self.push_local_entry("user-message", TranscriptContent::User { text, images });
                 self.active_run_transcript_start = self.transcript.len();
             }
             RunEvent::Activity { item_id, activity } => {
