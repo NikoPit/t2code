@@ -10,8 +10,7 @@ use crate::conversation::ThreadSession;
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
 use t2code_harness::{
-    Capabilities, Harness, HarnessError, HarnessEvent, HarnessId, HarnessSet, HarnessThread,
-    LoadedThread, SessionHandle,
+    HarnessError, HarnessEvent, HarnessId, HarnessSet, HarnessThread, LoadedThread, SessionHandle,
 };
 
 /// Result of loading a thread and, when a turn is already running, attaching its session.
@@ -23,15 +22,6 @@ pub enum OpenedThread {
         loaded: LoadedThread,
         session: SessionHandle,
     },
-}
-
-/// Checks the session opted into forking before the app offers or attempts a fork,
-/// the same query-before-acting idiom as [`Harness::subscribe`].
-fn require_forking(capabilities: Capabilities, harness: &dyn Harness) -> Result<()> {
-    if !capabilities.forking {
-        anyhow::bail!("{} does not support forking", harness.display_name());
-    }
-    Ok(())
 }
 
 /// Loads a thread's history and immediately opens a session when the backend reports an active turn.
@@ -615,18 +605,12 @@ impl crate::App {
             .session(source_session_id)
             .and_then(|session| session.session.handle())
         {
-            Some(handle) => {
-                require_forking(handle.capabilities(), harness)?;
-                handle.fork().await?
-            }
+            Some(handle) => handle.fork().await?,
             None => {
                 let handle = harness
                     .open_session(&working_dir, &source_thread.id)
                     .await?;
-                let forked = match require_forking(handle.capabilities(), harness) {
-                    Ok(()) => handle.fork().await,
-                    Err(error) => Err(error),
-                };
+                let forked = handle.fork().await;
                 handle.close().await;
                 forked?
             }
@@ -658,7 +642,7 @@ mod tests {
     use async_trait::async_trait;
     use std::path::Path;
     use t2code_harness::test_support::{TestHarness, test_thread};
-    use t2code_harness::{SessionHandle, ThreadMessage};
+    use t2code_harness::{Capabilities, Harness, SessionHandle, ThreadMessage};
 
     #[derive(Clone, Copy)]
     enum Failure {
