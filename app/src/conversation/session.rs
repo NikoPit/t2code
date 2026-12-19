@@ -309,7 +309,7 @@ impl ThreadSession {
             }
             RunEvent::ActivityRemoved { item_id } => {
                 self.running_activity_ids.remove(&item_id);
-                if let Some(index) = self.transcript.iter().position(|entry| {
+                if let Some(index) = self.transcript.iter().rposition(|entry| {
                     entry.id == item_id && matches!(entry.content, TranscriptContent::Activity(_))
                 }) {
                     self.transcript.remove(index);
