@@ -708,10 +708,7 @@ impl ModelPickerView {
     pub(crate) fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let visible = self.visible_indices();
         let Some(stage) = self.stage else { return };
-        let rows = match stage {
-            Stage::Models { .. } => visible.len(),
-            Stage::Efforts { model, .. } => self.efforts(model).len(),
-        };
+        let rows = visible.len();
         let area = frame.area();
         let width = area.width.min(76);
         let show_search = self.search().active;
@@ -1877,6 +1874,65 @@ mod tests {
         dispatch(&mut ui, key(KeyCode::Char('q')), &harness).await;
         assert_eq!(ui.threads.models.search().query, "modelhq");
         assert!(ui.threads.models.is_open());
+    }
+
+    #[tokio::test]
+    async fn effort_search_shrinks_popup_height_to_filtered_results() {
+        let harness = TestHarness::default();
+        let mut ui = ui_with_models(&harness).await;
+        ui.threads.models.models[1].model.reasoning_efforts = ["low", "medium", "high", "xhigh"]
+            .into_iter()
+            .map(|effort| ReasoningEffort {
+                effort: effort.to_owned(),
+                description: format!("{effort} reasoning"),
+            })
+            .collect();
+
+        dispatch(&mut ui, key(KeyCode::Char('m')), &harness).await;
+        dispatch(&mut ui, key(KeyCode::Char('2')), &harness).await;
+        assert!(matches!(
+            ui.threads.models.stage,
+            Some(Stage::Efforts { model: 1, .. })
+        ));
+
+        let border_bounds = |ui: &mut Tui| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 14)).unwrap();
+            terminal.draw(|frame| crate::draw(frame, ui)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = (0..14)
+                .map(|y| {
+                    (0..100)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            let top = rows.iter().position(|row| row.contains('┌')).unwrap();
+            let bottom = rows.iter().position(|row| row.contains('└')).unwrap();
+            (top, bottom, rows)
+        };
+
+        // Unfiltered: 4 effort rows + top/bottom borders = 6 rows.
+        let (top, bottom, _) = border_bounds(&mut ui);
+        assert_eq!(bottom - top + 1, 6);
+
+        // Filtered to 1 match ("low"): 1 effort row + search row + top/bottom borders = 4 rows.
+        type_query(&mut ui, "low", &harness).await;
+        assert_eq!(ui.threads.models.visible_indices(), [0]);
+        let (top, bottom, rows) = border_bounds(&mut ui);
+        assert_eq!(bottom - top + 1, 4, "rows: {rows:?}");
+        assert!(rows[top + 1].contains("› low"));
+        assert!(rows[top + 2].contains("/low"));
+        assert!(rows[top + 3].contains('└'));
+
+        // Filtered to 0 matches: "No matches" row + search row + top/bottom borders = 4 rows.
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+        type_query(&mut ui, "zzz", &harness).await;
+        assert!(ui.threads.models.visible_indices().is_empty());
+        let (top, bottom, rows) = border_bounds(&mut ui);
+        assert_eq!(bottom - top + 1, 4, "rows: {rows:?}");
+        assert!(rows[top + 1].contains("No matches"));
+        assert!(rows[top + 2].contains("/zzz"));
+        assert!(rows[top + 3].contains('└'));
     }
 
     #[test]
