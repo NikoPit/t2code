@@ -1716,11 +1716,11 @@ mod tests {
 
         #[async_trait::async_trait]
         impl t2code_harness::Harness for PromptFailingHarness {
-            fn id(&self) -> &'static str {
+            fn id(&self) -> &t2code_harness::HarnessId {
                 self.inner.id()
             }
 
-            fn display_name(&self) -> &'static str {
+            fn display_name(&self) -> &str {
                 self.inner.display_name()
             }
 

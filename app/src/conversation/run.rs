@@ -121,13 +121,7 @@ impl App {
         for session in self.conversation.sessions.values_mut() {
             session.close_session().await;
         }
-        join_all(
-            harnesses
-                .harnesses()
-                .into_iter()
-                .map(|harness| harness.shutdown()),
-        )
-        .await;
+        join_all(harnesses.harnesses().map(|harness| harness.shutdown())).await;
     }
 
     pub fn apply_run_event(&mut self, event: RunEvent) {
