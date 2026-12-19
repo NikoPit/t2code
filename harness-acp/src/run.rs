@@ -136,7 +136,12 @@ impl Elicitations {
             if pending.responder.respond(reply).is_ok()
                 && let Some(text) = text
             {
-                let _ = events.send(RunEvent::UserMessage { text }).await;
+                let _ = events
+                    .send(RunEvent::UserMessage {
+                        text,
+                        images: Vec::new(),
+                    })
+                    .await;
             }
             let _ = events
                 .send(RunEvent::ElicitationResolved { id: response.id })
