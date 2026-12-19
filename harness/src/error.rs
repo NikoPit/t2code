@@ -1,6 +1,19 @@
 use thiserror::Error;
 
 /// Backend-independent failures that the app can present to the user.
+///
+/// Failures travel two channels, and a backend picks one per failure:
+///
+/// - **Structured.** [`crate::RunOutcome`] and [`crate::RunEvent`] carry a
+///   `HarnessError` directly (`Failed`, `SteerRejected`), because the app
+///   matches on the variant to decide what to tell the user. Emit a variant
+///   whenever the app distinguishes the failure, and [`HarnessError::Other`]
+///   when it does not.
+/// - **Context.** [`crate::Harness`] methods and session command
+///   acknowledgements return `anyhow::Result`. Backends attach detail with
+///   anyhow context; the app recovers the structured cause by downcasting the
+///   chain, as in [`HarnessError::is_not_installed`], so a classified failure
+///   keeps its variant anywhere in the chain.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HarnessError {
     #[error("This harness is not installed.")]
