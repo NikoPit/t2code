@@ -1099,6 +1099,43 @@ mod tests {
     }
 
     #[test]
+    fn archive_confirmation_accepts_shift_y_and_rejects_ctrl_and_alt_y() {
+        let thread = test_thread();
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.threads.pending_archive = Some(thread.clone());
+
+        let shift_y = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('Y'),
+            KeyModifiers::SHIFT,
+        ));
+        assert!(matches!(
+            ui.thread_action_for_event(&shift_y),
+            Some(ThreadAction::Archive(ref archived)) if archived == &thread
+        ));
+
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ] {
+            for ch in ['y', 'Y'] {
+                let event = Event::Key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char(ch),
+                    modifiers,
+                ));
+                assert!(
+                    ui.thread_action_for_event(&event).is_none(),
+                    "unexpected archive confirmation for {ch:?} with {modifiers:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn thread_screen_lists_threads_with_worktree_footer() {
         let mut ui = Tui::new(
             std::env::temp_dir(),
