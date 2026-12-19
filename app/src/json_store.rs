@@ -21,15 +21,24 @@ where
     }
 }
 
+fn parent_dir(path: &Path) -> Option<&Path> {
+    path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    })
+}
+
 /// Atomically updates a JSON state file under an advisory lockfile so concurrent instances merge
 /// instead of overwriting each other.
 pub(crate) fn update_json<T>(path: &Path, label: &str, mutate: impl FnOnce(&mut T)) -> Result<T>
 where
     T: Serialize + DeserializeOwned + Default,
 {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{label} path has no parent directory"))?;
+    let parent =
+        parent_dir(path).with_context(|| format!("{label} path has no parent directory"))?;
     fs::create_dir_all(parent)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -84,6 +93,53 @@ mod tests {
         assert_eq!(
             entries,
             HashSet::from(["first".to_owned(), "second".to_owned()])
+        );
+    }
+
+    #[test]
+    fn parent_dir_treats_empty_parent_as_current_dir() {
+        assert_eq!(parent_dir(Path::new("state.json")), Some(Path::new(".")));
+        assert_eq!(parent_dir(Path::new("./state.json")), Some(Path::new(".")));
+        assert_eq!(
+            parent_dir(Path::new("dir/state.json")),
+            Some(Path::new("dir"))
+        );
+        assert_eq!(parent_dir(Path::new("")), None);
+        assert_eq!(parent_dir(Path::new("/")), None);
+    }
+
+    #[test]
+    fn update_json_supports_bare_relative_filename() {
+        struct CleanupGuard<'a>(&'a Path);
+
+        impl Drop for CleanupGuard<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0);
+                let _ = fs::remove_file(self.0.with_extension("lock"));
+            }
+        }
+
+        let unique_name = format!(
+            "json-store-bare-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = Path::new(&unique_name);
+        assert_eq!(path.parent(), Some(Path::new("")));
+        let _guard = CleanupGuard(path);
+
+        let updated = update_json::<HashSet<String>>(path, "test state", |entries| {
+            entries.insert("bare".to_owned());
+        })
+        .unwrap();
+        let expected = HashSet::from(["bare".to_owned()]);
+        assert_eq!(updated, expected);
+        assert_eq!(
+            read_json::<HashSet<String>>(path, "test state").unwrap(),
+            expected
         );
     }
 }
