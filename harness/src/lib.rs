@@ -674,18 +674,16 @@ impl HarnessRegistry {
 /// One or more harnesses that can list threads/models and execute thread operations.
 pub trait HarnessSet: Send + Sync {
     /// Returns all available harnesses in registration order.
-    fn harnesses(&self) -> Vec<&dyn Harness>;
+    fn harnesses(&self) -> impl Iterator<Item = &dyn Harness> + '_;
 
     /// Looks up a harness by its identifier.
     fn harness(&self, id: &HarnessId) -> Option<&dyn Harness> {
-        self.harnesses()
-            .into_iter()
-            .find(|harness| harness.id() == id)
+        self.harnesses().find(|harness| harness.id() == id)
     }
 
     /// Returns the first registered harness, or `None` if no harnesses are configured.
     fn default_harness(&self) -> Option<&dyn Harness> {
-        self.harnesses().into_iter().next()
+        self.harnesses().next()
     }
 
     /// Resolves `id` to a registered harness, falling back to [`Self::default_harness`] when
@@ -706,14 +704,14 @@ pub trait HarnessSet: Send + Sync {
 }
 
 impl<H: Harness> HarnessSet for H {
-    fn harnesses(&self) -> Vec<&dyn Harness> {
-        vec![self]
+    fn harnesses(&self) -> impl Iterator<Item = &dyn Harness> + '_ {
+        std::iter::once(self as &dyn Harness)
     }
 }
 
 impl HarnessSet for HarnessRegistry {
-    fn harnesses(&self) -> Vec<&dyn Harness> {
-        self.harnesses.iter().map(Arc::as_ref).collect()
+    fn harnesses(&self) -> impl Iterator<Item = &dyn Harness> + '_ {
+        self.harnesses.iter().map(Arc::as_ref)
     }
 }
 
@@ -791,11 +789,7 @@ mod tests {
                 installed: true,
             });
 
-        let ids = registry
-            .harnesses()
-            .into_iter()
-            .map(Harness::id)
-            .collect::<Vec<_>>();
+        let ids = registry.harnesses().map(Harness::id).collect::<Vec<_>>();
         assert_eq!(ids, ["first", "second"]);
         assert_eq!(
             registry
