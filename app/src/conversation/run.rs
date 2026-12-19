@@ -84,7 +84,10 @@ impl App {
         }
         let current_thread = session.current_thread.clone();
         if let Some(thread) = current_thread {
-            if thread_id_changed && let Some(previous) = previous_thread {
+            if thread_id_changed
+                && let Some(previous) = previous_thread
+                && !previous.same_thread(&thread)
+            {
                 let unread = self.conversation.unread_threads.contains(&previous);
                 if unread {
                     self.conversation.unread_threads.set(&thread, true);

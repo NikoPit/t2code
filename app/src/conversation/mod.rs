@@ -1067,6 +1067,25 @@ mod tests {
     }
 
     #[test]
+    fn thread_id_changed_preserves_unread_for_same_id_and_migrates_for_new_id() {
+        let mut app = conversation_app();
+        let original = test_thread();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        assert!(app.conversation.thread_has_unread_completion(&original));
+
+        app.apply_run_event(RunEvent::ThreadIdChanged(original.id.clone()));
+        assert!(app.conversation.thread_has_unread_completion(&original));
+
+        let renamed = HarnessThread {
+            id: "persisted-thread".to_owned(),
+            ..original.clone()
+        };
+        app.apply_run_event(RunEvent::ThreadIdChanged(renamed.id.clone()));
+        assert!(!app.conversation.thread_has_unread_completion(&original));
+        assert!(app.conversation.thread_has_unread_completion(&renamed));
+    }
+
+    #[test]
     fn loading_a_thread_applies_the_harness_title() {
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         let mut thread = test_thread();
