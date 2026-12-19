@@ -24,6 +24,7 @@ macro_rules! define_acp_harness {
         $(#[$meta])*
         #[derive(Clone, Debug)]
         $vis struct $name {
+            id: $crate::__private::t2code_harness::HarnessId,
             inner: $crate::AcpHarness,
         }
 
@@ -54,13 +55,14 @@ macro_rules! define_acp_harness {
             /// Wraps a preconfigured [`AcpHarness`]($crate::AcpHarness) with this harness identity.
             #[must_use]
             pub fn from_acp(harness: $crate::AcpHarness) -> Self {
+                let id = $crate::__private::t2code_harness::HarnessId::from($id);
                 let harness = harness
-                    .identity($id, $display_name)
+                    .identity(id.clone(), $display_name)
                     .with_permission_modes($permission_modes);
                 $(let harness = harness.with_elicitation_hooks($elicitation_hooks);)?
                 $(let harness = harness.with_client_meta($initialize_meta);)?
                 let harness = harness $( $(.hide_tool_call_id_prefix($hidden_prefix))* )?;
-                Self { inner: harness }
+                Self { id, inner: harness }
             }
 
             /// Returns the underlying [`AcpHarness`]($crate::AcpHarness).
@@ -72,11 +74,11 @@ macro_rules! define_acp_harness {
 
         #[$crate::__private::async_trait::async_trait]
         impl $crate::__private::t2code_harness::Harness for $name {
-            fn id(&self) -> &'static str {
-                self.inner.id()
+            fn id(&self) -> &$crate::__private::t2code_harness::HarnessId {
+                &self.id
             }
 
-            fn display_name(&self) -> &'static str {
+            fn display_name(&self) -> &str {
                 self.inner.display_name()
             }
 

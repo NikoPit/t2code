@@ -914,7 +914,7 @@ mod tests {
 
     fn multi_harness_setup() -> (Arc<TestHarness>, Arc<TestHarness>, HarnessRegistry, Tui) {
         let codex = Arc::new(TestHarness {
-            harness_id: Some("codex"),
+            harness_id: Some(HarnessId::from("codex")),
             harness_display_name: Some("Codex"),
             model_catalog: Some(ModelCatalog {
                 models: vec![
@@ -961,7 +961,7 @@ mod tests {
             ..TestHarness::default()
         });
         let antigravity = Arc::new(TestHarness {
-            harness_id: Some("antigravity"),
+            harness_id: Some(HarnessId::from("antigravity")),
             harness_display_name: Some("Antigravity"),
             model_catalog: Some(ModelCatalog {
                 models: vec![

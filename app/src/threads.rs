@@ -138,7 +138,7 @@ pub async fn list_harness_threads(
     join_all(harnesses.harnesses().into_iter().map(|harness| {
         let working_dir = working_dir.clone();
         async move {
-            let harness_id = HarnessId::from(harness.id());
+            let harness_id = harness.id().clone();
             let display_name = harness.display_name().to_owned();
             let raw_result = match timeout {
                 Some(duration) => {
@@ -373,7 +373,7 @@ impl crate::App {
                     .create_thread(&working_dir, &settings, permission_mode)
                     .await?;
                 if thread.harness_id.is_empty() {
-                    thread.harness_id = HarnessId::from(harness.id());
+                    thread.harness_id = harness.id().clone();
                 }
                 return Ok(thread);
             }
@@ -389,7 +389,7 @@ impl crate::App {
                 })?;
             thread.working_dir = Some(working_dir);
             if thread.harness_id.is_empty() {
-                thread.harness_id = HarnessId::from(harness.id());
+                thread.harness_id = harness.id().clone();
             }
             Ok(thread)
         }
@@ -658,11 +658,11 @@ mod tests {
 
     #[async_trait]
     impl Harness for FailingHarness {
-        fn id(&self) -> &'static str {
+        fn id(&self) -> &HarnessId {
             self.inner.id()
         }
 
-        fn display_name(&self) -> &'static str {
+        fn display_name(&self) -> &str {
             self.inner.display_name()
         }
 
@@ -1290,7 +1290,7 @@ mod tests {
         use t2code_harness::HarnessRegistry;
 
         let codex = Arc::new(TestHarness {
-            harness_id: Some("codex"),
+            harness_id: Some(HarnessId::from("codex")),
             harness_display_name: Some("Codex"),
             listed_threads: Some(vec![HarnessThread {
                 id: "shared-id".to_owned(),
@@ -1315,7 +1315,7 @@ mod tests {
             ..TestHarness::default()
         });
         let antigravity = Arc::new(TestHarness {
-            harness_id: Some("antigravity"),
+            harness_id: Some(HarnessId::from("antigravity")),
             harness_display_name: Some("Antigravity"),
             listed_threads: Some(vec![HarnessThread {
                 id: "shared-id".to_owned(),

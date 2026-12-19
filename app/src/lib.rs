@@ -184,10 +184,10 @@ impl App {
         }
         for harness in harnesses.harnesses() {
             self.conversation.load_unread_thread_store(
-                HarnessId::from(harness.id()),
+                harness.id().clone(),
                 state_directory
                     .join("t2code")
-                    .join(harness.id())
+                    .join(harness.id().as_str())
                     .join("unread-threads.json"),
             )?;
         }

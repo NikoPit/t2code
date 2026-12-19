@@ -154,7 +154,7 @@ impl PermissionModeConfig {
 /// A generic `t2code` harness backed by any stdio Agent Client Protocol (ACP) agent.
 #[derive(Clone)]
 pub struct AcpHarness {
-    id: &'static str,
+    id: HarnessId,
     display_name: &'static str,
     config: AcpAgentConfig,
     permission_modes: Option<PermissionModeConfig>,
@@ -197,7 +197,7 @@ impl AcpHarness {
     #[must_use]
     pub fn from_config(config: AcpAgentConfig) -> Self {
         Self {
-            id: "acp",
+            id: HarnessId::from("acp"),
             display_name: "ACP",
             config,
             permission_modes: None,
@@ -229,8 +229,8 @@ impl AcpHarness {
 
     /// Sets the stable harness identifier used for persisted app state.
     #[must_use]
-    pub fn with_id(mut self, id: &'static str) -> Self {
-        self.id = id;
+    pub fn with_id(mut self, id: impl Into<HarnessId>) -> Self {
+        self.id = id.into();
         self
     }
 
@@ -243,8 +243,8 @@ impl AcpHarness {
 
     /// Sets both the identifier and display name.
     #[must_use]
-    pub fn identity(mut self, id: &'static str, display_name: &'static str) -> Self {
-        self.id = id;
+    pub fn identity(mut self, id: impl Into<HarnessId>, display_name: &'static str) -> Self {
+        self.id = id.into();
         self.display_name = display_name;
         self
     }
@@ -454,11 +454,11 @@ async fn archive_thread_extended(
 
 #[async_trait]
 impl Harness for AcpHarness {
-    fn id(&self) -> &'static str {
-        self.id
+    fn id(&self) -> &HarnessId {
+        &self.id
     }
 
-    fn display_name(&self) -> &'static str {
+    fn display_name(&self) -> &str {
         self.display_name
     }
 
@@ -472,7 +472,7 @@ impl Harness for AcpHarness {
 
     async fn list_threads(&self, working_dir: &Path) -> Result<Vec<HarnessThread>> {
         let cwd = resolve_cwd(working_dir).map_err(error::normalize)?;
-        let harness_id = self.id;
+        let harness_id = self.id.clone();
         let display_name = self.display_name;
         let model_cache = Arc::clone(&self.model_cache);
 
@@ -577,7 +577,7 @@ impl Harness for AcpHarness {
                         cache.resolve_listed_session(&id, info.meta.as_ref());
                     HarnessThread {
                         id,
-                        harness_id: HarnessId::from(harness_id),
+                        harness_id: harness_id.clone(),
                         updated_at: info
                             .updated_at
                             .as_deref()
@@ -654,7 +654,7 @@ impl Harness for AcpHarness {
         let settings = settings.clone();
         let permission_modes = self.permission_modes;
         let session_configs = self.session_configs.clone();
-        let harness_id = self.id;
+        let harness_id = self.id.clone();
         let display_name = self.display_name;
         let pending_first_turn = Arc::clone(&self.pending_first_turn);
         let model_cache = Arc::clone(&self.model_cache);
@@ -706,7 +706,7 @@ impl Harness for AcpHarness {
 
             Ok(HarnessThread {
                 id,
-                harness_id: HarnessId::from(harness_id),
+                harness_id,
                 updated_at: Some(std::time::SystemTime::now()),
                 name: None,
                 preview: String::new(),

@@ -1619,11 +1619,11 @@ mod tests {
 
         #[async_trait::async_trait]
         impl t2code_harness::Harness for StartFailingHarness {
-            fn id(&self) -> &'static str {
+            fn id(&self) -> &HarnessId {
                 self.0.id()
             }
 
-            fn display_name(&self) -> &'static str {
+            fn display_name(&self) -> &str {
                 self.0.display_name()
             }
 

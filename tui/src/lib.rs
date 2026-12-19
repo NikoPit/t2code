@@ -718,7 +718,7 @@ async fn run_terminal(
     let harness_labels = harnesses
         .harnesses()
         .into_iter()
-        .map(|harness| HarnessDescriptor::new(harness.id(), harness.display_name()))
+        .map(|harness| HarnessDescriptor::new(harness.id().clone(), harness.display_name()))
         .collect();
     let mut ui = Tui::new(working_dir, harness_labels, config);
     ui.image_picker = Picker::from_query_stdio()
@@ -916,7 +916,7 @@ async fn load_models(
     join_all(harnesses.harnesses().into_iter().map(|harness| {
         let working_dir = working_dir.clone();
         async move {
-            let harness_id = HarnessId::from(harness.id());
+            let harness_id = harness.id().clone();
             let harness_name = harness.display_name().to_owned();
             let result =
                 tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_models(&working_dir))
