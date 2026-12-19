@@ -212,6 +212,22 @@ impl UpdateReducer {
             .any(|prefix| id.0.starts_with(prefix))
     }
 
+    fn closes_open_thought(&self, update: &SessionUpdate) -> bool {
+        match update {
+            SessionUpdate::UserMessageChunk(_)
+            | SessionUpdate::AgentMessageChunk(_)
+            | SessionUpdate::CompactionUpdate(_)
+            | SessionUpdate::CompactionSummaryChunk(_) => true,
+            SessionUpdate::ToolCall(tool_call) => {
+                !self.is_tool_call_hidden(&tool_call.tool_call_id)
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                !self.is_tool_call_hidden(&update.tool_call_id)
+            }
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_live_run(run_id: u64) -> Self {
         Self {
@@ -285,7 +301,7 @@ impl UpdateReducer {
         if !is_notice && std::mem::take(&mut self.showing_notice) {
             events.push(RunEvent::Status(AgentStatus::Working));
         }
-        if !matches!(update, SessionUpdate::AgentThoughtChunk(_))
+        if self.closes_open_thought(&update)
             && let Some(thought) = self.open_thought.take()
         {
             events.push(thought.event(ActivityStatus::Completed));
@@ -386,7 +402,7 @@ impl UpdateReducer {
         update: SessionUpdate,
         messages: &mut Vec<ThreadMessage>,
     ) {
-        if !matches!(update, SessionUpdate::AgentThoughtChunk(_))
+        if self.closes_open_thought(&update)
             && let Some(thought) = self.open_thought.take()
         {
             upsert_message(messages, thought.message(ActivityStatus::Completed));
@@ -700,7 +716,7 @@ mod tests {
     use super::*;
     use agent_client_protocol::v1::schema::{
         Diff, ImageContent, SessionInfoUpdate, TextContent, ToolCallContent, ToolCallStatus,
-        ToolCallUpdateFields, ToolKind,
+        ToolCallUpdateFields, ToolKind, UsageUpdate,
     };
     use serde_json::json;
     use t2code_harness::{ActivityStatus, AgentActivityKind};
@@ -1250,5 +1266,123 @@ mod tests {
         assert_ne!(replayed[0].id, first_id);
         assert_ne!(replayed[0].id, second_id);
         assert_ne!(first_id, second_id);
+    }
+
+    #[test]
+    fn live_metadata_and_hidden_tool_calls_preserve_open_thought() {
+        let mut live = UpdateReducer::for_live_run(1);
+        live.hide_tool_call_id_prefix("guardian_assessment:".to_owned());
+
+        let first = live.apply_live(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("First ")),
+        )));
+        assert!(matches!(
+            first.as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "live-1-thought-1"
+                    && activity.status == Some(ActivityStatus::Running)
+        ));
+
+        let usage = live.apply_live(SessionUpdate::UsageUpdate(UsageUpdate::new(100, 1000)));
+        assert!(matches!(
+            usage.as_slice(),
+            [RunEvent::ContextUsageUpdate(_)]
+        ));
+
+        let info = live.apply_live(SessionUpdate::SessionInfoUpdate(
+            SessionInfoUpdate::new().title("Thread title"),
+        ));
+        assert!(matches!(
+            info.as_slice(),
+            [RunEvent::ThreadTitleChanged(Some(title))] if title == "Thread title"
+        ));
+
+        assert!(
+            live.apply_live(SessionUpdate::ToolCall(
+                ToolCall::new("guardian_assessment:review-1", "Guardian Review")
+                    .kind(ToolKind::Think)
+                    .status(ToolCallStatus::InProgress),
+            ))
+            .is_empty()
+        );
+        assert!(
+            live.apply_live(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "guardian_assessment:review-1",
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            )))
+            .is_empty()
+        );
+
+        let notice = live.apply_live(SessionUpdate::Notice(Notice::new(
+            NoticeSeverity::Warning,
+            "Slow response",
+        )));
+        assert!(matches!(
+            notice.as_slice(),
+            [RunEvent::Status(AgentStatus::Custom { .. })]
+        ));
+
+        let second = live.apply_live(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("second.")),
+        )));
+        assert!(matches!(
+            second.as_slice(),
+            [
+                RunEvent::Status(AgentStatus::Working),
+                RunEvent::Activity { item_id, activity }
+            ] if item_id.as_str() == "live-1-thought-1"
+                && activity.status == Some(ActivityStatus::Running)
+                && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "First second.")
+        ));
+
+        let finished = live.finish_run();
+        assert!(matches!(
+            finished.as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "live-1-thought-1"
+                    && activity.status == Some(ActivityStatus::Completed)
+                    && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "First second.")
+        ));
+    }
+
+    #[test]
+    fn replayed_metadata_and_hidden_tool_calls_preserve_open_thought() {
+        let mut replay = UpdateReducer::default();
+        replay.hide_tool_call_id_prefix("guardian_assessment:".to_owned());
+        let mut messages = Vec::new();
+
+        for update in [
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("First "),
+            ))),
+            SessionUpdate::UsageUpdate(UsageUpdate::new(100, 1000)),
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("Thread title")),
+            SessionUpdate::Notice(Notice::new(NoticeSeverity::Info, "Info notice")),
+            SessionUpdate::ToolCall(
+                ToolCall::new("guardian_assessment:review-1", "Guardian Review")
+                    .kind(ToolKind::Think)
+                    .status(ToolCallStatus::InProgress),
+            ),
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "guardian_assessment:review-1",
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            )),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("second."),
+            ))),
+        ] {
+            replay.apply_replay(update, &mut messages);
+        }
+        replay.finish_replay(&mut messages);
+
+        assert_eq!(replay.title.as_deref(), Some("Thread title"));
+        assert!(replay.context_usage.is_some());
+        assert!(matches!(
+            messages.as_slice(),
+            [ThreadMessage { id, content: ThreadMessageContent::Activity(activity) }]
+                if id.as_str() == "thought-1"
+                    && activity.status == Some(ActivityStatus::Completed)
+                    && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "First second.")
+        ));
     }
 }
