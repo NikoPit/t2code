@@ -237,7 +237,7 @@ fn push_activity_body<'a>(
         visible_count += 1;
         let style = line_style(raw_line);
         let rendered = if show_full {
-            wrap_with_indent(raw_line, width, ACTIVITY_INDENT, ACTIVITY_INDENT)
+            wrap_with_indent(raw_line, width.saturating_sub(2), "", "")
         } else {
             vec![truncate_with_ellipsis(raw_line, width.saturating_sub(2))]
         };
@@ -737,12 +737,12 @@ mod tests {
             full,
             [
                 "  Added src/new.rs",
-                "    +pub fn added() {}",
+                "  +pub fn added() {}",
                 "",
                 "  Edited src/lib.rs",
-                "    @@ -1 +1 @@",
-                "    -old",
-                "    +new",
+                "  @@ -1 +1 @@",
+                "  -old",
+                "  +new",
             ]
         );
 
@@ -759,5 +759,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["  Edited"]
         );
+    }
+
+    #[test]
+    fn expanded_activity_body_uses_same_two_space_indent_and_respects_width() {
+        let activity = AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::CommandExecution {
+                command: "echo hi".to_owned(),
+                display_command: None,
+                output: Some("short\n\nalpha beta gamma delta".to_owned()),
+                exit_code: Some(0),
+            },
+        };
+
+        let compact = render_activity(&activity, 16, false)
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            compact,
+            ["  Ran echo hi", "  short", "  ", "  alpha beta ..."]
+        );
+
+        let full_lines = render_activity(&activity, 16, true);
+        assert!(full_lines.iter().all(|line| line.width() <= 16));
+        let full = full_lines.iter().map(Line::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            full,
+            [
+                "  Ran echo hi",
+                "  short",
+                "  ",
+                "  alpha beta",
+                "  gamma delta",
+            ]
+        );
+    }
+
+    #[test]
+    fn expanded_activity_body_handles_narrow_widths_cleanly() {
+        let activity = AgentActivity {
+            status: Some(ActivityStatus::Completed),
+            kind: AgentActivityKind::Thinking {
+                text: "ab\n".to_owned(),
+            },
+        };
+        for width in 0..=4 {
+            let lines = render_activity(&activity, width, true);
+            assert!(lines.iter().all(|line| line.spans[0].content == "  "));
+            if width >= 3 {
+                assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+            }
+        }
     }
 }
