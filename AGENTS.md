@@ -13,6 +13,7 @@ Follow [.github/pull_request_template.md](.github/pull_request_template.md). A P
 - A closing keyword such as `Closes #123`, if it resolves an issue
 - Short description
 - Tests you have ran
+- A `Try it` command for the branch you pushed, as the template describes
 
 # Checks
 
