@@ -28,11 +28,26 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Controls how a harness backend handles tool approvals and sandbox permissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Restrict to read-only operations; writes and modifications require approval.
+    ReadOnly,
+    /// Automatically allow edits and commands within the workspace; ask for approval for
+    /// out-of-workspace or risky actions.
+    #[default]
+    Auto,
+    /// Unrestricted access without sandbox or approval prompts.
+    FullAccess,
+}
+
 #[derive(Debug, Clone)]
 pub struct PromptInput {
     pub prompt: String,
     pub images: Vec<PromptImage>,
     pub model_settings: ModelSettings,
+    pub permission_mode: PermissionMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +74,8 @@ pub struct HarnessModel {
     pub id: String,
     pub display_name: String,
     pub reasoning_efforts: Vec<ReasoningEffort>,
-    pub default_reasoning_effort: String,
+    /// Reasoning effort the backend reports as the default, when it reports one.
+    pub default_reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +97,9 @@ pub struct LoadedThread {
     pub context_usage: Option<ContextUsage>,
     /// Title the harness reported while loading history, when it reported one.
     pub title: Option<String>,
+    /// When `true`, the backend reports a turn is already running on this thread and the app
+    /// should immediately attach a session.
+    pub active_turn: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,8 +148,10 @@ pub struct HarnessThread {
     /// First user message, matched by thread search.
     pub preview: String,
     pub working_dir: Option<PathBuf>,
-    pub model: String,
-    pub reasoning_effort: String,
+    /// Model the backend reports for the thread, when it reports one.
+    pub model: Option<String>,
+    /// Reasoning effort the backend reports for the thread, when it reports one.
+    pub reasoning_effort: Option<String>,
 }
 
 impl HarnessThread {
@@ -204,7 +225,7 @@ pub enum AgentActivityKind {
         exit_code: Option<i32>,
     },
     FileChange {
-        change: FileChange,
+        changes: Vec<FileChange>,
     },
     Search {
         name: String,
@@ -262,15 +283,19 @@ pub enum FileChangeKind {
 pub struct ApprovalRequest {
     pub id: String,
     pub description: String,
+    /// Whether this request offers [`ApprovalDecision::AllowForSession`] in addition to
+    /// one-time allow and deny.
+    pub can_allow_for_session: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Allow,
+    AllowForSession,
     Deny,
 }
 
-/// An approval decision sent from a run handle to its backend.
+/// An approval decision sent from a [`SessionHandle`] to its backend.
 pub struct ApprovalResponse {
     pub id: String,
     pub decision: ApprovalDecision,
@@ -317,6 +342,10 @@ impl AgentStatus {
     }
 }
 
+/// Per-session event delivered through an open [`SessionHandle`].
+///
+/// Covers turn output, activities, approvals, elicitations, and in-session thread updates.
+/// For harness-wide, out-of-session notifications, see [`HarnessEvent`].
 #[derive(Debug, Clone)]
 pub enum RunEvent {
     Status(AgentStatus),
@@ -334,9 +363,11 @@ pub enum RunEvent {
         item_id: TranscriptMessageId,
         text: String,
     },
-    /// A user message to append without sending another prompt.
+    /// A user message to append without sending another prompt, for example an
+    /// elicitation answer the backend echoes back.
     UserMessage {
         text: String,
+        images: Vec<PromptImage>,
     },
     Activity {
         item_id: TranscriptMessageId,
@@ -395,7 +426,7 @@ pub enum SessionCommand {
     },
 }
 
-const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Persistent handle to an open thread session.
 ///
@@ -408,6 +439,7 @@ pub struct SessionHandle {
     commands: mpsc::UnboundedSender<SessionCommand>,
     shutdown: CancellationToken,
     supports_steering: bool,
+    close_timeout: Duration,
 }
 
 impl SessionHandle {
@@ -421,14 +453,25 @@ impl SessionHandle {
             events,
             commands,
             shutdown,
-            supports_steering: true,
+            supports_steering: false,
+            close_timeout: DEFAULT_SESSION_CLOSE_TIMEOUT,
         }
     }
 
-    /// Configures whether [`Self::steer`] accepts steers.
+    /// Configures whether [`Self::steer`] accepts steers. Disabled by default:
+    /// a backend that supports steering opts in here, so one that forgets
+    /// fails loudly at `steer` time instead of silently dropping the message.
     #[must_use]
     pub fn with_steering(mut self, enabled: bool) -> Self {
         self.supports_steering = enabled;
+        self
+    }
+
+    /// Configures how long [`Self::close`] waits for backend cleanup before
+    /// cancelling the shutdown token anyway.
+    #[must_use]
+    pub fn with_close_timeout(mut self, timeout: Duration) -> Self {
+        self.close_timeout = timeout;
         self
     }
 
@@ -497,7 +540,8 @@ impl SessionHandle {
             .map_err(|_| anyhow::anyhow!("the session has already ended"))?
     }
 
-    /// Gracefully closes the session and waits briefly for backend cleanup.
+    /// Gracefully closes the session and waits for backend cleanup, up to the
+    /// timeout set by [`Self::with_close_timeout`].
     pub async fn close(self) {
         let (done_tx, done_rx) = oneshot::channel();
         if self
@@ -505,7 +549,7 @@ impl SessionHandle {
             .send(SessionCommand::Close { done: done_tx })
             .is_ok()
         {
-            let _ = timeout(SESSION_CLOSE_TIMEOUT, done_rx).await;
+            let _ = timeout(self.close_timeout, done_rx).await;
         }
         self.shutdown.cancel();
     }
@@ -517,12 +561,32 @@ impl Drop for SessionHandle {
     }
 }
 
+/// Harness-wide, out-of-session notification pushed by a backend.
+///
+/// Delivered through [`Harness::subscribe`] for thread index and lifecycle changes regardless of
+/// whether any [`SessionHandle`] is open. For per-session turn events, see [`RunEvent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessEvent {
+    /// A thread was created or updated on the backend.
+    ThreadUpdated(HarnessThread),
+    /// A thread was removed or archived on the backend.
+    ThreadRemoved {
+        harness_id: HarnessId,
+        thread_id: String,
+    },
+}
+
+/// A harness backend: lists and mutates threads, and opens the session
+/// handles that drive turns.
+///
+/// Methods return `anyhow::Result`; see [`HarnessError`] for the contract on
+/// when a failure travels as a structured variant and when as anyhow context.
 #[async_trait]
 pub trait Harness: Send + Sync {
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &HarnessId;
 
-    fn display_name(&self) -> &'static str {
-        self.id()
+    fn display_name(&self) -> &str {
+        self.id().as_str()
     }
 
     /// Returns whether the harness backend is installed and available on this machine.
@@ -538,6 +602,7 @@ pub trait Harness: Send + Sync {
         &self,
         working_dir: &Path,
         settings: &ModelSettings,
+        permission_mode: PermissionMode,
     ) -> Result<HarnessThread>;
 
     async fn archive_thread(&self, working_dir: &Path, thread_id: &str) -> Result<()>;
@@ -546,6 +611,16 @@ pub trait Harness: Send + Sync {
 
     /// Opens a persistent session handle for the given thread.
     async fn open_session(&self, working_dir: &Path, thread_id: &str) -> Result<SessionHandle>;
+
+    /// Subscribes to harness-wide [`HarnessEvent`]s, when supported by the backend.
+    ///
+    /// Per-session [`RunEvent`]s are delivered through [`SessionHandle`] instead.
+    fn subscribe(&self) -> Option<mpsc::Receiver<HarnessEvent>> {
+        None
+    }
+
+    /// Gracefully terminates any persistent backend resources (such as a shared app server).
+    async fn shutdown(&self);
 }
 
 /// Ordered collection of harnesses available to the application.
@@ -599,18 +674,16 @@ impl HarnessRegistry {
 /// One or more harnesses that can list threads/models and execute thread operations.
 pub trait HarnessSet: Send + Sync {
     /// Returns all available harnesses in registration order.
-    fn harnesses(&self) -> Vec<&dyn Harness>;
+    fn harnesses(&self) -> impl Iterator<Item = &dyn Harness> + '_;
 
     /// Looks up a harness by its identifier.
     fn harness(&self, id: &HarnessId) -> Option<&dyn Harness> {
-        self.harnesses()
-            .into_iter()
-            .find(|harness| harness.id() == id.as_str())
+        self.harnesses().find(|harness| harness.id() == id)
     }
 
     /// Returns the first registered harness, or `None` if no harnesses are configured.
     fn default_harness(&self) -> Option<&dyn Harness> {
-        self.harnesses().into_iter().next()
+        self.harnesses().next()
     }
 
     /// Resolves `id` to a registered harness, falling back to [`Self::default_harness`] when
@@ -631,14 +704,14 @@ pub trait HarnessSet: Send + Sync {
 }
 
 impl<H: Harness> HarnessSet for H {
-    fn harnesses(&self) -> Vec<&dyn Harness> {
-        vec![self]
+    fn harnesses(&self) -> impl Iterator<Item = &dyn Harness> + '_ {
+        std::iter::once(self as &dyn Harness)
     }
 }
 
 impl HarnessSet for HarnessRegistry {
-    fn harnesses(&self) -> Vec<&dyn Harness> {
-        self.harnesses.iter().map(Arc::as_ref).collect()
+    fn harnesses(&self) -> impl Iterator<Item = &dyn Harness> + '_ {
+        self.harnesses.iter().map(Arc::as_ref)
     }
 }
 
@@ -647,14 +720,14 @@ mod tests {
     use super::*;
 
     struct StubHarness {
-        id: &'static str,
+        id: HarnessId,
         installed: bool,
     }
 
     #[async_trait]
     impl Harness for StubHarness {
-        fn id(&self) -> &'static str {
-            self.id
+        fn id(&self) -> &HarnessId {
+            &self.id
         }
 
         fn is_installed(&self) -> bool {
@@ -676,6 +749,7 @@ mod tests {
             &self,
             _working_dir: &Path,
             _settings: &ModelSettings,
+            _permission_mode: PermissionMode,
         ) -> Result<HarnessThread> {
             Err(HarnessError::NotInstalled.into())
         }
@@ -695,31 +769,34 @@ mod tests {
         ) -> Result<SessionHandle> {
             Err(HarnessError::NotInstalled.into())
         }
+
+        async fn shutdown(&self) {}
     }
 
     #[test]
     fn with_if_installed_keeps_only_installed_harnesses_in_order() {
         let registry = HarnessRegistry::default()
             .with_if_installed(StubHarness {
-                id: "missing",
+                id: HarnessId::from("missing"),
                 installed: false,
             })
             .with_if_installed(StubHarness {
-                id: "first",
+                id: HarnessId::from("first"),
                 installed: true,
             })
             .with_if_installed(StubHarness {
-                id: "second",
+                id: HarnessId::from("second"),
                 installed: true,
             });
 
-        let ids = registry
-            .harnesses()
-            .into_iter()
-            .map(Harness::id)
-            .collect::<Vec<_>>();
+        let ids = registry.harnesses().map(Harness::id).collect::<Vec<_>>();
         assert_eq!(ids, ["first", "second"]);
-        assert_eq!(registry.default_harness().map(Harness::id), Some("first"));
+        assert_eq!(
+            registry
+                .default_harness()
+                .map(|harness| harness.id().as_str()),
+            Some("first")
+        );
     }
 
     #[test]

@@ -648,8 +648,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: Some(std::env::temp_dir()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             })
             .collect();
 
@@ -897,6 +897,7 @@ mod tests {
         ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "Run command".to_owned(),
+            can_allow_for_session: false,
         })));
 
         let mut listed = vec![
@@ -937,6 +938,7 @@ mod tests {
             event: Some(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-2".to_owned(),
                 description: "Approve running thread".to_owned(),
+                can_allow_for_session: false,
             })),
         });
         check_order(&ui);
@@ -1094,6 +1096,43 @@ mod tests {
             &*harness.archived_threads.lock().unwrap(),
             &[(std::env::temp_dir(), thread_id)]
         );
+    }
+
+    #[test]
+    fn archive_confirmation_accepts_shift_y_and_rejects_ctrl_and_alt_y() {
+        let thread = test_thread();
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.threads.pending_archive = Some(thread.clone());
+
+        let shift_y = Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('Y'),
+            KeyModifiers::SHIFT,
+        ));
+        assert!(matches!(
+            ui.thread_action_for_event(&shift_y),
+            Some(ThreadAction::Archive(ref archived)) if archived == &thread
+        ));
+
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ] {
+            for ch in ['y', 'Y'] {
+                let event = Event::Key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char(ch),
+                    modifiers,
+                ));
+                assert!(
+                    ui.thread_action_for_event(&event).is_none(),
+                    "unexpected archive confirmation for {ch:?} with {modifiers:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1372,6 +1411,7 @@ mod tests {
                 Some(RunEvent::ApprovalRequired(ApprovalRequest {
                     id: "approval-1".to_owned(),
                     description: "Run the command".to_owned(),
+                    can_allow_for_session: false,
                 })),
                 "(Waiting for approval)",
                 Color::Yellow,
@@ -1385,6 +1425,7 @@ mod tests {
                 Some(RunEvent::ApprovalRequired(ApprovalRequest {
                     id: "approval-2".to_owned(),
                     description: "Edit the file".to_owned(),
+                    can_allow_for_session: false,
                 })),
                 "(Waiting for approval)",
                 Color::Yellow,
@@ -1476,7 +1517,7 @@ mod tests {
             .await
             .is_quit()
         );
-        ui.app.shutdown().await;
+        ui.app.shutdown(&harness).await;
         drop(ui);
 
         let mut reopened = Tui::new(
@@ -1631,8 +1672,8 @@ mod tests {
                 name: Some("First one".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             HarnessThread {
                 id: "second".to_owned(),
@@ -1641,8 +1682,8 @@ mod tests {
                 name: Some("Second directory".to_owned()),
                 preview: String::new(),
                 working_dir: Some(second_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             HarnessThread {
                 id: "first-2".to_owned(),
@@ -1651,8 +1692,8 @@ mod tests {
                 name: Some("First two".to_owned()),
                 preview: String::new(),
                 working_dir: Some(first_directory.clone()),
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
         ];
         threads_mut(&mut ui.app).items.swap(0, 1);
@@ -1695,8 +1736,8 @@ mod tests {
             name: Some("Test thread".to_owned()),
             preview: String::new(),
             working_dir: Some(directory),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         });
 
         let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
@@ -1724,8 +1765,8 @@ mod tests {
             name: Some("I traced Ghostty. named".to_owned()),
             preview: String::new(),
             working_dir: Some(std::path::PathBuf::from("x")),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         });
         let mut terminal = Terminal::new(TestBackend::new(13, 8)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
@@ -2001,5 +2042,32 @@ mod tests {
                 .collect::<String>();
             assert!(text.contains("Press Ctrl+C again to quit"));
         }
+    }
+
+    #[tokio::test]
+    async fn paste_is_ignored_while_archive_confirm_is_open() {
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        threads_mut(&mut ui.app).items = vec![test_thread()];
+
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
+        assert_eq!(ui.mode(), crate::mode::Mode::MenuSearch);
+        dispatch(&mut ui, Event::Paste("thread".to_owned()), &harness).await;
+        assert_eq!(ui.threads.search.as_ref().unwrap().query, "thread");
+
+        ui.threads.pending_archive = Some(test_thread());
+        assert_eq!(ui.mode(), crate::mode::Mode::ArchiveConfirm);
+        dispatch(&mut ui, Event::Paste("leaked".to_owned()), &harness).await;
+        assert_eq!(ui.threads.search.as_ref().unwrap().query, "thread");
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+
+        ui.threads.pending_archive = None;
+        assert_eq!(ui.mode(), crate::mode::Mode::MenuSearch);
+        dispatch(&mut ui, Event::Paste("-1".to_owned()), &harness).await;
+        assert_eq!(ui.threads.search.as_ref().unwrap().query, "thread-1");
     }
 }

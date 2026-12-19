@@ -1,4 +1,4 @@
-use futures_util::future::{pending, poll_fn};
+use futures_util::future::{join_all, pending, poll_fn};
 use std::task::Poll;
 use t2code_harness::{
     AgentStatus, ApprovalDecision, ElicitationAction, HarnessSet, PromptImage, RunEvent,
@@ -36,19 +36,7 @@ impl App {
                 session.session_closed();
                 continue;
             }
-            let update = RunUpdate { session_id, event };
-            if self.config.auto_approve_requests
-                && let Some(RunEvent::ApprovalRequired(request)) = &update.event
-                && let Some(session) = self.conversation.session_mut(session_id)
-                && let Some(handle) = session.session.handle()
-                && handle
-                    .respond(request.id.clone(), ApprovalDecision::Allow)
-                    .await
-                    .is_ok()
-            {
-                continue;
-            }
-            return Some(update);
+            return Some(RunUpdate { session_id, event });
         }
     }
 
@@ -96,7 +84,10 @@ impl App {
         }
         let current_thread = session.current_thread.clone();
         if let Some(thread) = current_thread {
-            if thread_id_changed && let Some(previous) = previous_thread {
+            if thread_id_changed
+                && let Some(previous) = previous_thread
+                && !previous.same_thread(&thread)
+            {
                 let unread = self.conversation.unread_threads.contains(&previous);
                 if unread {
                     self.conversation.unread_threads.set(&thread, true);
@@ -109,7 +100,7 @@ impl App {
         }
     }
 
-    pub async fn shutdown(&mut self) {
+    pub async fn shutdown(&mut self, harnesses: &(impl HarnessSet + ?Sized)) {
         for session in self.conversation.sessions.values() {
             if session.has_active_turn()
                 && let Some(handle) = session.session.handle()
@@ -130,6 +121,7 @@ impl App {
         for session in self.conversation.sessions.values_mut() {
             session.close_session().await;
         }
+        join_all(harnesses.harnesses().map(|harness| harness.shutdown())).await;
     }
 
     pub fn apply_run_event(&mut self, event: RunEvent) {
@@ -212,5 +204,61 @@ impl App {
             session.status = Some(AgentStatus::Cancelling);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use t2code_harness::HarnessRegistry;
+    use t2code_harness::test_support::TestHarness;
+
+    use crate::{App, Config};
+
+    #[tokio::test]
+    async fn shutdown_closes_open_sessions_and_shuts_down_all_harnesses() {
+        let alpha = TestHarness::with_identity("alpha", "Alpha");
+        let beta = TestHarness::with_identity("beta", "Beta");
+        let alpha_closed = Arc::clone(&alpha.closed_sessions);
+        let alpha_shutdowns = Arc::clone(&alpha.shutdown_calls);
+        let beta_shutdowns = Arc::clone(&beta.shutdown_calls);
+        let harnesses = HarnessRegistry::default().with(alpha).with(beta);
+
+        let mut app = App::new(PathBuf::from("workspace"), Config::default());
+        app.create_thread(&harnesses).await.unwrap();
+        let thread = app.threads().items[0].clone();
+        assert!(
+            app.submit_prompt("hello".to_owned(), Vec::new(), &harnesses)
+                .await
+                .unwrap()
+                .entry_id()
+                .is_some()
+        );
+        assert!(
+            app.conversation()
+                .focused_session()
+                .expect("thread is open")
+                .session
+                .is_connected()
+        );
+
+        app.shutdown(&harnesses).await;
+
+        assert!(
+            !app.conversation()
+                .focused_session()
+                .expect("thread remains open")
+                .session
+                .is_connected()
+        );
+        assert_eq!(
+            alpha_closed.lock().unwrap().as_slice(),
+            std::slice::from_ref(&thread.id)
+        );
+        assert_eq!(alpha_shutdowns.load(Ordering::SeqCst), 1);
+        assert_eq!(beta_shutdowns.load(Ordering::SeqCst), 1);
     }
 }

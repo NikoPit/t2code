@@ -163,29 +163,29 @@ impl Tui {
                 }
                 _ => self.conversation.selection.mouse(mouse),
             },
-            Event::Paste(text) => {
-                let session = self
-                    .app
-                    .conversation()
-                    .focused_session()
-                    .expect("thread is open");
-                if !session.approvals.is_empty() {
-                    return;
-                }
-                if let Some(request) = session.elicitations.front().cloned() {
-                    if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
-                        state.handle_paste(&request, &text);
-                    }
-                    return;
-                }
-                if text.is_empty() {
-                    self.paste_image(true);
-                } else {
-                    self.conversation.reset_prompt_history_navigation();
-                    self.conversation.input.insert_str(text);
-                }
-            }
             _ => {}
+        }
+    }
+
+    pub(crate) fn handle_elicitation_paste(&mut self, text: &str) {
+        if let Some(request) = self
+            .app
+            .conversation()
+            .focused_session()
+            .and_then(|session| session.elicitations.front())
+            .cloned()
+            && let Some(state) = self.conversation.sync_elicitation(Some(&request))
+        {
+            state.handle_paste(&request, text);
+        }
+    }
+
+    pub(crate) fn handle_conversation_paste(&mut self, text: String) {
+        if text.is_empty() {
+            self.paste_image(true);
+        } else {
+            self.conversation.reset_prompt_history_navigation();
+            self.conversation.input.insert_str(text);
         }
     }
 
@@ -405,20 +405,25 @@ impl Tui {
         if self.handle_history_scroll_key(key.code) {
             return;
         }
+        let Some(approval) = self
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open")
+            .approvals
+            .front()
+        else {
+            return;
+        };
         let decision = match key.code {
             KeyCode::Char('y' | 'Y') => Some(ApprovalDecision::Allow),
+            KeyCode::Char('a' | 'A') if approval.can_allow_for_session => {
+                Some(ApprovalDecision::AllowForSession)
+            }
             KeyCode::Char('n' | 'N') => Some(ApprovalDecision::Deny),
             _ => None,
         };
-        if let (Some(decision), Some(approval)) = (
-            decision,
-            self.app
-                .conversation()
-                .focused_session()
-                .expect("thread is open")
-                .approvals
-                .front(),
-        ) {
+        if let Some(decision) = decision {
             let id = approval.id.clone();
             if let Err(error) = self.app.respond_to_approval(id, decision).await {
                 self.toasts.error(error.to_string());
@@ -482,8 +487,8 @@ impl Tui {
                         .filter(|id| !id.is_empty())
                         .unwrap_or_else(|| self.default_harness_id());
                     let current_model = current_thread
-                        .map(|thread| thread.model.clone())
-                        .filter(|model| !model.is_empty() && model != "unknown");
+                        .and_then(|thread| thread.model.clone())
+                        .filter(|model| !model.is_empty());
                     self.threads.models.open(
                         Some(&harness_id),
                         self.app.focused_model_settings(),
@@ -493,6 +498,12 @@ impl Tui {
                         },
                     );
                     self.conversation.clear_prompt();
+                }
+                super::commands::Command::Permissions => {
+                    self.conversation.clear_prompt();
+                    self.conversation
+                        .permissions
+                        .open(self.app.focused_permission_mode());
                 }
                 super::commands::Command::Context => {
                     self.conversation.clear_prompt();

@@ -94,7 +94,9 @@ pub(crate) fn tool_call_activities(
                     id,
                     AgentActivity {
                         status,
-                        kind: AgentActivityKind::FileChange { change },
+                        kind: AgentActivityKind::FileChange {
+                            changes: vec![change],
+                        },
                     },
                 )
             })
@@ -232,7 +234,7 @@ pub(crate) fn approval_description(
     description
 }
 
-/// Maps a binary allow/deny decision to an ACP permission response.
+/// Maps an approval decision to an ACP permission response.
 pub(crate) fn permission_response(
     options: &[PermissionOption],
     decision: ApprovalDecision,
@@ -241,6 +243,10 @@ pub(crate) fn permission_response(
         ApprovalDecision::Allow => [
             PermissionOptionKind::AllowOnce,
             PermissionOptionKind::AllowAlways,
+        ],
+        ApprovalDecision::AllowForSession => [
+            PermissionOptionKind::AllowAlways,
+            PermissionOptionKind::AllowOnce,
         ],
         ApprovalDecision::Deny => [
             PermissionOptionKind::RejectOnce,
@@ -573,11 +579,11 @@ mod tests {
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::FileChange {
-                    change: FileChange {
+                    changes: vec![FileChange {
                         path: "src/new.rs".to_owned(),
                         kind: FileChangeKind::Added,
                         diff: "+fn main() {}".to_owned(),
-                    },
+                    }],
                 },
             }
         );
@@ -587,11 +593,11 @@ mod tests {
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::FileChange {
-                    change: FileChange {
+                    changes: vec![FileChange {
                         path: "src/lib.rs".to_owned(),
                         kind: FileChangeKind::Modified,
                         diff: "-old line\n+new line".to_owned(),
-                    },
+                    }],
                 },
             }
         );
@@ -601,11 +607,11 @@ mod tests {
             AgentActivity {
                 status: Some(ActivityStatus::Completed),
                 kind: AgentActivityKind::FileChange {
-                    change: FileChange {
+                    changes: vec![FileChange {
                         path: "src/old.rs".to_owned(),
                         kind: FileChangeKind::Deleted,
                         diff: "-gone".to_owned(),
-                    },
+                    }],
                 },
             }
         );
@@ -743,9 +749,25 @@ mod tests {
             ))
         );
         assert_eq!(
+            permission_response(&options, ApprovalDecision::AllowForSession).outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                PermissionOptionId::new("allow-always")
+            ))
+        );
+        assert_eq!(
             permission_response(&options, ApprovalDecision::Deny).outcome,
             RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
                 PermissionOptionId::new("reject-once")
+            ))
+        );
+        let once_only = vec![
+            PermissionOption::new("allow-once", "Allow once", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("reject-once", "Deny once", PermissionOptionKind::RejectOnce),
+        ];
+        assert_eq!(
+            permission_response(&once_only, ApprovalDecision::AllowForSession).outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                PermissionOptionId::new("allow-once")
             ))
         );
         assert_eq!(

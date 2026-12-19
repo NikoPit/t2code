@@ -6,7 +6,8 @@ use std::{
 use t2code_harness::{
     ActivityStatus, AgentStatus, ApprovalDecision, ApprovalRequest, ContextUsage,
     ElicitationAction, ElicitationRequest, Harness, HarnessThread, LoadedThread, ModelSettings,
-    PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle, ThreadMessageContent,
+    PermissionMode, PromptImage, PromptInput, RunEvent, RunOutcome, SessionHandle,
+    ThreadMessageContent,
 };
 
 use super::{
@@ -73,6 +74,7 @@ pub struct ThreadSession {
     thread_id_aliases: HashSet<String>,
     pub(crate) pending_listing: bool,
     pub(crate) model_settings: ModelSettings,
+    pub permission_mode: PermissionMode,
     pub current_thread: Option<HarnessThread>,
     pub transcript: Vec<TranscriptEntry>,
     pub pending_steers: Vec<PendingSteer>,
@@ -88,11 +90,12 @@ pub struct ThreadSession {
 }
 
 impl ThreadSession {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(permission_mode: PermissionMode) -> Self {
         Self {
             thread_id_aliases: HashSet::new(),
             pending_listing: false,
             model_settings: ModelSettings::default(),
+            permission_mode,
             current_thread: None,
             transcript: Vec::new(),
             pending_steers: Vec::new(),
@@ -149,6 +152,12 @@ impl ThreadSession {
         matches!(self.session, SessionState::InTurn(_))
     }
 
+    /// Attaches an already-open session handle for a turn that is currently running.
+    pub(crate) fn attach_active_turn(&mut self, handle: SessionHandle) {
+        self.session = SessionState::InTurn(handle);
+        self.status = Some(AgentStatus::Working);
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         self.has_active_turn() || !self.running_activity_ids.is_empty()
     }
@@ -166,7 +175,7 @@ impl ThreadSession {
         self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
-        self.sync_background_status();
+        self.status = None;
     }
 
     pub(crate) async fn close_session(&mut self) {
@@ -176,7 +185,7 @@ impl ThreadSession {
         self.running_activity_ids.clear();
         self.approvals.clear();
         self.elicitations.clear();
-        self.sync_background_status();
+        self.status = None;
     }
 
     pub(crate) fn matches_thread(&self, thread: &HarnessThread) -> bool {
@@ -271,14 +280,8 @@ impl ThreadSession {
                     content: TranscriptContent::Assistant { text },
                 });
             }
-            RunEvent::UserMessage { text } => {
-                self.push_local_entry(
-                    "user-message",
-                    TranscriptContent::User {
-                        text,
-                        images: Vec::new(),
-                    },
-                );
+            RunEvent::UserMessage { text, images } => {
+                self.push_local_entry("user-message", TranscriptContent::User { text, images });
                 self.active_run_transcript_start = self.transcript.len();
             }
             RunEvent::Activity { item_id, activity } => {
@@ -300,7 +303,7 @@ impl ThreadSession {
             }
             RunEvent::ActivityRemoved { item_id } => {
                 self.running_activity_ids.remove(&item_id);
-                if let Some(index) = self.transcript.iter().position(|entry| {
+                if let Some(index) = self.transcript.iter().rposition(|entry| {
                     entry.id == item_id && matches!(entry.content, TranscriptContent::Activity(_))
                 }) {
                     self.transcript.remove(index);
@@ -544,6 +547,7 @@ impl ThreadSession {
             prompt,
             images,
             model_settings: self.model_settings.clone(),
+            permission_mode: self.permission_mode,
         };
 
         if let Some(session) = self.session.handle() {
@@ -552,12 +556,16 @@ impl ThreadSession {
                 return Ok(PromptSubmission::Sent { entry_id });
             }
             self.session_closed();
+            self.status = Some(AgentStatus::Starting);
         }
 
         let start_result = match harness.open_session(&working_dir, &thread_id).await {
             Ok(session) => match session.send_prompt(input).await {
                 Ok(()) => Ok(session),
-                Err(error) => Err(error),
+                Err(error) => {
+                    session.close().await;
+                    Err(error)
+                }
             },
             Err(error) => Err(error),
         };

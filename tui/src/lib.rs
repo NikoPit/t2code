@@ -27,17 +27,23 @@ use crossterm::{
     },
     execute,
 };
-use futures_util::{Stream, StreamExt, future::join_all};
+use futures_util::{
+    Stream, StreamExt,
+    future::{join_all, poll_fn},
+};
 use ratatui::{DefaultTerminal, Terminal, backend::Backend};
 use ratatui_image::picker::{Picker, ProtocolType};
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, MissedTickBehavior},
+};
 
 use conversation::{
     ClipboardImageLoader, ConversationLocation, ConversationView, load_clipboard_image,
 };
 use mode::Mode;
 use t2code_app::{App, Config, threads::HarnessThreadListResult};
-use t2code_harness::{HarnessId, HarnessSet, RunEvent};
+use t2code_harness::{Harness, HarnessEvent, HarnessId, HarnessSet, RunEvent};
 use threads::{ThreadListView, models::HarnessCatalogResult};
 
 const QUIT_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -134,19 +140,14 @@ struct Tui {
 }
 
 fn draft_path(working_dir: &std::path::Path, harness_id: &str, thread_id: &str) -> Option<PathBuf> {
-    let state_dir = std::env::var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-        })?;
+    let state_dir = t2code_app::state_dir()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     working_dir.hash(&mut hasher);
     harness_id.hash(&mut hasher);
     thread_id.hash(&mut hasher);
     Some(
         state_dir
-            .join("t2code/drafts")
+            .join("drafts")
             .join(format!("{:016x}.txt", hasher.finish())),
     )
 }
@@ -228,10 +229,12 @@ impl Tui {
         event: Event,
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> Step {
-        self.reset_quit_on_input(&event);
         let Event::Key(key) = event else {
-            return self.handle_background_event(event, harnesses).await;
+            let mode = self.mode();
+            self.reset_quit_on_input(&event);
+            return self.handle_background_event(mode, event, harnesses).await;
         };
+        self.reset_quit_on_input(&event);
         // A release never acts, and a held key only repeats where the mode allows it.
         if key.kind == KeyEventKind::Release
             || key.kind == KeyEventKind::Repeat && !self.allows_repeat(key)
@@ -241,6 +244,10 @@ impl Tui {
         match self.mode() {
             Mode::QuitConfirm => self.handle_app_key(key).unwrap_or(Step::Continue),
             Mode::Picker => self.handle_picker_event(event),
+            Mode::PermissionPicker => {
+                self.conversation.permissions.handle_key(key, &mut self.app);
+                Step::Continue
+            }
             Mode::ArchiveConfirm => self.handle_archive_confirm_event(&event),
             Mode::Approval => self.handle_approval_event(key).await,
             Mode::Elicitation => self.handle_elicitation_event(key).await,
@@ -284,12 +291,30 @@ impl Tui {
 
     /// Routes the events that carry no key: a paste, a mouse report or a resize.
     ///
-    /// A popup owns the keyboard, not the mouse, so these keep going to the screen underneath.
+    /// A popup owns text input, not the mouse, so pastes follow `mode` while mouse and resize
+    /// events keep going to the screen underneath.
     async fn handle_background_event(
         &mut self,
+        mode: Mode,
         event: Event,
         harnesses: &(impl HarnessSet + ?Sized),
     ) -> Step {
+        if let Event::Paste(text) = event {
+            match mode {
+                Mode::Picker => return self.handle_picker_event(Event::Paste(text)),
+                Mode::MenuSearch => self.handle_thread_search_paste(&text),
+                Mode::Elicitation => self.handle_elicitation_paste(&text),
+                Mode::Conversation => self.handle_conversation_paste(text),
+                Mode::Loading
+                | Mode::Menu
+                | Mode::PermissionPicker
+                | Mode::ArchiveConfirm
+                | Mode::Approval
+                | Mode::ContextUsage
+                | Mode::QuitConfirm => {}
+            }
+            return Step::Continue;
+        }
         if self.threads.models.is_open() {
             return self.handle_picker_event(event);
         }
@@ -643,6 +668,7 @@ enum RuntimeInput {
     ModelsLoaded(Vec<HarnessCatalogResult>),
     ThreadActionFinished(threads::actions::ThreadActionOutcome),
     RunUpdate(Option<t2code_app::conversation::RunUpdate>),
+    HarnessEvent(Option<HarnessEvent>),
     AnimationTick,
     QuitConfirmationExpired,
     ToastExpired,
@@ -686,8 +712,7 @@ async fn run_terminal(
 ) -> Result<()> {
     let harness_labels = harnesses
         .harnesses()
-        .into_iter()
-        .map(|harness| HarnessDescriptor::new(harness.id(), harness.display_name()))
+        .map(|harness| HarnessDescriptor::new(harness.id().clone(), harness.display_name()))
         .collect();
     let mut ui = Tui::new(working_dir, harness_labels, config);
     ui.image_picker = Picker::from_query_stdio()
@@ -697,7 +722,7 @@ async fn run_terminal(
     ui.threads.models.request_refresh();
     let mut input_events = EventStream::new();
     let result = run_event_loop(&mut ui, terminal, &harnesses, &mut input_events, true, None).await;
-    ui.app.shutdown().await;
+    ui.app.shutdown(&harnesses).await;
     result
 }
 
@@ -721,6 +746,10 @@ where
         .then(|| Box::pin(load_threads(ui.app.working_dir().to_path_buf(), harnesses)));
     let mut initial_thread_load_pending = load_initial_threads;
     let mut model_load = None;
+    let mut harness_events = harnesses
+        .harnesses()
+        .filter_map(Harness::subscribe)
+        .collect::<Vec<_>>();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
     spinner_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -766,6 +795,9 @@ where
             outcome = async { pending_action.as_mut().expect("thread action is pending").await },
                 if pending_action.is_some() => RuntimeInput::ThreadActionFinished(outcome),
             event = ui.app.next_run_event() => RuntimeInput::RunUpdate(event),
+            event = next_harness_event(&mut harness_events), if !harness_events.is_empty() => {
+                RuntimeInput::HarnessEvent(event)
+            }
             _ = spinner_ticks.tick(), if ui.spinner_active() => RuntimeInput::AnimationTick,
         };
 
@@ -787,6 +819,12 @@ where
             }
             RuntimeInput::RunUpdate(Some(update)) => ui.apply_session_run_update(update),
             RuntimeInput::RunUpdate(None) => {}
+            RuntimeInput::HarnessEvent(Some(event)) => {
+                let selected = ui.selected_thread().cloned();
+                ui.app.apply_harness_event(event);
+                ui.restore_thread_selection(selected.as_ref());
+            }
+            RuntimeInput::HarnessEvent(None) => {}
             RuntimeInput::QuitConfirmationExpired => ui.quit_deadline = None,
             RuntimeInput::ToastExpired => ui.toasts.prune_expired(Instant::now()),
             RuntimeInput::AnimationTick => {
@@ -823,6 +861,39 @@ where
     Ok(())
 }
 
+async fn next_harness_event(
+    receivers: &mut Vec<mpsc::Receiver<HarnessEvent>>,
+) -> Option<HarnessEvent> {
+    loop {
+        if receivers.is_empty() {
+            return None;
+        }
+        let mut closed = None;
+        let event = poll_fn(|context| {
+            for (index, receiver) in receivers.iter_mut().enumerate() {
+                match receiver.poll_recv(context) {
+                    std::task::Poll::Ready(Some(event)) => {
+                        return std::task::Poll::Ready(Some(event));
+                    }
+                    std::task::Poll::Ready(None) => {
+                        closed = Some(index);
+                        return std::task::Poll::Ready(None);
+                    }
+                    std::task::Poll::Pending => {}
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        if let Some(event) = event {
+            return Some(event);
+        }
+        if let Some(index) = closed {
+            receivers.swap_remove(index);
+        }
+    }
+}
+
 async fn load_threads(
     working_dir: PathBuf,
     harnesses: &(impl HarnessSet + ?Sized),
@@ -835,10 +906,10 @@ async fn load_models(
     working_dir: PathBuf,
     harnesses: &(impl HarnessSet + ?Sized),
 ) -> Vec<HarnessCatalogResult> {
-    join_all(harnesses.harnesses().into_iter().map(|harness| {
+    join_all(harnesses.harnesses().map(|harness| {
         let working_dir = working_dir.clone();
         async move {
-            let harness_id = HarnessId::from(harness.id());
+            let harness_id = harness.id().clone();
             let harness_name = harness.display_name().to_owned();
             let result =
                 tokio::time::timeout(THREAD_LOAD_TIMEOUT, harness.list_models(&working_dir))
@@ -1111,6 +1182,7 @@ mod tests {
             t2code_harness::ApprovalRequest {
                 id: "approval-1".to_owned(),
                 description: "Run the command".to_owned(),
+                can_allow_for_session: false,
             },
         ));
 
@@ -1159,8 +1231,8 @@ mod tests {
             name: Some("First one".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir.clone()),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let second = HarnessThread {
             id: "second".to_owned(),
@@ -1169,8 +1241,8 @@ mod tests {
             name: Some("Second directory".to_owned()),
             preview: String::new(),
             working_dir: Some(second_dir.clone()),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let first_again = HarnessThread {
             id: "first-2".to_owned(),
@@ -1179,8 +1251,8 @@ mod tests {
             name: Some("First two".to_owned()),
             preview: String::new(),
             working_dir: Some(first_dir),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let harness = TestHarness {
             listed_threads: Some(vec![first, second, first_again]),
@@ -1513,7 +1585,7 @@ mod tests {
         );
         assert!(!shutdown.is_cancelled());
         assert!(ui.handle_terminal_event(quit, &harness).await.is_quit());
-        ui.app.shutdown().await;
+        ui.app.shutdown(&harness).await;
         assert!(producer.await.unwrap());
         assert!(shutdown.is_cancelled());
         assert!(
@@ -1714,6 +1786,245 @@ mod tests {
             render_rows(&mut ui)
                 .iter()
                 .any(|row| row.contains("Next reply"))
+        );
+    }
+
+    #[tokio::test]
+    async fn tui_open_thread_action_attaches_active_turn() {
+        let harness = TestHarness {
+            loaded_thread_active_turn: true,
+            ..Default::default()
+        };
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        ui.run_thread_action(threads::ThreadAction::Open(test_thread()), &harness)
+            .await;
+
+        assert_eq!(ui.screen, Screen::Conversation);
+        let session = ui
+            .app
+            .conversation()
+            .focused_session()
+            .expect("thread is open");
+        assert!(session.has_active_turn());
+        assert_eq!(session.status, Some(t2code_harness::AgentStatus::Working));
+    }
+
+    #[tokio::test]
+    async fn event_loop_forwards_harness_subscription_events() {
+        use futures_util::stream;
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::sync::Mutex;
+
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let mut pushed = test_thread();
+        pushed.id = "pushed-1".to_owned();
+        pushed.name = Some("Server pushed".to_owned());
+        event_tx
+            .send(HarnessEvent::ThreadUpdated(pushed.clone()))
+            .await
+            .unwrap();
+        drop(event_tx);
+
+        let harness = TestHarness {
+            event_rx: Mutex::new(Some(event_rx)),
+            ..Default::default()
+        };
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let quit_key = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        // Yield once so the harness event is processed before quitting.
+        let inputs = stream::unfold(0u8, move |step| {
+            let quit_key = quit_key.clone();
+            async move {
+                match step {
+                    0 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Some((Ok(quit_key), 1))
+                    }
+                    _ => None,
+                }
+            }
+        });
+        let mut inputs = Box::pin(inputs);
+
+        run_event_loop(&mut ui, &mut terminal, &harness, &mut inputs, false, None)
+            .await
+            .unwrap();
+
+        assert!(
+            ui.app
+                .threads()
+                .items()
+                .iter()
+                .any(|item| item.id == "pushed-1" && item.title() == "Server pushed")
+        );
+    }
+
+    #[tokio::test]
+    async fn paste_is_ignored_while_conversation_popups_or_quit_confirm_are_open() {
+        let harness = TestHarness::default();
+        let mut ui = conversation_ui();
+        ui.clipboard_image_loader = |_| panic!("popup must block clipboard access");
+
+        ui.conversation.context_open = true;
+        assert_eq!(ui.mode(), Mode::ContextUsage);
+        dispatch(&mut ui, Event::Paste("leaked".to_owned()), &harness).await;
+        dispatch(&mut ui, Event::Paste(String::new()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
+        ui.conversation.context_open = false;
+
+        ui.conversation
+            .permissions
+            .open(ui.app.focused_permission_mode());
+        assert_eq!(ui.mode(), Mode::PermissionPicker);
+        dispatch(&mut ui, Event::Paste("leaked".to_owned()), &harness).await;
+        dispatch(&mut ui, Event::Paste(String::new()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
+        dispatch(&mut ui, key(KeyCode::Esc), &harness).await;
+
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        dispatch(&mut ui, quit.clone(), &harness).await;
+        assert_eq!(ui.mode(), Mode::QuitConfirm);
+        dispatch(&mut ui, Event::Paste("leaked".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        assert!(ui.quit_deadline.is_none());
+
+        dispatch(&mut ui, quit, &harness).await;
+        assert_eq!(ui.mode(), Mode::QuitConfirm);
+        dispatch(&mut ui, Event::Paste(String::new()), &harness).await;
+        assert!(ui.conversation.pending_images.is_empty());
+        assert!(ui.toasts.is_empty());
+        assert!(ui.quit_deadline.is_none());
+
+        assert_eq!(ui.mode(), Mode::Conversation);
+        dispatch(&mut ui, Event::Paste("accepted".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &["accepted"]);
+    }
+
+    #[tokio::test]
+    async fn paste_routes_to_elicitation_and_picker_without_leaking_to_composer() {
+        use t2code_harness::{
+            ElicitationAction, ElicitationField, ElicitationFieldKind, ElicitationForm,
+            ElicitationMode, ElicitationRequest, ElicitationValue, HarnessModel, ModelCatalog,
+            ModelSettings,
+        };
+
+        let catalog = ModelCatalog {
+            models: vec![
+                HarnessModel {
+                    id: "alpha".to_owned(),
+                    display_name: "Alpha".to_owned(),
+                    reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
+                },
+                HarnessModel {
+                    id: "beta".to_owned(),
+                    display_name: "Beta".to_owned(),
+                    reasoning_efforts: Vec::new(),
+                    default_reasoning_effort: None,
+                },
+            ],
+            default_settings: ModelSettings {
+                model: Some("alpha".to_owned()),
+                reasoning_effort: None,
+            },
+        };
+        let harness = TestHarness {
+            model_catalog: Some(catalog.clone()),
+            ..TestHarness::default()
+        };
+        let mut ui = conversation_ui();
+        let (_events, receiver) = mpsc::channel(4);
+        let (cmd_tx, mut commands) = mpsc::unbounded_channel();
+        focused_session_mut(&mut ui.app)
+            .expect("thread is open")
+            .session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
+            receiver,
+            cmd_tx,
+            CancellationToken::new(),
+        ));
+
+        ui.apply_run_update(Some(RunEvent::ElicitationRequired(ElicitationRequest {
+            id: "elicitation-1".to_owned(),
+            blocks_turn: true,
+            message: "Enter value".to_owned(),
+            mode: ElicitationMode::Form(ElicitationForm {
+                custom_answers: Default::default(),
+                title: None,
+                description: None,
+                fields: vec![ElicitationField {
+                    name: "answer".to_owned(),
+                    title: None,
+                    description: None,
+                    required: false,
+                    kind: ElicitationFieldKind::Text {
+                        default: None,
+                        min_length: None,
+                        max_length: None,
+                        pattern: None,
+                        format: None,
+                        secret: false,
+                    },
+                }],
+            }),
+        })));
+        assert_eq!(ui.mode(), Mode::Elicitation);
+        dispatch(&mut ui, Event::Paste("pasted-answer".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        let Ok(SessionCommand::Elicitation(response)) = commands.try_recv() else {
+            panic!("expected Elicitation command");
+        };
+        assert_eq!(
+            response.action,
+            ElicitationAction::Accept(
+                [(
+                    "answer".to_owned(),
+                    ElicitationValue::String("pasted-answer".into())
+                )]
+                .into_iter()
+                .collect()
+            )
+        );
+
+        ui.threads.models.open(
+            Some(&HarnessId::from("test")),
+            ui.app.focused_model_settings(),
+            threads::models::ModelPickerTarget::CurrentThread {
+                harness_id: HarnessId::from("test"),
+                current_model: Some("alpha".to_owned()),
+            },
+        );
+        ui.threads.models.apply_catalogs(
+            vec![HarnessCatalogResult {
+                harness_id: HarnessId::from("test"),
+                harness_name: "Test".to_owned(),
+                result: Ok(catalog),
+            }],
+            &mut ui.app,
+        );
+        assert_eq!(ui.mode(), Mode::Picker);
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
+        dispatch(&mut ui, Event::Paste("beta".to_owned()), &harness).await;
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+        dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+        assert!(!ui.threads.models.is_open());
+        assert_eq!(
+            ui.app.focused_model_settings().model.as_deref(),
+            Some("beta")
         );
     }
 }

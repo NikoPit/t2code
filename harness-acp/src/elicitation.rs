@@ -104,6 +104,7 @@ fn from_acp_property(
                     max_length: schema.max_length,
                     pattern: schema.pattern.clone(),
                     format: schema.format.and_then(from_acp_format),
+                    secret: false,
                 }
             };
 

@@ -21,6 +21,7 @@ mod approval;
 mod commands;
 mod elicitation;
 mod input;
+mod permissions;
 pub(crate) use input::image_preview;
 
 use self::activity::render_activity;
@@ -61,6 +62,7 @@ pub(super) struct ConversationView {
     working_dir: std::path::PathBuf,
     pub(super) command_suggestion_selected: usize,
     pub(super) context_open: bool,
+    pub(crate) permissions: permissions::PermissionPicker,
     elicitation: Option<ElicitationState>,
 }
 
@@ -114,6 +116,7 @@ impl Default for ConversationView {
             working_dir: std::path::PathBuf::from("."),
             command_suggestion_selected: 0,
             context_open: false,
+            permissions: permissions::PermissionPicker::default(),
             elicitation: None,
         }
     }
@@ -174,7 +177,7 @@ impl ConversationView {
         let approval = conversation
             .approvals
             .front()
-            .map(|request| ApprovalPrompt::new(&request.description, frame.area().width));
+            .map(|request| ApprovalPrompt::new(request, frame.area().width));
         let request = conversation.elicitations.front();
         let frame_width = frame.area().width;
         let state = self.sync_elicitation(request);
@@ -368,6 +371,9 @@ impl ConversationView {
         frame.render_widget(Paragraph::new(Text::from(marker_lines)), area);
         if self.context_open {
             draw_context_popup(frame, conversation.context_usage.as_ref());
+        }
+        if self.permissions.is_open() {
+            self.permissions.draw(frame);
         }
     }
 
@@ -1165,14 +1171,16 @@ fn harness_footer(
 ) -> String {
     let model = model_display_name
         .or(model_settings.model.as_deref())
-        .or_else(|| thread.map(|thread| thread.model.as_str()))
-        .unwrap_or("unknown");
+        .or_else(|| thread.and_then(|thread| thread.model.as_deref()));
     let reasoning_effort = model_settings
         .reasoning_effort
         .as_deref()
-        .or_else(|| thread.map(|thread| thread.reasoning_effort.as_str()))
-        .unwrap_or("default");
-    format!("{model} {reasoning_effort}")
+        .or_else(|| thread.and_then(|thread| thread.reasoning_effort.as_deref()));
+    [model, reasoning_effort]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -1345,6 +1353,7 @@ mod tests {
         ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval".to_owned(),
             description: "cargo test".to_owned(),
+            can_allow_for_session: false,
         })));
 
         for event in [
@@ -1660,8 +1669,8 @@ mod tests {
             name: Some("New thread".to_owned()),
             preview: String::new(),
             working_dir: None,
-            model: "gpt-6.1-sol".to_owned(),
-            reasoning_effort: "xhigh".to_owned(),
+            model: Some("gpt-6.1-sol".to_owned()),
+            reasoning_effort: Some("xhigh".to_owned()),
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         terminal
@@ -1892,18 +1901,25 @@ mod tests {
             ));
         }
 
-        for (id, answer, decision) in [
-            ("allow", 'y', ApprovalDecision::Allow),
-            ("deny", 'n', ApprovalDecision::Deny),
+        for (id, can_allow_for_session, answer, decision) in [
+            ("allow", false, 'y', ApprovalDecision::Allow),
+            ("deny", false, 'n', ApprovalDecision::Deny),
+            ("always", true, 'a', ApprovalDecision::AllowForSession),
         ] {
             ui.conversation.history_scroll = 5;
             ui.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
                 id: id.to_owned(),
                 description: "cargo test".to_owned(),
+                can_allow_for_session,
             })));
             assert_eq!(ui.conversation.history_scroll, 5);
             dispatch(&mut ui, key(KeyCode::PageDown), &harness).await;
             dispatch(&mut ui, key(KeyCode::Enter), &harness).await;
+            if !can_allow_for_session {
+                dispatch(&mut ui, key(KeyCode::Char('a')), &harness).await;
+                dispatch(&mut ui, key(KeyCode::Char('A')), &harness).await;
+                assert!(commands.try_recv().is_err());
+            }
             dispatch(&mut ui, Event::Paste("ignored".to_owned()), &harness).await;
             dispatch(&mut ui, key(KeyCode::PageUp), &harness).await;
             assert_eq!(ui.conversation.history_scroll, 5);
@@ -1923,11 +1939,7 @@ mod tests {
                 panic!("expected Approval command");
             };
             assert_eq!(response.id, id);
-            assert!(matches!(
-                (response.decision, decision),
-                (ApprovalDecision::Allow, ApprovalDecision::Allow)
-                    | (ApprovalDecision::Deny, ApprovalDecision::Deny)
-            ));
+            assert_eq!(response.decision, decision);
             let session = ui
                 .app
                 .conversation()
@@ -2175,11 +2187,11 @@ mod tests {
                         activity: AgentActivity {
                             status: Some(status),
                             kind: AgentActivityKind::FileChange {
-                                change: t2code_harness::FileChange {
+                                changes: vec![t2code_harness::FileChange {
                                     path: path.to_owned(),
                                     kind: FileChangeKind::Modified,
                                     diff: "@@ -1 +1 @@\n-old\n+new".to_owned(),
-                                },
+                                }],
                             },
                         },
                     },
@@ -2264,8 +2276,8 @@ mod tests {
             .as_mut()
             .unwrap();
         thread.working_dir = Some(thread_working_dir.clone());
-        thread.model = "gpt-6.1-sol".to_owned();
-        thread.reasoning_effort = "xhigh".to_owned();
+        thread.model = Some("gpt-6.1-sol".to_owned());
+        thread.reasoning_effort = Some("xhigh".to_owned());
         let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
         terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
 
@@ -2306,6 +2318,7 @@ mod tests {
             RunEvent::ApprovalRequired(ApprovalRequest {
                 id: "approval-1".to_owned(),
                 description: "$ cargo test".to_owned(),
+                can_allow_for_session: false,
             }),
         );
         for (width, height) in [(1, 1), (20, 8), (100, 28)] {
@@ -2323,6 +2336,7 @@ mod tests {
                 assert!(!text.contains("Approval requested:"));
                 assert!(text.contains("Allow this action?"));
                 assert!(text.contains("allow y · deny n"));
+                assert!(!text.contains("always a"));
                 assert!(!text.contains("Waiting for approval"));
                 assert!(!text.contains('┌'));
                 assert!(!text.contains("Allow once?"));
@@ -2354,6 +2368,48 @@ mod tests {
                     assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn renders_always_action_when_approval_supports_session_scope() {
+        let mut ui = conversation_ui();
+        apply_run_event(
+            &mut ui,
+            RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "approval-1".to_owned(),
+                description: "$ cargo test".to_owned(),
+                can_allow_for_session: true,
+            }),
+        );
+        let (width, height) = (100, 28);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::draw(frame, &mut ui)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let actions_y = (0..height)
+            .find(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, *y)].symbol())
+                    .collect::<String>()
+                    .contains("allow y · always a · deny n")
+            })
+            .expect("session-scoped approval choices are visible");
+        // "  allow y · always a · deny n"
+        //  01234567890123456789012345678
+        for (x, color, bold) in [
+            (2, Color::Gray, false),
+            (8, Color::Gray, true),
+            (10, Color::DarkGray, false),
+            (12, Color::Gray, false),
+            (19, Color::Gray, true),
+            (21, Color::DarkGray, false),
+            (23, Color::Gray, false),
+            (28, Color::Gray, true),
+        ] {
+            let style = buffer[(x, actions_y)].style();
+            assert_eq!(style.fg, Some(color));
+            assert_eq!(style.add_modifier.contains(Modifier::BOLD), bold);
+            assert!(!style.add_modifier.contains(Modifier::UNDERLINED));
         }
     }
 
@@ -2404,6 +2460,7 @@ mod tests {
                 id: "approval-1".to_owned(),
                 description: "$ cargo test --workspace\n\nDownload dependencies with network access before running the full test suite.\nRequested write access: /tmp/t2code-tests"
                     .to_owned(),
+                can_allow_for_session: false,
             }),
         );
         for height in [8, 28] {
@@ -2718,11 +2775,9 @@ mod tests {
         let (cmd_tx, mut commands) = mpsc::unbounded_channel();
         {
             let session = focused_session_mut(&mut ui.app).expect("thread is open");
-            session.session = t2code_app::conversation::SessionState::InTurn(SessionHandle::new(
-                event_rx,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
+            session.session = t2code_app::conversation::SessionState::InTurn(
+                SessionHandle::new(event_rx, cmd_tx, CancellationToken::new()).with_steering(true),
+            );
         }
         let backend = tokio::spawn(async move {
             let Some(SessionCommand::Steer(request)) = commands.recv().await else {

@@ -1,8 +1,8 @@
 use std::{future::Future, pin::Pin};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
-use t2code_app::threads::HarnessThreadListResult;
-use t2code_harness::{HarnessSet, HarnessThread, LoadedThread};
+use t2code_app::threads::{HarnessThreadListResult, OpenedThread, load_thread_for_open};
+use t2code_harness::{HarnessSet, HarnessThread};
 
 use super::super::{Screen, Tui};
 use super::models::ModelPickerTarget;
@@ -12,7 +12,7 @@ pub(crate) enum ThreadActionOutcome {
     Created(anyhow::Result<HarnessThread>),
     Opened {
         thread: HarnessThread,
-        result: anyhow::Result<LoadedThread>,
+        result: anyhow::Result<OpenedThread>,
     },
     Archived {
         thread: HarnessThread,
@@ -56,7 +56,7 @@ impl Tui {
             };
         }
         if let Some(thread) = &self.threads.pending_archive {
-            return match (key.code, key.modifiers.is_empty()) {
+            return match (key.code, (key.modifiers - KeyModifiers::SHIFT).is_empty()) {
                 (KeyCode::Char('y' | 'Y'), true) => Some(ThreadAction::Archive(thread.clone())),
                 (KeyCode::Esc, _) => Some(ThreadAction::CancelArchive),
                 _ => None,
@@ -111,12 +111,8 @@ impl Tui {
                     .working_dir
                     .clone()
                     .unwrap_or_else(|| self.app.working_dir().to_path_buf());
-                let harness = harnesses.resolve_harness(Some(&thread.harness_id));
                 Some(Box::pin(async move {
-                    let result = match harness {
-                        Ok(harness) => harness.load_thread(&working_dir, &thread.id).await,
-                        Err(error) => Err(error),
-                    };
+                    let result = load_thread_for_open(&working_dir, &thread, harnesses).await;
                     ThreadActionOutcome::Opened { thread, result }
                 }))
             }
@@ -318,15 +314,13 @@ impl Tui {
         }
     }
 
+    pub(crate) fn handle_thread_search_paste(&mut self, text: &str) {
+        self.edit_thread_search(|query| query.extend(text.chars().filter(|ch| !ch.is_control())));
+    }
+
     pub(crate) async fn handle_threads_event(&mut self, event: Event) {
         let key = match event {
             Event::Key(key) => key,
-            Event::Paste(text) if self.threads.is_searching() => {
-                self.edit_thread_search(|query| {
-                    query.extend(text.chars().filter(|ch| !ch.is_control()))
-                });
-                return;
-            }
             Event::Mouse(mouse) => {
                 if self.threads.pending_archive.is_some() {
                     return;

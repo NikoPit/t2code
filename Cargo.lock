@@ -2673,6 +2673,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "directories",
  "futures-util",
  "serde",
  "serde_json",
@@ -2690,6 +2691,7 @@ dependencies = [
  "anyhow",
  "directories",
  "serde",
+ "t2code-harness",
  "toml",
 ]
 
@@ -2828,6 +2830,7 @@ dependencies = [
  "base64",
  "clipboard-rs",
  "crossterm",
+ "directories",
  "futures-util",
  "image",
  "notify-rust",

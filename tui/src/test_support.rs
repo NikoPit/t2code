@@ -32,7 +32,9 @@ pub(super) fn primary_text(entry: &TranscriptEntry) -> &str {
         | TranscriptContent::Error { text } => text,
         TranscriptContent::Activity(activity) => match &activity.kind {
             AgentActivityKind::CommandExecution { command, .. } => command,
-            AgentActivityKind::FileChange { change } => &change.path,
+            AgentActivityKind::FileChange { changes } => {
+                changes.first().map_or("", |change| change.path.as_str())
+            }
             AgentActivityKind::Search { name, .. }
             | AgentActivityKind::Read { name, .. }
             | AgentActivityKind::Fetch { name, .. }

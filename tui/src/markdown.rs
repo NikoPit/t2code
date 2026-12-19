@@ -1,4 +1,4 @@
-use super::wrapping::{ASSISTANT_MARKER, wrap_styled_line};
+use super::wrapping::{ACTIVITY_INDENT, ASSISTANT_MARKER, wrap_styled_line};
 use pulldown_cmark::{Event, Options as ParseOptions, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -105,7 +105,10 @@ pub(crate) fn render(
         );
         for line in &wrapped {
             let rendered = line.to_string();
-            let content = rendered.get(2..).unwrap_or_default();
+            let content = rendered
+                .strip_prefix(ASSISTANT_MARKER)
+                .or_else(|| rendered.strip_prefix(ACTIVITY_INDENT))
+                .unwrap_or(&rendered);
             let found = source_text[source_cursor..]
                 .find(content)
                 .map_or(source_cursor, |offset| source_cursor + offset);
@@ -190,16 +193,26 @@ pub(crate) fn link_at(
     }
 
     let column = usize::from(column);
-    let prefix = rendered_line.chars().take(column).collect::<String>();
+    let mut display_col = 0;
+    let mut cursor = rendered_line.len();
+    for (index, ch) in rendered_line.char_indices() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if display_col + width > column {
+            cursor = index;
+            break;
+        }
+        display_col += width;
+    }
+    let prefix = &rendered_line[..cursor];
     let start = prefix
         .char_indices()
         .rev()
         .find_map(|(index, ch)| ch.is_whitespace().then_some(index + ch.len_utf8()))
         .unwrap_or(0);
-    let suffix = rendered_line.chars().skip(column).collect::<String>();
+    let suffix = &rendered_line[cursor..];
     let end = suffix
         .char_indices()
-        .find_map(|(index, ch)| ch.is_whitespace().then_some(column + index))
+        .find_map(|(index, ch)| ch.is_whitespace().then_some(cursor + index))
         .unwrap_or(rendered_line.len());
     let candidate = rendered_line.get(start..end)?.trim_matches(|ch: char| {
         matches!(
@@ -453,6 +466,56 @@ mod tests {
     }
 
     #[test]
+    fn link_at_detects_bare_url_on_assistant_line_zero_with_trailing_text() {
+        let source = "https://example.com/path more text";
+        let (lines, _, _) = super::render(source, 80, Style::default());
+        let line = &lines[0];
+        assert_eq!(line.to_string(), "• https://example.com/path more text");
+        // cursor on 'h' of https (column 2 after "• ")
+        assert_eq!(
+            super::link_at(source, line, 2, Path::new(".")),
+            Some("https://example.com/path".to_owned())
+        );
+    }
+
+    #[test]
+    fn link_at_resolves_bare_file_path_on_assistant_line_zero_with_trailing_text() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let source = "src/main.rs more text";
+        let (lines, _, _) = super::render(source, 80, Style::default());
+        let line = &lines[0];
+        assert_eq!(line.to_string(), "• src/main.rs more text");
+        // cursor on 's' of src/main.rs (column 2 after "• ")
+        assert_eq!(
+            super::link_at(source, line, 2, directory.path()),
+            Some(
+                directory
+                    .path()
+                    .join("src/main.rs")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn link_at_detects_bare_url_preceded_by_wide_cjk_characters() {
+        let source = "中文 https://example.com 后续";
+        let (lines, _, _) = super::render(source, 80, Style::default());
+        let line = &lines[0];
+        assert_eq!(line.to_string(), "• 中文 https://example.com 后续");
+        // "• " (2 cols) + "中文 " (5 cols) = column 7 for 'h', column 25 for 'm'
+        for col in [7u16, 25u16] {
+            assert_eq!(
+                super::link_at(source, line, col, Path::new(".")),
+                Some("https://example.com".to_owned())
+            );
+        }
+    }
+
+    #[test]
     fn fenced_code_is_highlighted_without_fences_or_solid_backgrounds() {
         let (lines, _, _) = super::render(
             "```rust\nfn main() {\n    println!(\"hello\");\n}\n```",
@@ -504,5 +567,18 @@ mod tests {
                 .iter()
                 .any(|line| line.to_string().contains("wrapping"))
         );
+    }
+
+    #[test]
+    fn source_ranges_strip_assistant_marker_and_advance_across_wrapped_lines() {
+        let (lines, source_ranges, logical_text) = super::render("foo foo", 7, Style::default());
+        assert_eq!(
+            lines.iter().map(Line::to_string).collect::<Vec<_>>(),
+            ["• foo", "  foo"]
+        );
+        assert_eq!(logical_text, "foo foo");
+        assert_eq!(source_ranges, [0..3, 4..7]);
+        assert_eq!(&logical_text[source_ranges[0].clone()], "foo");
+        assert_eq!(&logical_text[source_ranges[1].clone()], "foo");
     }
 }

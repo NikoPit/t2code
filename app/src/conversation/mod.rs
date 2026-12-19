@@ -3,7 +3,9 @@ use std::{collections::HashMap, path::PathBuf};
 #[cfg(test)]
 use t2code_harness::AgentActivityKind;
 pub use t2code_harness::TranscriptMessageId;
-use t2code_harness::{AgentActivity, HarnessId, HarnessThread, LoadedThread, RunEvent};
+use t2code_harness::{
+    AgentActivity, HarnessId, HarnessThread, LoadedThread, PermissionMode, RunEvent,
+};
 
 mod run;
 mod session;
@@ -94,7 +96,9 @@ impl TranscriptEntry {
             | TranscriptContent::Error { text } => text,
             TranscriptContent::Activity(activity) => match &activity.kind {
                 AgentActivityKind::CommandExecution { command, .. } => command,
-                AgentActivityKind::FileChange { change } => &change.path,
+                AgentActivityKind::FileChange { changes } => {
+                    changes.first().map_or("", |change| change.path.as_str())
+                }
                 AgentActivityKind::Search { name, .. }
                 | AgentActivityKind::Read { name, .. }
                 | AgentActivityKind::Fetch { name, .. }
@@ -121,15 +125,17 @@ pub struct Conversation {
     pub(super) sessions: HashMap<SessionId, ThreadSession>,
     focused: Option<SessionId>,
     next_session_id: SessionId,
+    default_permission_mode: PermissionMode,
 }
 
 impl Conversation {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(default_permission_mode: PermissionMode) -> Self {
         Self {
             unread_threads: Default::default(),
             sessions: HashMap::new(),
             focused: None,
             next_session_id: 0,
+            default_permission_mode,
         }
     }
 
@@ -137,7 +143,7 @@ impl Conversation {
         if self.focus_thread(&thread) {
             if self
                 .focused_session()
-                .is_some_and(ThreadSession::has_active_turn)
+                .is_some_and(|session| session.session.is_connected() || session.is_running())
             {
                 return;
             }
@@ -149,7 +155,7 @@ impl Conversation {
 
         self.next_session_id = self.next_session_id.wrapping_add(1);
         let id = self.next_session_id;
-        let mut session = ThreadSession::new();
+        let mut session = ThreadSession::new(self.default_permission_mode);
         session.open(thread, loaded_thread);
         self.sessions.insert(id, session);
         self.focused = Some(id);
@@ -326,6 +332,7 @@ mod tests {
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "background".to_owned(),
             description: "Approve background work".to_owned(),
+            can_allow_for_session: false,
         }));
         app.apply_run_event(RunEvent::ApprovalResolved {
             id: "background".to_owned(),
@@ -389,7 +396,7 @@ mod tests {
 
     #[test]
     fn opening_thread_replaces_state_with_its_saved_messages() {
-        let mut screen = Conversation::new();
+        let mut screen = Conversation::new(PermissionMode::Auto);
         screen.open(
             HarnessThread {
                 id: "thread-1".to_owned(),
@@ -398,8 +405,8 @@ mod tests {
                 name: None,
                 preview: String::new(),
                 working_dir: None,
-                model: "unknown".to_owned(),
-                reasoning_effort: "default".to_owned(),
+                model: None,
+                reasoning_effort: None,
             },
             LoadedThread {
                 messages: vec![ThreadMessage {
@@ -408,8 +415,7 @@ mod tests {
                         text: "Saved answer".to_owned(),
                     },
                 }],
-                context_usage: None,
-                title: None,
+                ..Default::default()
             },
         );
 
@@ -551,11 +557,9 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = SessionState::InTurn(SessionHandle::new(
-                receiver,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
+            session.session = SessionState::InTurn(
+                SessionHandle::new(receiver, cmd_tx, CancellationToken::new()).with_steering(true),
+            );
         }
         app.apply_run_event(RunEvent::Status(AgentStatus::Working));
         let image = PromptImage {
@@ -661,11 +665,9 @@ mod tests {
                 .conversation
                 .focused_session_mut()
                 .expect("thread is open");
-            session.session = SessionState::InTurn(SessionHandle::new(
-                receiver,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
+            session.session = SessionState::InTurn(
+                SessionHandle::new(receiver, cmd_tx, CancellationToken::new()).with_steering(true),
+            );
         }
         let backend = tokio::spawn(async move {
             let Some(SessionCommand::Steer(request)) = commands.recv().await else {
@@ -745,6 +747,7 @@ mod tests {
         app.apply_run_update(Some(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
+            can_allow_for_session: false,
         })));
         app.apply_run_update(Some(RunEvent::Status(AgentStatus::Working)));
         drop(events);
@@ -787,57 +790,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_auto_approves_requests_without_forwarding_them_to_the_tui() {
-        let mut app = App::new(
-            std::env::temp_dir(),
-            crate::Config {
-                auto_approve_requests: true,
-                ..crate::Config::default()
-            },
-        );
-        app.conversation
-            .open(test_thread(), LoadedThread::default());
-        let (event_tx, event_rx) = mpsc::channel(2);
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        {
-            let session = app
-                .conversation
-                .focused_session_mut()
-                .expect("thread is open");
-            session.session = SessionState::InTurn(SessionHandle::new(
-                event_rx,
-                cmd_tx,
-                CancellationToken::new(),
-            ));
-        }
-        event_tx
-            .send(RunEvent::ApprovalRequired(ApprovalRequest {
-                id: "approval-1".to_owned(),
-                description: "cargo test".to_owned(),
-            }))
-            .await
-            .unwrap();
-        event_tx
-            .send(RunEvent::Status(AgentStatus::Working))
-            .await
-            .unwrap();
-
-        let update = app.next_run_event().await.unwrap();
-        assert!(matches!(
-            update.event,
-            Some(RunEvent::Status(AgentStatus::Working))
-        ));
-        let Some(SessionCommand::Approval(response)) = cmd_rx.recv().await else {
-            panic!("expected Approval command");
-        };
-        assert_eq!(response.id, "approval-1");
-        assert!(matches!(
-            response.decision,
-            t2code_harness::ApprovalDecision::Allow
-        ));
-    }
-
-    #[tokio::test]
     async fn concurrent_sessions_keep_their_runs_and_route_background_events() {
         let thread_a = test_thread();
         let thread_b = HarnessThread {
@@ -847,8 +799,8 @@ mod tests {
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation
@@ -950,8 +902,8 @@ mod tests {
             name: Some("Second thread".to_owned()),
             preview: String::new(),
             working_dir: thread_a.working_dir.clone(),
-            model: "unknown".to_owned(),
-            reasoning_effort: "default".to_owned(),
+            model: None,
+            reasoning_effort: None,
         };
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         app.conversation
@@ -1115,6 +1067,25 @@ mod tests {
     }
 
     #[test]
+    fn thread_id_changed_preserves_unread_for_same_id_and_migrates_for_new_id() {
+        let mut app = conversation_app();
+        let original = test_thread();
+        app.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        assert!(app.conversation.thread_has_unread_completion(&original));
+
+        app.apply_run_event(RunEvent::ThreadIdChanged(original.id.clone()));
+        assert!(app.conversation.thread_has_unread_completion(&original));
+
+        let renamed = HarnessThread {
+            id: "persisted-thread".to_owned(),
+            ..original.clone()
+        };
+        app.apply_run_event(RunEvent::ThreadIdChanged(renamed.id.clone()));
+        assert!(!app.conversation.thread_has_unread_completion(&original));
+        assert!(app.conversation.thread_has_unread_completion(&renamed));
+    }
+
+    #[test]
     fn loading_a_thread_applies_the_harness_title() {
         let mut app = App::new(std::env::temp_dir(), crate::Config::default());
         let mut thread = test_thread();
@@ -1252,6 +1223,7 @@ mod tests {
         app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
             id: "approval-1".to_owned(),
             description: "cargo test".to_owned(),
+            can_allow_for_session: false,
         }));
         assert_eq!(
             app.conversation
@@ -1283,7 +1255,28 @@ mod tests {
             panic!("expected Approval command");
         };
         assert_eq!(response.id, "approval-1");
-        assert!(matches!(response.decision, ApprovalDecision::Deny));
+        assert_eq!(response.decision, ApprovalDecision::Deny);
+        assert!(
+            app.conversation
+                .focused_session()
+                .expect("thread is open")
+                .approvals
+                .is_empty()
+        );
+
+        app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+            id: "approval-2".to_owned(),
+            description: "cargo clippy".to_owned(),
+            can_allow_for_session: true,
+        }));
+        app.respond_to_approval("approval-2".to_owned(), ApprovalDecision::AllowForSession)
+            .await
+            .unwrap();
+        let Ok(SessionCommand::Approval(response)) = commands.try_recv() else {
+            panic!("expected Approval command");
+        };
+        assert_eq!(response.id, "approval-2");
+        assert_eq!(response.decision, ApprovalDecision::AllowForSession);
         assert!(
             app.conversation
                 .focused_session()
@@ -1340,8 +1333,7 @@ mod tests {
                         },
                     },
                 ],
-                context_usage: None,
-                title: None,
+                ..Default::default()
             },
         );
 
@@ -1552,17 +1544,86 @@ mod tests {
         assert_eq!(session.transcript[0].id.as_str(), "edit-1:file:src/lib.rs");
     }
 
+    #[test]
+    fn activity_removed_removes_most_recent_matching_activity() {
+        let mut app = App::new(std::env::temp_dir(), crate::Config::default());
+        app.conversation.open(
+            test_thread(),
+            LoadedThread {
+                messages: vec![
+                    ThreadMessage {
+                        id: "user-1".into(),
+                        content: ThreadMessageContent::User {
+                            text: "first turn".to_owned(),
+                            images: Vec::new(),
+                        },
+                    },
+                    ThreadMessage {
+                        id: "tool-1".into(),
+                        content: ThreadMessageContent::Activity(AgentActivity {
+                            status: Some(ActivityStatus::Completed),
+                            kind: AgentActivityKind::ToolCall {
+                                name: "Read".to_owned(),
+                                input: serde_json::Value::Null,
+                                output: Some("turn 1".to_owned()),
+                            },
+                        }),
+                    },
+                    ThreadMessage {
+                        id: "user-2".into(),
+                        content: ThreadMessageContent::User {
+                            text: "second turn".to_owned(),
+                            images: Vec::new(),
+                        },
+                    },
+                    ThreadMessage {
+                        id: "tool-1".into(),
+                        content: ThreadMessageContent::Activity(AgentActivity {
+                            status: Some(ActivityStatus::Running),
+                            kind: AgentActivityKind::ToolCall {
+                                name: "Edit".to_owned(),
+                                input: serde_json::Value::Null,
+                                output: Some("turn 2".to_owned()),
+                            },
+                        }),
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        app.apply_run_event(RunEvent::ActivityRemoved {
+            item_id: "tool-1".into(),
+        });
+
+        let session = app.conversation.focused_session().unwrap();
+        assert_eq!(session.transcript.len(), 3);
+        assert_eq!(session.transcript[0].primary_text(), "first turn");
+        assert!(matches!(
+            &session.transcript[1].content,
+            TranscriptContent::Activity(AgentActivity {
+                status: Some(ActivityStatus::Completed),
+                kind: AgentActivityKind::ToolCall {
+                    name,
+                    output: Some(output),
+                    ..
+                },
+            }) if name == "Read" && output == "turn 1"
+        ));
+        assert_eq!(session.transcript[2].primary_text(), "second turn");
+    }
+
     #[tokio::test]
     async fn send_failure_returns_send_failed_and_appends_error_to_transcript() {
         struct StartFailingHarness(TestHarness);
 
         #[async_trait::async_trait]
         impl t2code_harness::Harness for StartFailingHarness {
-            fn id(&self) -> &'static str {
+            fn id(&self) -> &HarnessId {
                 self.0.id()
             }
 
-            fn display_name(&self) -> &'static str {
+            fn display_name(&self) -> &str {
                 self.0.display_name()
             }
 
@@ -1577,8 +1638,11 @@ mod tests {
                 &self,
                 working_dir: &std::path::Path,
                 settings: &t2code_harness::ModelSettings,
+                permission_mode: t2code_harness::PermissionMode,
             ) -> anyhow::Result<HarnessThread> {
-                self.0.create_thread(working_dir, settings).await
+                self.0
+                    .create_thread(working_dir, settings, permission_mode)
+                    .await
             }
 
             async fn archive_thread(
@@ -1611,6 +1675,10 @@ mod tests {
             ) -> anyhow::Result<SessionHandle> {
                 Err(anyhow::anyhow!("start failed"))
             }
+
+            async fn shutdown(&self) {
+                self.0.shutdown().await
+            }
         }
 
         let harness = StartFailingHarness(TestHarness::default());
@@ -1633,6 +1701,133 @@ mod tests {
             session.transcript[1].content,
             TranscriptContent::Error {
                 text: "start failed".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn send_prompt_failure_closes_newly_opened_session() {
+        use std::sync::{Arc, Mutex};
+
+        struct PromptFailingHarness {
+            inner: TestHarness,
+            commands_seen: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl t2code_harness::Harness for PromptFailingHarness {
+            fn id(&self) -> &t2code_harness::HarnessId {
+                self.inner.id()
+            }
+
+            fn display_name(&self) -> &str {
+                self.inner.display_name()
+            }
+
+            async fn list_threads(
+                &self,
+                working_dir: &std::path::Path,
+            ) -> anyhow::Result<Vec<HarnessThread>> {
+                self.inner.list_threads(working_dir).await
+            }
+
+            async fn create_thread(
+                &self,
+                working_dir: &std::path::Path,
+                settings: &t2code_harness::ModelSettings,
+                permission_mode: t2code_harness::PermissionMode,
+            ) -> anyhow::Result<HarnessThread> {
+                self.inner
+                    .create_thread(working_dir, settings, permission_mode)
+                    .await
+            }
+
+            async fn archive_thread(
+                &self,
+                working_dir: &std::path::Path,
+                thread_id: &str,
+            ) -> anyhow::Result<()> {
+                self.inner.archive_thread(working_dir, thread_id).await
+            }
+
+            async fn load_thread(
+                &self,
+                working_dir: &std::path::Path,
+                thread_id: &str,
+            ) -> anyhow::Result<LoadedThread> {
+                self.inner.load_thread(working_dir, thread_id).await
+            }
+
+            async fn list_models(
+                &self,
+                working_dir: &std::path::Path,
+            ) -> anyhow::Result<t2code_harness::ModelCatalog> {
+                self.inner.list_models(working_dir).await
+            }
+
+            async fn open_session(
+                &self,
+                _working_dir: &std::path::Path,
+                _thread_id: &str,
+            ) -> anyhow::Result<SessionHandle> {
+                let (event_tx, events) = mpsc::channel(1);
+                let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+                let shutdown = CancellationToken::new();
+                let task_shutdown = shutdown.clone();
+                let commands_seen = Arc::clone(&self.commands_seen);
+                tokio::spawn(async move {
+                    let _keep_events_open = event_tx;
+                    loop {
+                        tokio::select! {
+                            _ = task_shutdown.cancelled() => break,
+                            command = cmd_rx.recv() => match command {
+                                Some(SessionCommand::Prompt { ack, .. }) => {
+                                    commands_seen.lock().unwrap().push("prompt");
+                                    let _ = ack.send(Err(anyhow::anyhow!("prompt failed")));
+                                }
+                                Some(SessionCommand::Close { done }) => {
+                                    commands_seen.lock().unwrap().push("close");
+                                    let _ = done.send(());
+                                    break;
+                                }
+                                Some(_) => {}
+                                None => break,
+                            }
+                        }
+                    }
+                });
+                Ok(SessionHandle::new(events, cmd_tx, shutdown))
+            }
+
+            async fn shutdown(&self) {
+                self.inner.shutdown().await
+            }
+        }
+
+        let commands_seen = Arc::new(Mutex::new(Vec::new()));
+        let harness = PromptFailingHarness {
+            inner: TestHarness::default(),
+            commands_seen: Arc::clone(&commands_seen),
+        };
+        let mut app = conversation_app();
+        let submission = app
+            .submit_prompt("hello".to_owned(), Vec::new(), &harness)
+            .await
+            .unwrap();
+        let PromptSubmission::SendFailed { entry_id } = submission else {
+            panic!("expected SendFailed, got {submission:?}");
+        };
+
+        assert_eq!(*commands_seen.lock().unwrap(), vec!["prompt", "close"]);
+        let session = app.conversation.focused_session().expect("thread is open");
+        assert!(!session.has_active_turn());
+        assert!(session.status.is_none());
+        assert_eq!(session.transcript.len(), 2);
+        assert_eq!(session.transcript[0].id, entry_id);
+        assert_eq!(
+            session.transcript[1].content,
+            TranscriptContent::Error {
+                text: "prompt failed".to_owned(),
             }
         );
     }
@@ -1681,7 +1876,10 @@ mod tests {
             id: "async-question".to_owned(),
         });
         let text = "VS Code".to_owned();
-        app.apply_run_event(RunEvent::UserMessage { text: text.clone() });
+        app.apply_run_event(RunEvent::UserMessage {
+            text: text.clone(),
+            images: Vec::new(),
+        });
         let entry = app
             .conversation
             .focused_session()
@@ -1730,5 +1928,261 @@ mod tests {
                 .as_ref(),
             Some(&AgentStatus::Working)
         );
+    }
+
+    #[tokio::test]
+    async fn submit_prompt_propagates_session_permission_mode_and_runtime_override() {
+        let default_harness = TestHarness::default();
+        let mut default_app = App::new(std::env::temp_dir(), crate::Config::default());
+        default_app
+            .conversation
+            .open(test_thread(), LoadedThread::default());
+        assert_eq!(default_app.focused_permission_mode(), PermissionMode::Auto);
+        default_app
+            .submit_prompt("hello".to_owned(), Vec::new(), &default_harness)
+            .await
+            .unwrap();
+        assert_eq!(
+            *default_harness.started_permission_modes.lock().unwrap(),
+            vec![PermissionMode::Auto]
+        );
+
+        default_app.apply_run_event(RunEvent::Finished(t2code_harness::RunOutcome::Succeeded));
+        default_app.set_focused_permission_mode(PermissionMode::ReadOnly);
+        assert_eq!(
+            default_app.focused_permission_mode(),
+            PermissionMode::ReadOnly
+        );
+        assert_eq!(default_app.config().permission_mode, PermissionMode::Auto);
+        default_app
+            .submit_prompt("second".to_owned(), Vec::new(), &default_harness)
+            .await
+            .unwrap();
+        assert_eq!(
+            *default_harness.started_permission_modes.lock().unwrap(),
+            vec![PermissionMode::Auto, PermissionMode::ReadOnly]
+        );
+
+        let full_access_harness = TestHarness::default();
+        let mut full_access_app = App::new(
+            std::env::temp_dir(),
+            crate::Config {
+                permission_mode: PermissionMode::FullAccess,
+                ..crate::Config::default()
+            },
+        );
+        full_access_app
+            .conversation
+            .open(test_thread(), LoadedThread::default());
+        assert_eq!(
+            full_access_app.focused_permission_mode(),
+            PermissionMode::FullAccess
+        );
+        full_access_app
+            .submit_prompt("hello".to_owned(), Vec::new(), &full_access_harness)
+            .await
+            .unwrap();
+        assert_eq!(
+            *full_access_harness.started_permission_modes.lock().unwrap(),
+            vec![PermissionMode::FullAccess]
+        );
+    }
+
+    fn idle_waiting_session_app(
+        wait_for_approval: bool,
+    ) -> (
+        App,
+        mpsc::Sender<RunEvent>,
+        mpsc::UnboundedReceiver<SessionCommand>,
+    ) {
+        use t2code_harness::{ElicitationForm, ElicitationMode, ElicitationRequest};
+
+        let mut app = conversation_app();
+        let (events_tx, events_rx) = mpsc::channel(1);
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        app.conversation.focused_session_mut().unwrap().session = SessionState::Idle(
+            SessionHandle::new(events_rx, commands_tx, CancellationToken::new()),
+        );
+
+        if wait_for_approval {
+            app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "bg-approval".to_owned(),
+                description: "Approve background work".to_owned(),
+                can_allow_for_session: false,
+            }));
+            assert_eq!(
+                app.conversation.focused_session().unwrap().status,
+                Some(AgentStatus::WaitingForApproval)
+            );
+        } else {
+            app.apply_run_event(RunEvent::ElicitationRequired(ElicitationRequest {
+                blocks_turn: true,
+                id: "bg-elicit".to_owned(),
+                message: "Pick a branch".to_owned(),
+                mode: ElicitationMode::Form(ElicitationForm {
+                    custom_answers: Default::default(),
+                    title: None,
+                    description: None,
+                    fields: Vec::new(),
+                }),
+            }));
+            assert_eq!(
+                app.conversation.focused_session().unwrap().status,
+                Some(AgentStatus::WaitingForInput)
+            );
+        }
+
+        (app, events_tx, commands_rx)
+    }
+
+    #[tokio::test]
+    async fn disconnecting_idle_session_clears_waiting_status() {
+        for wait_for_approval in [true, false] {
+            let (mut app, events_tx, _commands_rx) = idle_waiting_session_app(wait_for_approval);
+            drop(events_tx);
+            assert!(futures_util::FutureExt::now_or_never(app.next_run_event()).is_none());
+
+            let session = app.conversation.focused_session().unwrap();
+            assert!(!session.session.is_connected());
+            assert!(session.approvals.is_empty());
+            assert!(session.elicitations.is_empty());
+            assert_eq!(session.status, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_idle_session_clears_waiting_status() {
+        for wait_for_approval in [true, false] {
+            let (mut app, _events_tx, _commands_rx) = idle_waiting_session_app(wait_for_approval);
+            app.conversation
+                .focused_session_mut()
+                .unwrap()
+                .close_session()
+                .await;
+
+            let session = app.conversation.focused_session().unwrap();
+            assert!(!session.session.is_connected());
+            assert!(session.approvals.is_empty());
+            assert!(session.elicitations.is_empty());
+            assert_eq!(session.status, None);
+        }
+    }
+
+    #[test]
+    fn opening_connected_idle_session_preserves_handle_and_background_activity() {
+        let thread_a = test_thread();
+        let thread_b = HarnessThread {
+            id: "thread-2".to_owned(),
+            ..test_thread()
+        };
+        let mut conversation = Conversation::new(PermissionMode::Auto);
+        conversation.open(thread_a.clone(), LoadedThread::default());
+        let session_a_id = conversation.focused_id().unwrap();
+
+        let (event_tx, event_rx) = mpsc::channel(4);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        {
+            let session = conversation.focused_session_mut().unwrap();
+            session.session = SessionState::InTurn(SessionHandle::new(
+                event_rx,
+                cmd_tx,
+                CancellationToken::new(),
+            ));
+            session.apply_run_event(RunEvent::Activity {
+                item_id: "tool-1".into(),
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Running),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: None,
+                        exit_code: None,
+                    },
+                },
+            });
+            session.apply_run_event(RunEvent::Finished(RunOutcome::Succeeded));
+        }
+
+        conversation.open(thread_b, LoadedThread::default());
+        assert_ne!(conversation.focused_id(), Some(session_a_id));
+
+        let stale_reload = LoadedThread {
+            messages: vec![ThreadMessage {
+                id: "saved-1".into(),
+                content: ThreadMessageContent::Assistant {
+                    text: "Stale saved reply".to_owned(),
+                },
+            }],
+            ..Default::default()
+        };
+        conversation.open(thread_a.clone(), stale_reload.clone());
+
+        assert_eq!(conversation.focused_id(), Some(session_a_id));
+        let session = conversation.focused_session().unwrap();
+        assert!(matches!(session.session, SessionState::Idle(_)));
+        assert!(!event_tx.is_closed());
+        assert!(session.is_running());
+        assert!(conversation.thread_is_running(&thread_a));
+        assert_eq!(session.status, Some(AgentStatus::RunningInBackground));
+        assert_eq!(session.transcript.len(), 1);
+        assert_eq!(session.transcript[0].id.as_str(), "tool-1");
+
+        // Complete the background activity so the session is Idle and not running, then reopen.
+        conversation
+            .focused_session_mut()
+            .unwrap()
+            .apply_run_event(RunEvent::Activity {
+                item_id: "tool-1".into(),
+                activity: AgentActivity {
+                    status: Some(ActivityStatus::Completed),
+                    kind: AgentActivityKind::CommandExecution {
+                        command: "cargo test".to_owned(),
+                        display_command: None,
+                        output: Some("ok".to_owned()),
+                        exit_code: Some(0),
+                    },
+                },
+            });
+        assert!(!conversation.thread_is_running(&thread_a));
+
+        conversation.open(thread_a, stale_reload);
+        let session = conversation.focused_session().unwrap();
+        assert!(matches!(session.session, SessionState::Idle(_)));
+        assert!(!event_tx.is_closed());
+        assert_eq!(session.transcript.len(), 1);
+        assert_eq!(session.transcript[0].id.as_str(), "tool-1");
+    }
+
+    #[test]
+    fn opening_disconnected_session_reloads_transcript() {
+        let thread_a = test_thread();
+        let thread_b = HarnessThread {
+            id: "thread-2".to_owned(),
+            ..test_thread()
+        };
+        let mut conversation = Conversation::new(PermissionMode::Auto);
+        conversation.open(thread_a.clone(), LoadedThread::default());
+        let session_a_id = conversation.focused_id().unwrap();
+        conversation.open(thread_b, LoadedThread::default());
+
+        conversation.open(
+            thread_a,
+            LoadedThread {
+                messages: vec![ThreadMessage {
+                    id: "reloaded-1".into(),
+                    content: ThreadMessageContent::Assistant {
+                        text: "Reloaded reply".to_owned(),
+                    },
+                }],
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(conversation.focused_id(), Some(session_a_id));
+        let session = conversation.focused_session().unwrap();
+        assert!(!session.session.is_connected());
+        assert_eq!(session.transcript.len(), 1);
+        assert_eq!(session.transcript[0].id.as_str(), "reloaded-1");
+        assert_eq!(session.transcript[0].primary_text(), "Reloaded reply");
     }
 }

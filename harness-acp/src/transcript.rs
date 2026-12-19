@@ -212,6 +212,22 @@ impl UpdateReducer {
             .any(|prefix| id.0.starts_with(prefix))
     }
 
+    fn closes_open_thought(&self, update: &SessionUpdate) -> bool {
+        match update {
+            SessionUpdate::UserMessageChunk(_)
+            | SessionUpdate::AgentMessageChunk(_)
+            | SessionUpdate::CompactionUpdate(_)
+            | SessionUpdate::CompactionSummaryChunk(_) => true,
+            SessionUpdate::ToolCall(tool_call) => {
+                !self.is_tool_call_hidden(&tool_call.tool_call_id)
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                !self.is_tool_call_hidden(&update.tool_call_id)
+            }
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_live_run(run_id: u64) -> Self {
         Self {
@@ -285,7 +301,7 @@ impl UpdateReducer {
         if !is_notice && std::mem::take(&mut self.showing_notice) {
             events.push(RunEvent::Status(AgentStatus::Working));
         }
-        if !matches!(update, SessionUpdate::AgentThoughtChunk(_))
+        if self.closes_open_thought(&update)
             && let Some(thought) = self.open_thought.take()
         {
             events.push(thought.event(ActivityStatus::Completed));
@@ -296,6 +312,7 @@ impl UpdateReducer {
                 self.open_user_id = None;
                 if let Some(thought) = self.append_thought(chunk) {
                     events.push(thought.event(ActivityStatus::Running));
+                    self.open_assistant_id = None;
                 }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
@@ -386,7 +403,7 @@ impl UpdateReducer {
         update: SessionUpdate,
         messages: &mut Vec<ThreadMessage>,
     ) {
-        if !matches!(update, SessionUpdate::AgentThoughtChunk(_))
+        if self.closes_open_thought(&update)
             && let Some(thought) = self.open_thought.take()
         {
             upsert_message(messages, thought.message(ActivityStatus::Completed));
@@ -402,6 +419,7 @@ impl UpdateReducer {
                 self.open_user_id = None;
                 if let Some(thought) = self.append_thought(chunk) {
                     upsert_message(messages, thought.message(ActivityStatus::Running));
+                    self.open_assistant_id = None;
                 }
             }
             SessionUpdate::AgentMessageChunk(chunk) => {
@@ -464,14 +482,14 @@ impl UpdateReducer {
                     }),
                 });
             }
-            SessionUpdate::SessionInfoUpdate(info) => {
-                if let MaybeUndefined::Value(title) = info.title {
+            SessionUpdate::SessionInfoUpdate(info) => match info.title {
+                MaybeUndefined::Value(title) => {
                     let title = title.trim();
-                    if !title.is_empty() {
-                        self.title = Some(title.to_owned());
-                    }
+                    self.title = (!title.is_empty()).then(|| title.to_owned());
                 }
-            }
+                MaybeUndefined::Null => self.title = None,
+                MaybeUndefined::Undefined => {}
+            },
             _ => {}
         }
     }
@@ -700,7 +718,7 @@ mod tests {
     use super::*;
     use agent_client_protocol::v1::schema::{
         Diff, ImageContent, SessionInfoUpdate, TextContent, ToolCallContent, ToolCallStatus,
-        ToolCallUpdateFields, ToolKind,
+        ToolCallUpdateFields, ToolKind, UsageUpdate,
     };
     use serde_json::json;
     use t2code_harness::{ActivityStatus, AgentActivityKind};
@@ -889,6 +907,52 @@ mod tests {
             &mut messages,
         );
         assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn replayed_session_info_update_clears_title_on_null_and_preserves_on_undefined() {
+        let mut reducer = UpdateReducer::default();
+        let mut messages = Vec::new();
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("Renamed session")),
+            &mut messages,
+        );
+        assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(
+                SessionInfoUpdate::new().updated_at("2026-01-01T00:00:00Z"),
+            ),
+            &mut messages,
+        );
+        assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(None)),
+            &mut messages,
+        );
+        assert_eq!(reducer.title, None);
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn replayed_session_info_update_clears_title_on_whitespace() {
+        let mut reducer = UpdateReducer::default();
+        let mut messages = Vec::new();
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("Renamed session")),
+            &mut messages,
+        );
+        assert_eq!(reducer.title.as_deref(), Some("Renamed session"));
+
+        reducer.apply_replay(
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("   ")),
+            &mut messages,
+        );
+        assert_eq!(reducer.title, None);
         assert!(messages.is_empty());
     }
 
@@ -1204,5 +1268,250 @@ mod tests {
         assert_ne!(replayed[0].id, first_id);
         assert_ne!(replayed[0].id, second_id);
         assert_ne!(first_id, second_id);
+    }
+
+    #[test]
+    fn live_metadata_and_hidden_tool_calls_preserve_open_thought() {
+        let mut live = UpdateReducer::for_live_run(1);
+        live.hide_tool_call_id_prefix("guardian_assessment:".to_owned());
+
+        let first = live.apply_live(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("First ")),
+        )));
+        assert!(matches!(
+            first.as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "live-1-thought-1"
+                    && activity.status == Some(ActivityStatus::Running)
+        ));
+
+        let usage = live.apply_live(SessionUpdate::UsageUpdate(UsageUpdate::new(100, 1000)));
+        assert!(matches!(
+            usage.as_slice(),
+            [RunEvent::ContextUsageUpdate(_)]
+        ));
+
+        let info = live.apply_live(SessionUpdate::SessionInfoUpdate(
+            SessionInfoUpdate::new().title("Thread title"),
+        ));
+        assert!(matches!(
+            info.as_slice(),
+            [RunEvent::ThreadTitleChanged(Some(title))] if title == "Thread title"
+        ));
+
+        assert!(
+            live.apply_live(SessionUpdate::ToolCall(
+                ToolCall::new("guardian_assessment:review-1", "Guardian Review")
+                    .kind(ToolKind::Think)
+                    .status(ToolCallStatus::InProgress),
+            ))
+            .is_empty()
+        );
+        assert!(
+            live.apply_live(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "guardian_assessment:review-1",
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            )))
+            .is_empty()
+        );
+
+        let notice = live.apply_live(SessionUpdate::Notice(Notice::new(
+            NoticeSeverity::Warning,
+            "Slow response",
+        )));
+        assert!(matches!(
+            notice.as_slice(),
+            [RunEvent::Status(AgentStatus::Custom { .. })]
+        ));
+
+        let second = live.apply_live(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new("second.")),
+        )));
+        assert!(matches!(
+            second.as_slice(),
+            [
+                RunEvent::Status(AgentStatus::Working),
+                RunEvent::Activity { item_id, activity }
+            ] if item_id.as_str() == "live-1-thought-1"
+                && activity.status == Some(ActivityStatus::Running)
+                && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "First second.")
+        ));
+
+        let finished = live.finish_run();
+        assert!(matches!(
+            finished.as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "live-1-thought-1"
+                    && activity.status == Some(ActivityStatus::Completed)
+                    && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "First second.")
+        ));
+    }
+
+    #[test]
+    fn replayed_metadata_and_hidden_tool_calls_preserve_open_thought() {
+        let mut replay = UpdateReducer::default();
+        replay.hide_tool_call_id_prefix("guardian_assessment:".to_owned());
+        let mut messages = Vec::new();
+
+        for update in [
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("First "),
+            ))),
+            SessionUpdate::UsageUpdate(UsageUpdate::new(100, 1000)),
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title("Thread title")),
+            SessionUpdate::Notice(Notice::new(NoticeSeverity::Info, "Info notice")),
+            SessionUpdate::ToolCall(
+                ToolCall::new("guardian_assessment:review-1", "Guardian Review")
+                    .kind(ToolKind::Think)
+                    .status(ToolCallStatus::InProgress),
+            ),
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "guardian_assessment:review-1",
+                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+            )),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("second."),
+            ))),
+        ] {
+            replay.apply_replay(update, &mut messages);
+        }
+        replay.finish_replay(&mut messages);
+
+        assert_eq!(replay.title.as_deref(), Some("Thread title"));
+        assert!(replay.context_usage.is_some());
+        assert!(matches!(
+            messages.as_slice(),
+            [ThreadMessage { id, content: ThreadMessageContent::Activity(activity) }]
+                if id.as_str() == "thought-1"
+                    && activity.status == Some(ActivityStatus::Completed)
+                    && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "First second.")
+        ));
+    }
+
+    #[test]
+    fn thought_chunks_start_a_new_assistant_message_after_the_thought_block() {
+        let updates = [
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("First reply."),
+            ))),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Thinking..."),
+            ))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Second reply."),
+            ))),
+        ];
+
+        let mut live = UpdateReducer::for_live_run(1);
+        let first_events = live.apply_live(updates[0].clone());
+        let first_id = match first_events.as_slice() {
+            [RunEvent::AssistantTextDelta { item_id, delta }] if delta == "First reply." => {
+                item_id.clone()
+            }
+            other => panic!("unexpected first assistant events: {other:?}"),
+        };
+
+        let thought_events = live.apply_live(updates[1].clone());
+        assert!(matches!(
+            thought_events.as_slice(),
+            [RunEvent::Activity { item_id, activity }]
+                if item_id.as_str() == "live-1-thought-1"
+                    && activity.status == Some(ActivityStatus::Running)
+                    && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "Thinking...")
+        ));
+
+        let second_events = live.apply_live(updates[2].clone());
+        let second_id = match second_events.as_slice() {
+            [
+                RunEvent::Activity {
+                    item_id: thought_id,
+                    activity,
+                },
+                RunEvent::AssistantTextDelta { item_id, delta },
+            ] if thought_id.as_str() == "live-1-thought-1"
+                && activity.status == Some(ActivityStatus::Completed)
+                && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "Thinking...")
+                && delta == "Second reply." =>
+            {
+                item_id.clone()
+            }
+            other => panic!("unexpected second assistant events: {other:?}"),
+        };
+        assert_ne!(first_id, second_id);
+
+        let mut replay = UpdateReducer::default();
+        let mut messages = Vec::new();
+        for update in updates {
+            replay.apply_replay(update, &mut messages);
+        }
+
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[0].content,
+            ThreadMessageContent::Assistant {
+                text: "First reply.".to_owned(),
+            }
+        );
+        assert!(matches!(
+            &messages[1],
+            ThreadMessage {
+                id,
+                content: ThreadMessageContent::Activity(activity),
+            } if id.as_str() == "thought-1"
+                && activity.status == Some(ActivityStatus::Completed)
+                && matches!(&activity.kind, AgentActivityKind::Thinking { text } if text == "Thinking...")
+        ));
+        assert_eq!(
+            messages[2].content,
+            ThreadMessageContent::Assistant {
+                text: "Second reply.".to_owned(),
+            }
+        );
+        assert_ne!(messages[0].id, messages[2].id);
+    }
+
+    #[test]
+    fn empty_thought_chunk_does_not_split_open_assistant_message() {
+        let updates = [
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("Hello "),
+            ))),
+            SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(""),
+            ))),
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new("world."),
+            ))),
+        ];
+
+        let mut live = UpdateReducer::for_live_run(1);
+        let first_events = live.apply_live(updates[0].clone());
+        let first_id = match first_events.as_slice() {
+            [RunEvent::AssistantTextDelta { item_id, delta }] if delta == "Hello " => {
+                item_id.clone()
+            }
+            other => panic!("unexpected first assistant events: {other:?}"),
+        };
+        assert!(live.apply_live(updates[1].clone()).is_empty());
+        let second_events = live.apply_live(updates[2].clone());
+        assert!(matches!(
+            second_events.as_slice(),
+            [RunEvent::AssistantTextDelta { item_id, delta }]
+                if *item_id == first_id && delta == "world."
+        ));
+
+        let mut replay = UpdateReducer::default();
+        let mut messages = Vec::new();
+        for update in updates {
+            replay.apply_replay(update, &mut messages);
+        }
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].content,
+            ThreadMessageContent::Assistant {
+                text: "Hello world.".to_owned(),
+            }
+        );
     }
 }

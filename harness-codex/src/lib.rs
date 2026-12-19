@@ -23,6 +23,12 @@ t2code_harness_acp::define_acp_harness! {
         display_name: "Codex",
         default_command: "codex-acp",
         default_args: [],
+        permission_modes: Some(t2code_harness_acp::PermissionModeConfig {
+            config_id: "mode",
+            read_only: Some("read-only"),
+            auto: Some("auto"),
+            full_access: Some("full-access"),
+        }),
         hidden_tool_call_id_prefixes: ["guardian_assessment:"],
         elicitation_hooks: t2code_harness_acp::ElicitationHooks {
             request_options: elicitation::request_options,
@@ -36,7 +42,7 @@ t2code_harness_acp::define_acp_harness! {
 mod tests {
     use std::path::Path;
 
-    use t2code_harness::{Harness, HarnessError, ModelSettings, PromptInput};
+    use t2code_harness::{Harness, HarnessError, ModelSettings, PermissionMode, PromptInput};
     use t2code_harness_acp::AcpHarness;
 
     use super::*;
@@ -132,14 +138,14 @@ mod tests {
         let listed_cold = harness.list_threads(dir.path()).await.unwrap();
         eprintln!("cold list_threads OK: {} threads", listed_cold.len());
         for thread in &listed_cold {
-            assert_ne!(
-                thread.model, "unknown",
-                "listed thread {} had unknown model",
+            assert!(
+                thread.model.is_some(),
+                "listed thread {} had no reported model",
                 thread.id
             );
-            assert_ne!(
-                thread.reasoning_effort, "default",
-                "listed thread {} had default reasoning_effort",
+            assert!(
+                thread.reasoning_effort.is_some(),
+                "listed thread {} had no reported reasoning_effort",
                 thread.id
             );
         }
@@ -165,11 +171,11 @@ mod tests {
                 reasoning_effort: Some("nonexistent_effort_level".to_owned()),
             };
             let turnless = harness
-                .create_thread(dir.path(), &alt_settings)
+                .create_thread(dir.path(), &alt_settings, PermissionMode::Auto)
                 .await
                 .unwrap();
-            assert_ne!(turnless.model, "unknown");
-            assert_ne!(turnless.reasoning_effort, "default");
+            assert!(turnless.model.is_some());
+            assert!(turnless.reasoning_effort.is_some());
             let empty_history = harness.load_thread(dir.path(), &turnless.id).await.unwrap();
             assert!(
                 empty_history.messages.is_empty(),
@@ -180,7 +186,7 @@ mod tests {
                 .await
                 .unwrap();
             eprintln!(
-                "turnless lifecycle OK: id={} model={} effort={}",
+                "turnless lifecycle OK: id={} model={:?} effort={:?}",
                 turnless.id, turnless.model, turnless.reasoning_effort
             );
         }
@@ -195,11 +201,14 @@ mod tests {
             model: Some(chosen_model.clone()),
             reasoning_effort: chosen_effort.clone(),
         };
-        let created = harness.create_thread(dir.path(), &settings).await.unwrap();
+        let created = harness
+            .create_thread(dir.path(), &settings, PermissionMode::Auto)
+            .await
+            .unwrap();
         assert!(!created.id.is_empty());
-        assert_ne!(created.model, "unknown");
+        assert!(created.model.is_some());
         eprintln!(
-            "create_thread OK: id={} model={} effort={}",
+            "create_thread OK: id={} model={:?} effort={:?}",
             created.id, created.model, created.reasoning_effort
         );
 
@@ -214,6 +223,7 @@ mod tests {
                 prompt: "Reply with the exact word PONG and nothing else.".to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -265,6 +275,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -290,11 +301,13 @@ mod tests {
                             } if output.contains("t2code_acp_ok") => {
                                 saw_cmd_with_output = true;
                             }
-                            AgentActivityKind::FileChange { change }
-                                if change.path.ends_with("note.txt")
-                                    && change.kind == FileChangeKind::Modified
-                                    && change.diff.contains("-beta")
-                                    && change.diff.contains("+BETA_EDITED") =>
+                            AgentActivityKind::FileChange { changes }
+                                if changes.iter().any(|change| {
+                                    change.path.ends_with("note.txt")
+                                        && change.kind == FileChangeKind::Modified
+                                        && change.diff.contains("-beta")
+                                        && change.diff.contains("+BETA_EDITED")
+                                }) =>
                             {
                                 saw_file_change = true;
                             }
@@ -374,9 +387,11 @@ mod tests {
                 ThreadMessageContent::Activity(activity)
                     if matches!(
                         &activity.kind,
-                        AgentActivityKind::FileChange { change }
-                            if change.path.ends_with("note.txt")
-                                && change.diff.contains("+BETA_EDITED")
+                        AgentActivityKind::FileChange { changes }
+                            if changes.iter().any(|change| {
+                                change.path.ends_with("note.txt")
+                                    && change.diff.contains("+BETA_EDITED")
+                            })
                     )
             )),
             "replayed history missing FileChange for note.txt: {history:?}"
@@ -405,6 +420,7 @@ mod tests {
                     data: RED_1X1_PNG.to_vec().into(),
                 }],
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -454,6 +470,7 @@ mod tests {
                 prompt: "Run `sleep 30` in the shell and then reply DONE.".to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -514,7 +531,10 @@ mod tests {
                 .map(|e| e.effort.clone()),
         };
 
-        let created = harness.create_thread(dir.path(), &settings).await.unwrap();
+        let created = harness
+            .create_thread(dir.path(), &settings, PermissionMode::Auto)
+            .await
+            .unwrap();
         let mut active_id = created.id.clone();
 
         // First: Deny an apply_patch edit in read-only mode
@@ -525,6 +545,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
@@ -561,6 +582,7 @@ mod tests {
                     .to_owned(),
                 images: Vec::new(),
                 model_settings: settings.clone(),
+                permission_mode: PermissionMode::Auto,
             })
             .await
             .unwrap();
