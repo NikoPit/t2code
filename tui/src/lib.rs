@@ -147,7 +147,7 @@ fn draft_path(working_dir: &std::path::Path, harness_id: &str, thread_id: &str) 
     thread_id.hash(&mut hasher);
     Some(
         state_dir
-            .join("t2code/drafts")
+            .join("drafts")
             .join(format!("{:016x}.txt", hasher.finish())),
     )
 }

@@ -24,27 +24,15 @@ pub struct App {
     config: Config,
 }
 
-/// Returns the base directory for t2code state files.
+/// Returns the directory for t2code state files.
 pub fn state_dir() -> Option<PathBuf> {
-    state_dir_with(cfg!(windows), |name| std::env::var_os(name))
-}
-
-fn state_dir_with(
-    is_windows: bool,
-    get_var: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    let non_empty = |name| {
-        get_var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(xdg) = non_empty("XDG_STATE_HOME") {
-        return Some(xdg);
-    }
-    if is_windows && let Some(local_app_data) = non_empty("LOCALAPPDATA") {
-        return Some(local_app_data);
-    }
-    non_empty("HOME").map(|home| home.join(".local/state"))
+    let project_dirs = directories::ProjectDirs::from("com", "NikoPit", "t2code")?;
+    Some(
+        project_dirs
+            .state_dir()
+            .unwrap_or_else(|| project_dirs.data_local_dir())
+            .to_path_buf(),
+    )
 }
 
 impl App {
@@ -190,9 +178,9 @@ impl App {
             anyhow::anyhow!("Cannot locate the directory for unread thread state")
         })?;
         self.worktree_settings
-            .load(state_directory.join("t2code/worktree-settings.json"))?;
+            .load(state_directory.join("worktree-settings.json"))?;
         self.new_thread_model
-            .load(state_directory.join("t2code/new-thread-model.json"))?;
+            .load(state_directory.join("new-thread-model.json"))?;
         if let Some(harness_id) = self.new_thread_model.harness_id()
             && harnesses.harness(harness_id).is_none()
         {
@@ -203,7 +191,6 @@ impl App {
             self.conversation.load_unread_thread_store(
                 harness.id().clone(),
                 state_directory
-                    .join("t2code")
                     .join(harness.id().as_str())
                     .join("unread-threads.json"),
             )?;
@@ -265,84 +252,12 @@ mod tests {
     }
 
     #[test]
-    fn state_dir_prefers_xdg_then_home_on_unix() {
-        let lookup = |vars: &[(&'static str, &'static str)]| {
-            let vars = vars.to_vec();
-            move |name: &str| {
-                vars.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| std::ffi::OsString::from(value))
-            }
-        };
-
-        assert_eq!(
-            super::state_dir_with(
-                false,
-                lookup(&[
-                    ("XDG_STATE_HOME", "/xdg"),
-                    ("HOME", "/home/alice"),
-                    ("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local"),
-                ]),
-            ),
-            Some(PathBuf::from("/xdg"))
+    fn state_dir_returns_absolute_t2code_directory() {
+        let dir = super::state_dir().expect("state_dir should resolve on host OS");
+        assert!(dir.is_absolute(), "expected absolute path: {dir:?}");
+        assert!(
+            dir.to_string_lossy().contains("t2code"),
+            "expected t2code in path: {dir:?}"
         );
-        assert_eq!(
-            super::state_dir_with(
-                false,
-                lookup(&[("XDG_STATE_HOME", ""), ("HOME", "/home/alice")]),
-            ),
-            Some(PathBuf::from("/home/alice").join(".local/state"))
-        );
-        assert_eq!(
-            super::state_dir_with(
-                false,
-                lookup(&[("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local")]),
-            ),
-            None
-        );
-        assert_eq!(super::state_dir_with(false, lookup(&[("HOME", "")])), None);
-    }
-
-    #[test]
-    fn state_dir_uses_local_app_data_on_windows() {
-        let lookup = |vars: &[(&'static str, &'static str)]| {
-            let vars = vars.to_vec();
-            move |name: &str| {
-                vars.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| std::ffi::OsString::from(value))
-            }
-        };
-
-        assert_eq!(
-            super::state_dir_with(
-                true,
-                lookup(&[
-                    ("XDG_STATE_HOME", r"D:\state"),
-                    ("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local"),
-                    ("HOME", r"C:\Users\Alice"),
-                ]),
-            ),
-            Some(PathBuf::from(r"D:\state"))
-        );
-        assert_eq!(
-            super::state_dir_with(
-                true,
-                lookup(&[
-                    ("XDG_STATE_HOME", ""),
-                    ("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local"),
-                    ("HOME", r"C:\Users\Alice"),
-                ]),
-            ),
-            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local"))
-        );
-        assert_eq!(
-            super::state_dir_with(
-                true,
-                lookup(&[("LOCALAPPDATA", ""), ("HOME", r"C:\Users\Alice")]),
-            ),
-            Some(PathBuf::from(r"C:\Users\Alice").join(".local/state"))
-        );
-        assert_eq!(super::state_dir_with(true, lookup(&[])), None);
     }
 }
