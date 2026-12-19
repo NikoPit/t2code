@@ -8,6 +8,7 @@ test-support = []
 
 [dependencies]
 anyhow.workspace = true
+directories.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true

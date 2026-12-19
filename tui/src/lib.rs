@@ -140,19 +140,14 @@ struct Tui {
 }
 
 fn draft_path(working_dir: &std::path::Path, harness_id: &str, thread_id: &str) -> Option<PathBuf> {
-    let state_dir = std::env::var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-        })?;
+    let state_dir = t2code_app::state_dir()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     working_dir.hash(&mut hasher);
     harness_id.hash(&mut hasher);
     thread_id.hash(&mut hasher);
     Some(
         state_dir
-            .join("t2code/drafts")
+            .join("drafts")
             .join(format!("{:016x}.txt", hasher.finish())),
     )
 }

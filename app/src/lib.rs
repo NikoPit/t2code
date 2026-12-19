@@ -24,6 +24,17 @@ pub struct App {
     config: Config,
 }
 
+/// Returns the directory for t2code state files.
+pub fn state_dir() -> Option<PathBuf> {
+    let project_dirs = directories::ProjectDirs::from("com", "NikoPit", "t2code")?;
+    Some(
+        project_dirs
+            .state_dir()
+            .unwrap_or_else(|| project_dirs.data_local_dir())
+            .to_path_buf(),
+    )
+}
+
 impl App {
     pub fn new(working_dir: PathBuf, config: Config) -> Self {
         Self {
@@ -163,19 +174,13 @@ impl App {
     /// Loads saved app state for all configured harnesses before threads are fetched.
     /// Kept separate from `initialize` so a UI can load threads in the background.
     pub fn load_state(&mut self, harnesses: &(impl HarnessSet + ?Sized)) -> anyhow::Result<()> {
-        let state_directory = std::env::var_os("XDG_STATE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!("Cannot locate the directory for unread thread state")
-            })?;
+        let state_directory = state_dir().ok_or_else(|| {
+            anyhow::anyhow!("Cannot locate the directory for unread thread state")
+        })?;
         self.worktree_settings
-            .load(state_directory.join("t2code/worktree-settings.json"))?;
+            .load(state_directory.join("worktree-settings.json"))?;
         self.new_thread_model
-            .load(state_directory.join("t2code/new-thread-model.json"))?;
+            .load(state_directory.join("new-thread-model.json"))?;
         if let Some(harness_id) = self.new_thread_model.harness_id()
             && harnesses.harness(harness_id).is_none()
         {
@@ -186,7 +191,6 @@ impl App {
             self.conversation.load_unread_thread_store(
                 harness.id().clone(),
                 state_directory
-                    .join("t2code")
                     .join(harness.id().as_str())
                     .join("unread-threads.json"),
             )?;
@@ -245,5 +249,15 @@ mod tests {
             &[(working_dir, "thread-1".to_owned())]
         );
         assert!(app.threads.active_operation.is_none());
+    }
+
+    #[test]
+    fn state_dir_returns_absolute_t2code_directory() {
+        let dir = super::state_dir().expect("state_dir should resolve on host OS");
+        assert!(dir.is_absolute(), "expected absolute path: {dir:?}");
+        assert!(
+            dir.to_string_lossy().contains("t2code"),
+            "expected t2code in path: {dir:?}"
+        );
     }
 }
