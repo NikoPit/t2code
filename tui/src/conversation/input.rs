@@ -163,29 +163,29 @@ impl Tui {
                 }
                 _ => self.conversation.selection.mouse(mouse),
             },
-            Event::Paste(text) => {
-                let session = self
-                    .app
-                    .conversation()
-                    .focused_session()
-                    .expect("thread is open");
-                if !session.approvals.is_empty() {
-                    return;
-                }
-                if let Some(request) = session.elicitations.front().cloned() {
-                    if let Some(state) = self.conversation.sync_elicitation(Some(&request)) {
-                        state.handle_paste(&request, &text);
-                    }
-                    return;
-                }
-                if text.is_empty() {
-                    self.paste_image(true);
-                } else {
-                    self.conversation.reset_prompt_history_navigation();
-                    self.conversation.input.insert_str(text);
-                }
-            }
             _ => {}
+        }
+    }
+
+    pub(crate) fn handle_elicitation_paste(&mut self, text: &str) {
+        if let Some(request) = self
+            .app
+            .conversation()
+            .focused_session()
+            .and_then(|session| session.elicitations.front())
+            .cloned()
+            && let Some(state) = self.conversation.sync_elicitation(Some(&request))
+        {
+            state.handle_paste(&request, text);
+        }
+    }
+
+    pub(crate) fn handle_conversation_paste(&mut self, text: String) {
+        if text.is_empty() {
+            self.paste_image(true);
+        } else {
+            self.conversation.reset_prompt_history_navigation();
+            self.conversation.input.insert_str(text);
         }
     }
 

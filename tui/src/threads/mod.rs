@@ -2006,4 +2006,31 @@ mod tests {
             assert!(text.contains("Press Ctrl+C again to quit"));
         }
     }
+
+    #[tokio::test]
+    async fn paste_is_ignored_while_archive_confirm_is_open() {
+        let harness = TestHarness::default();
+        let mut ui = Tui::new(
+            std::env::temp_dir(),
+            test_harnesses(),
+            t2code_app::Config::default(),
+        );
+        threads_mut(&mut ui.app).items = vec![test_thread()];
+
+        dispatch(&mut ui, key(KeyCode::Char('/')), &harness).await;
+        assert_eq!(ui.mode(), crate::mode::Mode::MenuSearch);
+        dispatch(&mut ui, Event::Paste("thread".to_owned()), &harness).await;
+        assert_eq!(ui.threads.search.as_ref().unwrap().query, "thread");
+
+        ui.threads.pending_archive = Some(test_thread());
+        assert_eq!(ui.mode(), crate::mode::Mode::ArchiveConfirm);
+        dispatch(&mut ui, Event::Paste("leaked".to_owned()), &harness).await;
+        assert_eq!(ui.threads.search.as_ref().unwrap().query, "thread");
+        assert_eq!(ui.conversation.input.lines(), &[""]);
+
+        ui.threads.pending_archive = None;
+        assert_eq!(ui.mode(), crate::mode::Mode::MenuSearch);
+        dispatch(&mut ui, Event::Paste("-1".to_owned()), &harness).await;
+        assert_eq!(ui.threads.search.as_ref().unwrap().query, "thread-1");
+    }
 }
