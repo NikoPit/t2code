@@ -1,7 +1,6 @@
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
+
+use directories::BaseDirs;
 
 use ratatui::{
     style::Style,
@@ -14,8 +13,12 @@ pub(crate) const ASSISTANT_MARKER: &str = "• ";
 pub(crate) const ACTIVITY_INDENT: &str = "  ";
 
 pub(crate) fn display_path(path: &Path) -> String {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let Some(home) = home.as_deref() else {
+    let home = BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    display_path_with_home(path, home.as_deref())
+}
+
+fn display_path_with_home(path: &Path, home: Option<&Path>) -> String {
+    let Some(home) = home else {
         return path.display().to_string();
     };
 
@@ -209,7 +212,8 @@ fn make_line(
 #[cfg(test)]
 mod tests {
     use super::{
-        display_path, ellipsis_line, truncate_with_ellipsis, wrap_styled_line, wrap_with_indent,
+        display_path, display_path_with_home, ellipsis_line, truncate_with_ellipsis,
+        wrap_styled_line, wrap_with_indent,
     };
     use ratatui::{style::Style, text::Line};
     use std::path::Path;
@@ -266,6 +270,21 @@ mod tests {
         assert_eq!(
             display_path(Path::new("workspace/t2code")),
             "workspace/t2code"
+        );
+    }
+
+    #[test]
+    fn display_path_with_home_handles_missing_and_matching_homes() {
+        let home = Path::new("/users/alice");
+        assert_eq!(display_path_with_home(home, None), "/users/alice");
+        assert_eq!(display_path_with_home(home, Some(home)), "~");
+        assert_eq!(
+            display_path_with_home(Path::new("/users/alice/projects/t2code"), Some(home)),
+            "~/projects/t2code"
+        );
+        assert_eq!(
+            display_path_with_home(Path::new("/other/t2code"), Some(home)),
+            "/other/t2code"
         );
     }
 

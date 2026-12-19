@@ -2830,6 +2830,7 @@ dependencies = [
  "base64",
  "clipboard-rs",
  "crossterm",
+ "directories",
  "futures-util",
  "image",
  "notify-rust",
