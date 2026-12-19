@@ -339,6 +339,7 @@ impl FormState {
                 }
                 self.skipped[field] = false;
                 self.confirmed[field] = false;
+                self.error = None;
             }
             (_, state @ FieldState::Text { .. }) => {
                 if key.code == KeyCode::Enter {
@@ -1695,5 +1696,32 @@ mod tests {
             .join("\n");
         assert!(rendered.contains("  •••••••••"));
         assert!(!rendered.contains("topsecret"));
+    }
+
+    #[test]
+    fn changing_boolean_answer_clears_validation_error() {
+        let request = sample_form_request();
+        let mut state = ElicitationState::for_request(&request);
+        let render = |state: &ElicitationState| {
+            ElicitationPrompt::new(&request, state, 60)
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Focus the trailing boolean field, skip it, return to it, then try Enter.
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Left, KeyCode::Enter] {
+            assert!(state.handle_key(&request, key(code)).is_none());
+        }
+        assert!(render(&state).contains("Choose or enter an answer"));
+
+        assert!(
+            state
+                .handle_key(&request, key(KeyCode::Char('n')))
+                .is_none()
+        );
+        assert!(!render(&state).contains("Choose or enter an answer"));
     }
 }
