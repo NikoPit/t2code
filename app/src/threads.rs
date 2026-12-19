@@ -135,7 +135,7 @@ pub async fn list_harness_threads(
     harnesses: &(impl HarnessSet + ?Sized),
     timeout: Option<Duration>,
 ) -> Vec<HarnessThreadListResult> {
-    join_all(harnesses.harnesses().into_iter().map(|harness| {
+    join_all(harnesses.harnesses().map(|harness| {
         let working_dir = working_dir.clone();
         async move {
             let harness_id = harness.id().clone();

@@ -717,7 +717,6 @@ async fn run_terminal(
 ) -> Result<()> {
     let harness_labels = harnesses
         .harnesses()
-        .into_iter()
         .map(|harness| HarnessDescriptor::new(harness.id().clone(), harness.display_name()))
         .collect();
     let mut ui = Tui::new(working_dir, harness_labels, config);
@@ -754,7 +753,6 @@ where
     let mut model_load = None;
     let mut harness_events = harnesses
         .harnesses()
-        .into_iter()
         .filter_map(Harness::subscribe)
         .collect::<Vec<_>>();
     let mut spinner_ticks = tokio::time::interval(Duration::from_millis(100));
@@ -913,7 +911,7 @@ async fn load_models(
     working_dir: PathBuf,
     harnesses: &(impl HarnessSet + ?Sized),
 ) -> Vec<HarnessCatalogResult> {
-    join_all(harnesses.harnesses().into_iter().map(|harness| {
+    join_all(harnesses.harnesses().map(|harness| {
         let working_dir = working_dir.clone();
         async move {
             let harness_id = harness.id().clone();
