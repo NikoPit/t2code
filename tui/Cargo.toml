@@ -9,6 +9,7 @@ arboard.workspace = true
 base64.workspace = true
 clipboard-rs.workspace = true
 crossterm.workspace = true
+directories.workspace = true
 futures-util.workspace = true
 nucleo-matcher.workspace = true
 image.workspace = true
