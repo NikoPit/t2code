@@ -1,10 +1,16 @@
-# Pull requests
+# Workflow
 
-When the users asks you to do a change, after your done, create a PR, unless the user explicitly asks you not to.
+When the user asks you to make a change, open a pull request when you are done unless the user explicitly asks you not to.
 
-A PR should contain:
+When working in a git worktree:
 
-- A closing keyword pointing at the issue it resolves, such as `Closes #123`
+1. Keep your changes on a branch in the worktree. Do not commit directly to `master`.
+2. Commit your changes and push the branch to `origin`.
+3. Open a pull request targeting `master`. Do not merge the branch into `master` locally.
+
+Follow [.github/pull_request_template.md](.github/pull_request_template.md). A PR should contain:
+
+- A closing keyword pointing at the issue it resolves, such as `Closes #123` (checked by CI)
 - Short description
 - Tests you have ran
 
