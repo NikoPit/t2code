@@ -19,6 +19,7 @@ jobs:
         os:
           - ubuntu-latest
           - macos-latest
+          - windows-latest
 
     steps:
       - name: Check out repository
@@ -45,4 +46,8 @@ jobs:
 
       - name: Check macOS build
         if: runner.os == 'macOS'
+        run: cargo check --workspace --all-targets
+
+      - name: Check Windows build
+        if: runner.os == 'Windows'
         run: cargo check --workspace --all-targets
