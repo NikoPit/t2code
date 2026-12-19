@@ -10,7 +10,7 @@ When working in a git worktree:
 
 Follow [.github/pull_request_template.md](.github/pull_request_template.md). A PR should contain:
 
-- A closing keyword pointing at the issue it resolves, such as `Closes #123` (checked by CI)
+- A closing keyword pointing at the issue it resolves, such as `Closes #123`
 - Short description
 - Tests you have ran
 
