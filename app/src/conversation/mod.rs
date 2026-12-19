@@ -1896,4 +1896,84 @@ mod tests {
             vec![PermissionMode::FullAccess]
         );
     }
+
+    fn idle_waiting_session_app(
+        wait_for_approval: bool,
+    ) -> (
+        App,
+        mpsc::Sender<RunEvent>,
+        mpsc::UnboundedReceiver<SessionCommand>,
+    ) {
+        use t2code_harness::{ElicitationForm, ElicitationMode, ElicitationRequest};
+
+        let mut app = conversation_app();
+        let (events_tx, events_rx) = mpsc::channel(1);
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        app.conversation.focused_session_mut().unwrap().session = SessionState::Idle(
+            SessionHandle::new(events_rx, commands_tx, CancellationToken::new()),
+        );
+
+        if wait_for_approval {
+            app.apply_run_event(RunEvent::ApprovalRequired(ApprovalRequest {
+                id: "bg-approval".to_owned(),
+                description: "Approve background work".to_owned(),
+                can_allow_for_session: false,
+            }));
+            assert_eq!(
+                app.conversation.focused_session().unwrap().status,
+                Some(AgentStatus::WaitingForApproval)
+            );
+        } else {
+            app.apply_run_event(RunEvent::ElicitationRequired(ElicitationRequest {
+                blocks_turn: true,
+                id: "bg-elicit".to_owned(),
+                message: "Pick a branch".to_owned(),
+                mode: ElicitationMode::Form(ElicitationForm {
+                    custom_answers: Default::default(),
+                    title: None,
+                    description: None,
+                    fields: Vec::new(),
+                }),
+            }));
+            assert_eq!(
+                app.conversation.focused_session().unwrap().status,
+                Some(AgentStatus::WaitingForInput)
+            );
+        }
+
+        (app, events_tx, commands_rx)
+    }
+
+    #[tokio::test]
+    async fn disconnecting_idle_session_clears_waiting_status() {
+        for wait_for_approval in [true, false] {
+            let (mut app, events_tx, _commands_rx) = idle_waiting_session_app(wait_for_approval);
+            drop(events_tx);
+            assert!(futures_util::FutureExt::now_or_never(app.next_run_event()).is_none());
+
+            let session = app.conversation.focused_session().unwrap();
+            assert!(!session.session.is_connected());
+            assert!(session.approvals.is_empty());
+            assert!(session.elicitations.is_empty());
+            assert_eq!(session.status, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_idle_session_clears_waiting_status() {
+        for wait_for_approval in [true, false] {
+            let (mut app, _events_tx, _commands_rx) = idle_waiting_session_app(wait_for_approval);
+            app.conversation
+                .focused_session_mut()
+                .unwrap()
+                .close_session()
+                .await;
+
+            let session = app.conversation.focused_session().unwrap();
+            assert!(!session.session.is_connected());
+            assert!(session.approvals.is_empty());
+            assert!(session.elicitations.is_empty());
+            assert_eq!(session.status, None);
+        }
+    }
 }
