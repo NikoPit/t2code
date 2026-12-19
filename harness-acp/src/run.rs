@@ -558,7 +558,7 @@ async fn drive_session(
 
     let mut close_done = None;
 
-    loop {
+    'session: loop {
         // Forks and prompts that arrived while the session was opening run first, in order.
         if let Some(ack) = startup.forks.pop_front() {
             let _ =
@@ -597,7 +597,7 @@ async fn drive_session(
                         };
                         for event in reducer.apply_live(update) {
                             if events.send(event).await.is_err() {
-                                break;
+                                break 'session;
                             }
                         }
                         continue;
@@ -837,7 +837,7 @@ async fn run_turn(
     let mut steers: VecDeque<_> = pending.into_iter().map(steer).collect();
     let mut exit = TurnExit::KeepAlive;
 
-    let run_result = loop {
+    let run_result = 'turn: loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => {
@@ -913,7 +913,7 @@ async fn run_turn(
                         elicitations.cancel(events).await;
                         cancel_active_turn(connection, session_id, pending_approvals, &mut prompt_future).await;
                         exit = TurnExit::Shutdown(None);
-                        break;
+                        break 'turn Err(anyhow!("Run closed"));
                     }
                 }
             }
@@ -940,11 +940,11 @@ async fn run_turn(
             }
             response = &mut prompt_future, if steers.is_empty() => {
                 // Flush any updates queued before the prompt response arrived.
-                while let Ok(update) = updates.try_recv() {
+                'flush: while let Ok(update) = updates.try_recv() {
                     for event in reducer.apply_live(update) {
                         if events.send(event).await.is_err() {
                             exit = TurnExit::Shutdown(None);
-                            break;
+                            break 'flush;
                         }
                     }
                 }
@@ -1286,4 +1286,272 @@ async fn cancel_active_turn<F>(
         ));
     }
     let _ = timeout(SHUTDOWN_TIMEOUT, prompt_future).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::{
+        Channel,
+        schema::ProtocolVersion,
+        v1::schema::{
+            AgentCapabilities, ContentChunk, InitializeRequest, NewSessionResponse, PromptResponse,
+        },
+    };
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    fn test_context() -> SessionContext {
+        SessionContext {
+            elicitation_hooks: None,
+            display_name: "MockACP",
+            client_meta: None,
+            permission_modes: None,
+            session_configs: Vec::new(),
+            pending_first_turn: Arc::default(),
+            model_cache: Arc::default(),
+            next_run_id: Arc::default(),
+            hidden_tool_call_id_prefixes: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn exits_turn_cleanly_when_event_channel_closes_mid_update() {
+        let (client_channel, agent_channel) = Channel::duplex();
+        let cancel_notify = Arc::new(Notify::new());
+        let prompt_cancel = Arc::clone(&cancel_notify);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancelled);
+        let send_updates = Arc::new(Notify::new());
+        let prompt_send_updates = Arc::clone(&send_updates);
+
+        tokio::spawn(async move {
+            let _ = Agent
+                .v1()
+                .on_receive_request(
+                    async move |_req: InitializeRequest, responder, _cx| {
+                        responder.respond(
+                            InitializeResponse::new(ProtocolVersion::V1)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest, responder, _cx| {
+                        responder.respond(NewSessionResponse::new("sess-1"))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_notification(
+                    async move |_notif: CancelNotification, _cx| {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        cancel_notify.notify_one();
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    async move |req: PromptRequest, responder, cx| {
+                        let cancel_notify = Arc::clone(&prompt_cancel);
+                        let send_updates = Arc::clone(&prompt_send_updates);
+                        let connection = cx.clone();
+                        cx.spawn(async move {
+                            send_updates.notified().await;
+                            // First update fills the capacity-1 event channel; the second emits two
+                            // events (closing the thought + text delta) and parks on `events.send`.
+                            connection.send_notification(SessionNotification::new(
+                                req.session_id.clone(),
+                                SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                    ContentBlock::Text(TextContent::new("Thinking...")),
+                                )),
+                            ))?;
+                            connection.send_notification(SessionNotification::new(
+                                req.session_id.clone(),
+                                SessionUpdate::AgentMessageChunk(
+                                    ContentChunk::new(ContentBlock::Text(TextContent::new(
+                                        "Answer",
+                                    )))
+                                    .message_id("msg-1"),
+                                ),
+                            ))?;
+                            cancel_notify.notified().await;
+                            responder.respond(PromptResponse::new(StopReason::Cancelled))
+                        })
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_channel)
+                .await;
+        });
+
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let event_tx_probe = event_tx.clone();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+
+        let session_task = tokio::spawn(run_session(
+            DynConnectTo::new(client_channel),
+            test_context(),
+            PathBuf::from("."),
+            "sess-1".to_owned(),
+            event_tx,
+            cmd_rx,
+            shutdown,
+        ));
+
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                input: PromptInput {
+                    prompt: "Hello".to_owned(),
+                    images: Vec::new(),
+                    model_settings: ModelSettings::default(),
+                    permission_mode: t2code_harness::PermissionMode::Auto,
+                },
+                ack: ack_tx,
+            })
+            .unwrap();
+        ack_rx.await.unwrap().unwrap();
+
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(RunEvent::Status(AgentStatus::Starting))
+        ));
+        assert!(matches!(
+            event_rx.recv().await,
+            Some(RunEvent::Status(AgentStatus::Working))
+        ));
+
+        send_updates.notify_one();
+
+        // Wait until the first event fills the channel and `run_turn` reaches `events.send`.
+        timeout(Duration::from_secs(2), async {
+            while event_tx_probe.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for event channel to fill");
+
+        // Closing the receiver must exit `run_turn` cleanly without polling `prompt_future` twice.
+        drop(event_rx);
+
+        let join_result = timeout(Duration::from_secs(2), session_task)
+            .await
+            .expect("session task hung after event channel closed");
+        assert!(
+            join_result.is_ok(),
+            "session task panicked after event channel closed: {join_result:?}"
+        );
+        assert!(cancelled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn exits_idle_session_cleanly_when_event_channel_closes_mid_update() {
+        let (client_channel, agent_channel) = Channel::duplex();
+        let send_updates = Arc::new(Notify::new());
+        let new_send_updates = Arc::clone(&send_updates);
+        let closed = Arc::new(AtomicBool::new(false));
+        let close_flag = Arc::clone(&closed);
+
+        tokio::spawn(async move {
+            use agent_client_protocol::v1::schema::{
+                CloseSessionRequest, CloseSessionResponse, SessionCapabilities,
+                SessionCloseCapabilities,
+            };
+            let _ = Agent
+                .v1()
+                .on_receive_request(
+                    async move |_req: InitializeRequest, responder, _cx| {
+                        responder.respond(
+                            InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(
+                                AgentCapabilities::new().session_capabilities(
+                                    SessionCapabilities::new()
+                                        .close(SessionCloseCapabilities::new()),
+                                ),
+                            ),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest, responder, cx| {
+                        let send_updates = Arc::clone(&new_send_updates);
+                        let connection = cx.clone();
+                        cx.spawn(async move {
+                            send_updates.notified().await;
+                            connection.send_notification(SessionNotification::new(
+                                "sess-1",
+                                SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                    ContentBlock::Text(TextContent::new("Background thinking...")),
+                                )),
+                            ))?;
+                            connection.send_notification(SessionNotification::new(
+                                "sess-1",
+                                SessionUpdate::AgentMessageChunk(
+                                    ContentChunk::new(ContentBlock::Text(TextContent::new(
+                                        "Background done",
+                                    )))
+                                    .message_id("bg-msg-1"),
+                                ),
+                            ))
+                        })?;
+                        responder.respond(NewSessionResponse::new("sess-1"))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: CloseSessionRequest, responder, _cx| {
+                        close_flag.store(true, Ordering::SeqCst);
+                        responder.respond(CloseSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_channel)
+                .await;
+        });
+
+        let (event_tx, event_rx) = mpsc::channel(1);
+        let event_tx_probe = event_tx.clone();
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+
+        let session_task = tokio::spawn(run_session(
+            DynConnectTo::new(client_channel),
+            test_context(),
+            PathBuf::from("."),
+            "sess-1".to_owned(),
+            event_tx,
+            cmd_rx,
+            shutdown,
+        ));
+
+        send_updates.notify_one();
+
+        timeout(Duration::from_secs(2), async {
+            while event_tx_probe.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("timed out waiting for event channel to fill");
+
+        drop(event_rx);
+
+        let join_result = timeout(Duration::from_secs(2), session_task)
+            .await
+            .expect("idle session task hung after event channel closed");
+        assert!(
+            join_result.is_ok(),
+            "idle session task panicked after event channel closed: {join_result:?}"
+        );
+        assert!(closed.load(Ordering::SeqCst));
+    }
 }
